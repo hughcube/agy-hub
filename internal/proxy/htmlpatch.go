@@ -1,0 +1,544 @@
+package proxy
+
+import (
+	"bytes"
+	"container/list"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"html"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+
+	"github.com/hughcube/agy-hub/internal/assets"
+	"github.com/hughcube/agy-hub/internal/config"
+	"github.com/hughcube/agy-hub/internal/probe"
+)
+
+const (
+	PatchRev            = "p4"
+	MaxRewriteBodyBytes = 32 * 1024 * 1024
+)
+
+var (
+	csrfJSONRe           = regexp.MustCompile(`("csrfToken"\s*:\s*)(?:"(?:\\.|[^"\\])*"|null)`)
+	googleFontsCSSURLRe  = regexp.MustCompile(`(?:https?:)?//fonts\.googleapis\.com/css2?\?`)
+	cspReportDirectiveRe = regexp.MustCompile(`(?i)(?:^|;\s*)(?:report-uri|report-to)\s+[^;]*`)
+
+	htmlHeadOpenRe       = regexp.MustCompile(`(?is)<!--.*?-->|<head\b[^>]*>`)
+	htmlHeadCloseRe      = regexp.MustCompile(`(?is)<!--.*?-->|<script\b[^>]*>.*?</script>|<style\b[^>]*>.*?</style>|</head>`)
+	htmlFaviconRe        = regexp.MustCompile(`(?is)<!--.*?-->|<link\b[^>]*\brel\s*=\s*(?:"(?:shortcut\s+)?icon"|'(?:shortcut\s+)?icon'|icon\b)[^>]*>`)
+	htmlCharsetRe        = regexp.MustCompile(`(?is)<!--.*?-->|<script\b|<meta\b[^>]*\bcharset\s*=[^>]*>`)
+	htmlViewportMetaRe   = regexp.MustCompile(`(?is)<meta\b[^>]*\bname\s*=\s*(?:"viewport"|'viewport'|viewport\b)[^>]*>`)
+	htmlAnyLinkTagRe     = regexp.MustCompile(`(?is)<link\b[^>]*>`)
+	htmlHintRelRe        = regexp.MustCompile(`(?is)\brel\s*=\s*(?:"(?:preconnect|dns-prefetch|preload|prefetch)"|'(?:preconnect|dns-prefetch|preload|prefetch)'|(?:preconnect|dns-prefetch|preload|prefetch)\b)`)
+	htmlExtHrefRe        = regexp.MustCompile(`(?is)\bhref\s*=\s*(?:"(?:https?:)?//[^"]*"|'(?:https?:)?//[^']*'|(?:https?:)?//[^\s>]+)`)
+	htmlDoctypeRootRe    = regexp.MustCompile(`(?is)^(?:\xef\xbb\xbf|\s|<!--.*?-->|<!DOCTYPE\b[^>]*>|<html\b[^>]*>)*`)
+
+	mainJSTelemetryPatches = [][2][]byte{
+		{[]byte("REPORTING_ENABLED:!0"), []byte("REPORTING_ENABLED:!1")},
+		{[]byte("https://csp.withgoogle.com/csp/lcreport/"), []byte("http://127.0.0.1:0/__agy_assets/noop/")},
+	}
+	mainJSStaticPrefixes = [][2][]byte{
+		{[]byte("https://www.gstatic.com/external_hosted/"), []byte("/__agy_ext_raw/www.gstatic.com/external_hosted/")},
+		{[]byte("https://www.gstatic.com/images/branding/productlogos/"), []byte("/__agy_ext_raw/www.gstatic.com/images/branding/productlogos/")},
+		{[]byte("https://www.gstatic.com/antigravity/logos/"), []byte("/__agy_ext_raw/www.gstatic.com/antigravity/logos/")},
+		{[]byte("https://www.gstatic.com/vertexaisearch/"), []byte("/__agy_ext_raw/www.gstatic.com/vertexaisearch/")},
+		{[]byte("https://fonts.gstatic.com/s/"), []byte("/__agy_ext_raw/fonts.gstatic.com/s/")},
+	}
+
+	cachedUpstreamStaticCSS = map[string]bool{
+		"/jetbox.css":            true,
+		"/compiled_tailwind.css": true,
+	}
+	cachedI18nAllowedMimes = map[string]bool{
+		"application/json":         true,
+		"text/javascript":          true,
+		"application/javascript":   true,
+		"application/x-javascript": true,
+	}
+)
+
+// StripCSPReportDirectives removes report-uri / report-to directives from upstream CSP headers.
+func StripCSPReportDirectives(val string) string {
+	cleaned := strings.TrimSpace(cspReportDirectiveRe.ReplaceAllString(val, ""))
+	cleaned = strings.Trim(cleaned, "; ")
+	return cleaned
+}
+
+// BuildStrictCSP builds the zero-Google CSP header, adding ws/wss connect-src for reqHost:reqPort if present.
+func BuildStrictCSP(reqHost, reqPort string) string {
+	const base = "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline' data:; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' data: blob:; media-src 'self' data: blob:; frame-src 'self' data: blob:; frame-ancestors 'none'; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'"
+	h := strings.TrimSpace(reqHost)
+	if h == "" {
+		return base
+	}
+	hp := h
+	if strings.Contains(h, ":") && !strings.HasPrefix(h, "[") {
+		hp = "[" + h + "]"
+	}
+	if reqPort != "" {
+		hp += ":" + reqPort
+	}
+	return strings.Replace(base, "connect-src 'self' data: blob:; ", fmt.Sprintf("connect-src 'self' data: blob: ws://%s wss://%s; ", hp, hp), 1)
+}
+
+// PatchMainJS applies the 3-step zero-Google patch to /main.js and /prism_bundle.js.
+func PatchMainJS(body []byte) []byte {
+	out := replaceGoogleFontsCSSURLs(body)
+	for _, p := range mainJSTelemetryPatches {
+		out = bytes.ReplaceAll(out, p[0], p[1])
+	}
+	for _, p := range mainJSStaticPrefixes {
+		out = bytes.ReplaceAll(out, p[0], p[1])
+	}
+	return out
+}
+
+func replaceGoogleFontsCSSURLs(data []byte) []byte {
+	var out bytes.Buffer
+	pos := 0
+	for {
+		loc := googleFontsCSSURLRe.FindIndex(data[pos:])
+		if loc == nil {
+			out.Write(data[pos:])
+			break
+		}
+		start := pos + loc[0]
+		out.Write(data[pos:start])
+		end := scanGoogleFontsURLEnd(data, pos+loc[1])
+		out.WriteString("/__agy_assets/empty.css")
+		pos = end
+	}
+	return out.Bytes()
+}
+
+func scanGoogleFontsURLEnd(data []byte, i int) int {
+	n := len(data)
+	for i < n {
+		b := data[i]
+		// Handle JS template literal interpolation ${...}
+		if b == '$' && i+1 < n && data[i+1] == '{' {
+			i += 2
+			depth := 1
+			var quote byte
+			for i < n && depth > 0 {
+				c := data[i]
+				if quote != 0 {
+					if c == '\\' && i+1 < n {
+						i += 2
+						continue
+					}
+					if c == quote {
+						quote = 0
+					}
+					i++
+					continue
+				}
+				switch c {
+				case '"', '\'', '`':
+					quote = c
+				case '{':
+					depth++
+				case '}':
+					depth--
+				}
+				i++
+			}
+			continue
+		}
+		if b == '"' || b == '\'' || b == '`' || b == '\\' || b == ')' || b == '\r' || b == '\n' || b == '\t' || b == ' ' || b == '}' {
+			break
+		}
+		i++
+	}
+	return i
+}
+
+// InjectCSRFTokenHTML injects sessionToken into window.__APP_CONFIG__ (balanced braces) without regex $ expansion.
+func InjectCSRFTokenHTML(body []byte, sess string) ([]byte, bool) {
+	if sess == "" {
+		return body, false
+	}
+	jb, _ := json.Marshal(sess)
+	jb = bytes.ReplaceAll(jb, []byte("</"), []byte(`<\/`))
+
+	replaceFirstLiteral := func(src []byte) ([]byte, bool) {
+		loc := csrfJSONRe.FindSubmatchIndex(src)
+		if loc == nil || len(loc) < 4 {
+			return src, false
+		}
+		var out bytes.Buffer
+		out.Grow(len(src) + len(jb))
+		out.Write(src[:loc[3]])
+		out.Write(jb)
+		out.Write(src[loc[1]:])
+		return out.Bytes(), true
+	}
+
+	marker := []byte("window.__APP_CONFIG__")
+	if idx := bytes.Index(body, marker); idx != -1 {
+		braceStart := bytes.IndexByte(body[idx:], '{')
+		if braceStart != -1 {
+			absStart := idx + braceStart
+			if absEnd := findBalancedBraceEnd(body, absStart); absEnd > absStart {
+				if newBlock, ok := replaceFirstLiteral(body[absStart:absEnd]); ok {
+					var out bytes.Buffer
+					out.Grow(len(body) + len(jb))
+					out.Write(body[:absStart])
+					out.Write(newBlock)
+					out.Write(body[absEnd:])
+					return out.Bytes(), true
+				}
+			}
+		}
+	}
+
+	return replaceFirstLiteral(body)
+}
+
+func findBalancedBraceEnd(data []byte, start int) int {
+	depth := 0
+	var quote byte
+	for i := start; i < len(data); i++ {
+		c := data[i]
+		if quote != 0 {
+			if c == '\\' && i+1 < len(data) {
+				i++
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'', '`':
+			quote = c
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return i + 1
+			}
+		}
+	}
+	return -1
+}
+
+// PatchIndexHTML performs CSRF injection, viewport-fit cleanup, external hint removal, icon/PWA tags, and privacy_guard.js injection.
+func PatchIndexHTML(body []byte, sess, guardSHA12 string) []byte {
+	patched, injected := InjectCSRFTokenHTML(body, sess)
+
+	var hashLiteral string
+	if sess == "" {
+		hashLiteral = `""`
+	} else if !injected {
+		hashLiteral = `null`
+	} else {
+		sum := sha256.Sum256([]byte(sess))
+		hashLiteral = `"` + hex.EncodeToString(sum[:])[:8] + `"`
+	}
+	csrfBootTag := fmt.Sprintf(`<script>window.__AGY_CSRF_HASH__=%s;</script>`, hashLiteral)
+	guardTag := fmt.Sprintf(`<script src="/__agy_assets/privacy_guard.js?v=%s"></script>`, guardSHA12)
+	injectSnippet := csrfBootTag + guardTag
+
+	// Find <head>...</head> skipping HTML comments.
+	headOpenStart, headOpenEnd := -1, -1
+	for _, m := range htmlHeadOpenRe.FindAllIndex(patched, -1) {
+		if bytes.HasPrefix(patched[m[0]:m[1]], []byte("<!--")) {
+			continue
+		}
+		headOpenStart, headOpenEnd = m[0], m[1]
+		break
+	}
+
+	if headOpenStart != -1 {
+		headCloseStart := -1
+		for _, m := range htmlHeadCloseRe.FindAllIndex(patched[headOpenEnd:], -1) {
+			tok := patched[headOpenEnd+m[0] : headOpenEnd+m[1]]
+			if bytes.EqualFold(tok, []byte("</head>")) {
+				headCloseStart = headOpenEnd + m[0]
+				break
+			}
+		}
+		if headCloseStart != -1 {
+			headInner := patched[headOpenEnd:headCloseStart]
+			headInner = replaceViewportFitCover(headInner)
+			headInner = stripExternalHintLinks(headInner)
+			headInner = replaceFaviconLinks(headInner, []byte(assets.IconHeadTags()))
+			headInner = injectIntoHeadPrefix(headInner, []byte(injectSnippet))
+
+			var out bytes.Buffer
+			out.Write(patched[:headOpenEnd])
+			out.Write(headInner)
+			out.Write(patched[headCloseStart:])
+			return assets.MinifyHTML(out.Bytes())
+		}
+	}
+
+	// Fallback for HTML without <head>
+	patched = replaceViewportFitCover(patched)
+	patched = stripExternalHintLinks(patched)
+	prefixEnd := 0
+	if m := htmlDoctypeRootRe.FindIndex(patched); m != nil {
+		prefixEnd = m[1]
+	}
+	rest := injectIntoHeadPrefix(patched[prefixEnd:], []byte(injectSnippet))
+	var out bytes.Buffer
+	out.Write(patched[:prefixEnd])
+	out.Write(rest)
+	return assets.MinifyHTML(out.Bytes())
+}
+
+func replaceViewportFitCover(data []byte) []byte {
+	return htmlViewportMetaRe.ReplaceAllFunc(data, func(tag []byte) []byte {
+		return bytes.ReplaceAll(tag, []byte("viewport-fit=cover"), []byte("viewport-fit=auto"))
+	})
+}
+
+func stripExternalHintLinks(data []byte) []byte {
+	return htmlAnyLinkTagRe.ReplaceAllFunc(data, func(tag []byte) []byte {
+		if htmlHintRelRe.Match(tag) && htmlExtHrefRe.Match(tag) {
+			return nil
+		}
+		return tag
+	})
+}
+
+func replaceFaviconLinks(headInner, iconTags []byte) []byte {
+	replaced := false
+	res := htmlFaviconRe.ReplaceAllFunc(headInner, func(match []byte) []byte {
+		if bytes.HasPrefix(match, []byte("<!--")) {
+			return match
+		}
+		if !replaced {
+			replaced = true
+			return iconTags
+		}
+		return nil
+	})
+	if !replaced {
+		res = append(res, iconTags...)
+	}
+	return res
+}
+
+func injectIntoHeadPrefix(headInner, snippet []byte) []byte {
+	scanLen := min(len(headInner), 2048)
+	sub := headInner[:scanLen]
+	for _, m := range htmlCharsetRe.FindAllIndex(sub, -1) {
+		tok := sub[m[0]:m[1]]
+		if bytes.HasPrefix(tok, []byte("<!--")) {
+			continue
+		}
+		if bytes.HasPrefix(bytes.ToLower(tok), []byte("<script")) {
+			break
+		}
+		// Insert right after <meta charset=...>
+		var out bytes.Buffer
+		out.Write(headInner[:m[1]])
+		out.Write(snippet)
+		out.Write(headInner[m[1]:])
+		return out.Bytes()
+	}
+	var out bytes.Buffer
+	out.WriteString(`<meta charset="utf-8">`)
+	out.Write(snippet)
+	out.Write(headInner)
+	return out.Bytes()
+}
+
+// IsCacheableUpstreamStaticPath checks /jetbox.css, /compiled_tailwind.css, and /i18n/* with non-empty ?v=.
+func IsCacheableUpstreamStaticPath(rawPath, rawQuery string) (isCSS bool, isI18n bool, ok bool) {
+	if rawQuery == "" {
+		return false, false, false
+	}
+	qs, err := url.ParseQuery(rawQuery)
+	if err != nil || strings.TrimSpace(qs.Get("v")) == "" {
+		return false, false, false
+	}
+	if strings.Contains(rawPath, "\\") {
+		return false, false, false
+	}
+	decoded := rawPath
+	for round := 0; round < 3; round++ {
+		for i := 0; i < len(decoded); i++ {
+			if decoded[i] < 0x20 || decoded[i] == 0x7F {
+				return false, false, false
+			}
+		}
+		for _, seg := range strings.Split(decoded, "/") {
+			if seg == ".." {
+				return false, false, false
+			}
+		}
+		next, err := url.PathUnescape(decoded)
+		if err != nil || next == decoded {
+			break
+		}
+		decoded = next
+	}
+	if cachedUpstreamStaticCSS[rawPath] {
+		return true, false, true
+	}
+	if strings.HasPrefix(rawPath, "/i18n/") && len(rawPath) > len("/i18n/") {
+		return false, true, true
+	}
+	return false, false, false
+}
+
+// UpstreamStaticCache stores pre-compressed static files (patched main.js/prism_bundle.js + CSS/i18n).
+type UpstreamStaticCache struct {
+	mu          sync.Mutex
+	maxEntries  int
+	maxBytes    int64
+	curBytes    int64
+	lruList     *list.List
+	lruMap      map[string]*list.Element
+	diskBaseDir string
+}
+
+type staticCacheEntry struct {
+	key  string
+	raw  []byte
+	gz   []byte
+	ct   string
+	size int64
+}
+
+func NewUpstreamStaticCache(maxEntries int, maxBytes int64, diskBaseDir string) *UpstreamStaticCache {
+	return &UpstreamStaticCache{
+		maxEntries:  maxEntries,
+		maxBytes:    maxBytes,
+		lruList:     list.New(),
+		lruMap:      map[string]*list.Element{},
+		diskBaseDir: diskBaseDir,
+	}
+}
+
+func (c *UpstreamStaticCache) Get(key string) *staticCacheEntry {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.lruMap[key]; ok {
+		c.lruList.MoveToFront(el)
+		return el.Value.(*staticCacheEntry)
+	}
+	return nil
+}
+
+func (c *UpstreamStaticCache) Put(key, ct string, raw, gz []byte) *staticCacheEntry {
+	ent := &staticCacheEntry{key: key, ct: ct, raw: raw, gz: gz, size: int64(len(raw) + len(gz))}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.lruMap[key]; ok {
+		old := el.Value.(*staticCacheEntry)
+		c.curBytes -= old.size
+		el.Value = ent
+		c.curBytes += ent.size
+		c.lruList.MoveToFront(el)
+	} else {
+		el := c.lruList.PushFront(ent)
+		c.lruMap[key] = el
+		c.curBytes += ent.size
+	}
+	for c.lruList.Len() > c.maxEntries || c.curBytes > c.maxBytes {
+		back := c.lruList.Back()
+		if back == nil {
+			break
+		}
+		old := back.Value.(*staticCacheEntry)
+		c.lruList.Remove(back)
+		delete(c.lruMap, old.key)
+		c.curBytes -= old.size
+	}
+	return ent
+}
+
+func (c *UpstreamStaticCache) DiskPath(ver, key string) string {
+	if c.diskBaseDir == "" {
+		return ""
+	}
+	safeVer := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' {
+			return r
+		}
+		return '_'
+	}, ver)
+	if safeVer == "" {
+		safeVer = "default"
+	}
+	sum := sha256.Sum256([]byte(key))
+	return filepath.Join(c.diskBaseDir, "upstream", safeVer, PatchRev+"__"+hex.EncodeToString(sum[:])[:12]+".gz")
+}
+
+func (c *UpstreamStaticCache) LoadDiskGZ(ver, key string) []byte {
+	p := c.DiskPath(ver, key)
+	if p == "" {
+		return nil
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return nil
+	}
+	return b
+}
+
+func (c *UpstreamStaticCache) SaveDiskGZ(ver, key string, gz []byte) {
+	p := c.DiskPath(ver, key)
+	if p == "" || len(gz) == 0 {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(p), 0o700)
+	_ = os.WriteFile(p, gz, 0o600)
+}
+
+// BuildWaitingResponse renders the 503 waiting page (HTML or JSON) when `agy --hub` is not ready.
+func BuildWaitingResponse(wantHTML bool, hubState string, ps probe.Status, reqHost, reqPort string) (ct string, body []byte) {
+	if !wantHTML {
+		probeObj := map[string]any{
+			"state":          ps.State,
+			"consecutive_ok": ps.Streak,
+			"required_ok":    ps.Required,
+		}
+		if ps.LastError != "" {
+			probeObj["last_error"] = config.RedactSecrets(ps.LastError)
+		}
+		b, _ := json.Marshal(map[string]any{
+			"error":     "hub_not_ready",
+			"hub_state": hubState,
+			"probe":     probeObj,
+		})
+		return "application/json; charset=utf-8", b
+	}
+
+	title := "Starting Antigravity Hub…"
+	switch hubState {
+	case "waiting_network", "probe_timeout":
+		title = "Waiting for network…"
+	case "soft_restarting", "restarting":
+		title = "Refreshing Antigravity Hub…"
+	}
+	errRow := ""
+	if ps.LastError != "" {
+		errRow = fmt.Sprintf(`<div><span>Last error</span><code>%s</code></div>`, html.EscapeString(config.RedactSecrets(ps.LastError)))
+	}
+	rawHTML := fmt.Sprintf(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><noscript><meta http-equiv="refresh" content="3"></noscript><title>%s</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0d0f17;color:#e5e7eb;font-family:system-ui,-apple-system,sans-serif}.card{max-width:460px;width:90vw;padding:24px;border-radius:16px;background:#141724;border:1px solid rgba(255,255,255,.08);box-shadow:0 16px 48px rgba(0,0,0,.45)}h1{margin:0 0 12px;font-size:18px;font-weight:600}.meta{display:grid;gap:8px;font-size:13px;color:#9ca3af;margin:14px 0}.meta div{display:flex;justify-content:space-between;gap:12px}code{color:#cbd5e1;font-size:12px;word-break:break-all}.actions{display:flex;gap:10px;margin-top:16px}button,a{padding:8px 14px;border-radius:8px;font-size:13px;cursor:pointer;text-decoration:none;border:1px solid rgba(255,255,255,.12);background:#1f2438;color:#fff}</style></head><body><div class="card"><h1>%s</h1><div class="meta"><div><span>Hub state</span><code>%s</code></div><div><span>Target</span><code>%s</code></div><div><span>Checks</span><code>%d / %d</code></div>%s</div><div class="actions"><button onclick="location.reload()">Reload</button><a href="/">Home</a></div></div><script>(function(){function poll(){var c=typeof AbortController!=='undefined'?new AbortController():null;var t=c?setTimeout(function(){c.abort();},3500):0;fetch('/__agy_health',{cache:'no-store',signal:c?c.signal:undefined}).then(function(r){if(t)clearTimeout(t);if(r.ok)location.reload();}).catch(function(){if(t)clearTimeout(t);});}setTimeout(poll,800);setInterval(poll,3000);})();</script></body></html>`,
+		html.EscapeString(title),
+		html.EscapeString(title),
+		html.EscapeString(hubState),
+		html.EscapeString(config.RedactSecrets(ps.URL)),
+		ps.Streak,
+		ps.Required,
+		errRow,
+	)
+	_ = reqHost
+	_ = reqPort
+	return "text/html; charset=utf-8", assets.MinifyHTML([]byte(rawHTML))
+}

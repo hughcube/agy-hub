@@ -1,0 +1,569 @@
+package service
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"gopkg.in/natefinch/lumberjack.v2"
+
+	"github.com/hughcube/agy-hub/internal/config"
+	"github.com/hughcube/agy-hub/internal/probe"
+	"github.com/hughcube/agy-hub/internal/procutil"
+)
+
+// ProgressEvent is emitted at every lifecycle stage for the CLI progress reporter.
+type ProgressEvent struct {
+	Stage string
+	Data  map[string]any
+}
+
+type ProgressCallback func(ProgressEvent)
+
+// DaemonState is atomically persisted to state.json (zero secrets/tokens!).
+type DaemonState struct {
+	DaemonPID        int          `json:"daemon_pid"`
+	StartedAt        float64      `json:"started_at"`
+	LaunchMode       string       `json:"launch_mode"`
+	HubMode          string       `json:"hub_mode"`
+	PermissionMode   string       `json:"permission_mode"`
+	Sandbox          bool         `json:"sandbox"`
+	AgyPID           int          `json:"agy_pid"`
+	AgyPIDCTime      string       `json:"agy_pid_ctime"`
+	AgyState         string       `json:"agy_state"`
+	AgyRestarts      int          `json:"agy_restarts"`
+	AgyServerVersion string       `json:"agy_server_version"`
+	BootstrapReady   bool         `json:"bootstrap_ready"`
+	SessionReady     bool         `json:"session_ready"`
+	AuthUpdatedAt    float64      `json:"auth_updated_at"`
+	Probe            probe.Status `json:"probe"`
+	SSHEnabled       bool         `json:"ssh_enabled"`
+	SSHBackend       string       `json:"ssh_backend"`
+	SSHPID           int          `json:"ssh_pid"`
+	SSHPIDCTime      string       `json:"ssh_pid_ctime"`
+	SSHState         string       `json:"ssh_state"`
+	SSHReconnects    int          `json:"ssh_reconnects"`
+	SyncLoaded       int          `json:"sync_loaded"`
+	SyncLastAt       *float64     `json:"sync_last_at"`
+	SyncLastError    string       `json:"sync_last_error"`
+	SyncStaleCount   int          `json:"sync_stale_count"`
+}
+
+// RestartRequest is serialized to restart.flag for in-tree safe self-handoff.
+type RestartRequest struct {
+	RequestedAt float64 `json:"requested_at"`
+	LaunchMode  string  `json:"launch_mode,omitempty"`
+	SSHBackend  string  `json:"ssh_backend,omitempty"`
+	NoProbe     *bool   `json:"no_probe,omitempty"`
+	HubPort     int     `json:"hub_port,omitempty"`
+	ProxyPort   int     `json:"proxy_port,omitempty"`
+	ProxyHost   string  `json:"proxy_host,omitempty"`
+}
+
+// SetupLogger configures slog with secret redaction and lumberjack rotation.
+// Returns a cleanup func that flushes and closes log files cleanly (vital for Windows self-handoff).
+func SetupLogger(cfg *config.Config, paths *config.ResolvedPaths, foreground bool) func() {
+	_ = os.MkdirAll(filepath.Dir(paths.LogFile), 0o700)
+	lj := &lumberjack.Logger{
+		Filename:   paths.LogFile,
+		MaxSize:    cfg.Logging.MaxSizeMB,
+		MaxBackups: cfg.Logging.MaxBackups,
+		Compress:   false,
+	}
+	var out io.Writer = &redactingWriter{dst: lj}
+	if foreground {
+		out = io.MultiWriter(out, &redactingWriter{dst: os.Stderr})
+	}
+
+	lvl := slog.LevelInfo
+	switch strings.ToLower(cfg.Logging.Level) {
+	case "debug":
+		lvl = slog.LevelDebug
+	case "warn":
+		lvl = slog.LevelWarn
+	case "error":
+		lvl = slog.LevelError
+	}
+	h := slog.NewTextHandler(out, &slog.HandlerOptions{Level: lvl})
+	slog.SetDefault(slog.New(h))
+
+	return func() {
+		_ = lj.Close()
+	}
+}
+
+type redactingWriter struct {
+	dst io.Writer
+}
+
+func (w *redactingWriter) Write(p []byte) (int, error) {
+	redacted := config.RedactSecrets(string(p))
+	_, err := io.WriteString(w.dst, redacted)
+	return len(p), err
+}
+
+func openAppendNoSymlink(path string) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
+	if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("refusing to open symlink log file: %s", path)
+	}
+	rotateErrFileIfNeeded(path)
+	return os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+}
+
+func rotateErrFileIfNeeded(path string) {
+	const maxSize = 5 * 1024 * 1024
+	const keepBytes = 256 * 1024
+	fi, err := os.Stat(path)
+	if err != nil || fi.Size() <= maxSize {
+		return
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	_, _ = f.Seek(-keepBytes, io.SeekEnd)
+	tail, err := io.ReadAll(f)
+	_ = f.Close()
+	if err != nil {
+		return
+	}
+	if idx := bytes.IndexByte(tail, '\n'); idx >= 0 && idx+1 < len(tail) {
+		tail = tail[idx+1:]
+	}
+	for len(tail) > 0 && !utf8.RuneStart(tail[0]) {
+		tail = tail[1:]
+	}
+	_ = os.WriteFile(path, tail, 0o600)
+}
+
+func WritePIDFile(paths *config.ResolvedPaths, pid int) error {
+	if err := os.MkdirAll(paths.RunDir, 0o700); err != nil {
+		return err
+	}
+	ctime := procutil.GetPIDCreateTime(pid)
+	content := fmt.Sprintf("%d\n%s\n", pid, ctime)
+	return atomicWrite(paths.PIDFile, []byte(content), 0o600)
+}
+
+func ReadPIDFile(paths *config.ResolvedPaths) (pid int, ctime string) {
+	b, err := os.ReadFile(paths.PIDFile)
+	if err != nil {
+		return 0, ""
+	}
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	if len(lines) == 0 {
+		return 0, ""
+	}
+	p, err := strconv.Atoi(strings.TrimSpace(lines[0]))
+	if err != nil || p <= 0 {
+		return 0, ""
+	}
+	if len(lines) > 1 {
+		ctime = strings.TrimSpace(lines[1])
+	}
+	return p, ctime
+}
+
+// GetRunningPID verifies PID liveness and creation-time fingerprint (cleans stale pid file if reused/dead).
+func GetRunningPID(paths *config.ResolvedPaths) (int, string) {
+	pid, ctime := ReadPIDFile(paths)
+	if pid <= 0 {
+		return 0, ""
+	}
+	if !procutil.PIDMatchesCreateTime(pid, ctime) {
+		_ = os.Remove(paths.PIDFile)
+		return 0, ""
+	}
+	return pid, ctime
+}
+
+func WriteState(paths *config.ResolvedPaths, st *DaemonState) {
+	if err := os.MkdirAll(paths.RunDir, 0o700); err != nil {
+		return
+	}
+	b, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = atomicWrite(paths.StateFile, append(b, '\n'), 0o600)
+}
+
+func ReadState(paths *config.ResolvedPaths) *DaemonState {
+	b, err := os.ReadFile(paths.StateFile)
+	if err != nil {
+		return nil
+	}
+	var st DaemonState
+	if json.Unmarshal(b, &st) != nil {
+		return nil
+	}
+	return &st
+}
+
+func atomicWrite(path string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if runtime.GOOS != "windows" {
+		_ = os.Chmod(tmpName, mode)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+// IsInsideDaemonTree detects if the current CLI command is executing inside the managed daemon or `agy --hub` subtree.
+func IsInsideDaemonTree(paths *config.ResolvedPaths) bool {
+	var targets []int
+	if dpid, _ := GetRunningPID(paths); dpid > 0 {
+		targets = append(targets, dpid)
+	}
+	if st := ReadState(paths); st != nil && st.AgyPID > 0 {
+		if procutil.PIDMatchesCreateTime(st.AgyPID, st.AgyPIDCTime) {
+			targets = append(targets, st.AgyPID)
+		}
+	}
+	if len(targets) == 0 {
+		return false
+	}
+	return procutil.IsInsideProcessTree(targets...)
+}
+
+// RequestSelfRestart writes restart.flag atomically so the outer daemon performs safe self-handoff.
+func RequestSelfRestart(paths *config.ResolvedPaths, req RestartRequest) error {
+	if req.RequestedAt == 0 {
+		req.RequestedAt = float64(time.Now().UnixNano()) / 1e9
+	}
+	b, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
+	return atomicWrite(paths.RestartFlag, b, 0o600)
+}
+
+func ReadRestartFlag(paths *config.ResolvedPaths) *RestartRequest {
+	b, err := os.ReadFile(paths.RestartFlag)
+	if err != nil {
+		return nil
+	}
+	var req RestartRequest
+	if json.Unmarshal(b, &req) != nil {
+		return &RestartRequest{RequestedAt: float64(time.Now().UnixNano()) / 1e9}
+	}
+	return &req
+}
+
+func IsPortOpen(host string, port int) bool {
+	addr := config.FormatHostPort(config.DialHost(host), port)
+	c, err := net.DialTimeout("tcp", addr, 250*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = c.Close()
+	return true
+}
+
+// StartResult reports structured startup details.
+type StartResult struct {
+	OK        bool         `json:"ok"`
+	Already   bool         `json:"already_running,omitempty"`
+	DaemonPID int          `json:"daemon_pid,omitempty"`
+	State     *DaemonState `json:"state,omitempty"`
+	Elapsed   float64      `json:"elapsed_secs"`
+	Error     string       `json:"error,omitempty"`
+}
+
+// StartDaemon launches a detached background `agy-hub run --daemon` process and optionally waits until Hub is ready.
+func StartDaemon(cfg *config.Config, paths *config.ResolvedPaths, runArgs []string, waitReady bool, onProgress ProgressCallback) *StartResult {
+	t0 := time.Now()
+	emit := func(stage string, data map[string]any) {
+		if onProgress != nil {
+			onProgress(ProgressEvent{Stage: stage, Data: data})
+		}
+	}
+
+	if err := os.MkdirAll(paths.RunDir, 0o700); err != nil {
+		return &StartResult{OK: false, Error: err.Error(), Elapsed: time.Since(t0).Seconds()}
+	}
+
+	// Serialize concurrent start attempts via .start.lock
+	startLockPath := filepath.Join(paths.RunDir, ".start.lock")
+	var startLock *InstanceLock
+	for i := 0; i < 20; i++ {
+		if lk, err := AcquireInstanceLock(startLockPath); err == nil {
+			startLock = lk
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if startLock == nil {
+		return &StartResult{OK: false, Error: "another start operation is already in progress", Elapsed: time.Since(t0).Seconds()}
+	}
+	defer startLock.Release()
+
+	if pid, _ := GetRunningPID(paths); pid > 0 && IsLockHeld(paths.LockFile) {
+		return &StartResult{
+			OK:        true,
+			Already:   true,
+			DaemonPID: pid,
+			State:     ReadState(paths),
+			Elapsed:   time.Since(t0).Seconds(),
+		}
+	}
+
+	emit("config_validated", map[string]any{"mode": cfg.LaunchMode, "config": paths.ConfigFile})
+
+	_ = os.Remove(paths.StopFlag)
+	_ = os.Remove(paths.RestartFlag)
+
+	exe, err := os.Executable()
+	if err != nil {
+		return &StartResult{OK: false, Error: fmt.Sprintf("resolve executable: %v", err), Elapsed: time.Since(t0).Seconds()}
+	}
+	pid, err := startDetachedProcess(exe, runArgs, paths.ErrLogFile)
+	if err != nil {
+		return &StartResult{OK: false, Error: fmt.Sprintf("spawn daemon: %v", err), Elapsed: time.Since(t0).Seconds()}
+	}
+
+	// Wait up to 3s for daemon to write PID file / acquire lock
+	confirmedPID := 0
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if rpid, _ := GetRunningPID(paths); rpid > 0 && IsLockHeld(paths.LockFile) {
+			confirmedPID = rpid
+			break
+		}
+		if !procutil.IsPIDAlive(pid) {
+			return &StartResult{OK: false, Error: "daemon exited immediately after launch", Elapsed: time.Since(t0).Seconds()}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if confirmedPID == 0 {
+		confirmedPID = pid
+	}
+	emit("daemon_spawned", map[string]any{"pid": confirmedPID})
+
+	if !waitReady {
+		return &StartResult{OK: true, DaemonPID: confirmedPID, State: ReadState(paths), Elapsed: time.Since(t0).Seconds()}
+	}
+
+	return waitHubReady(cfg, paths, confirmedPID, t0, emit)
+}
+
+func waitHubReady(cfg *config.Config, paths *config.ResolvedPaths, daemonPID int, t0 time.Time, emit func(string, map[string]any)) *StartResult {
+	waitTimeout := 60 * time.Second
+	if cfg.NetworkProbe.Enabled && cfg.NetworkProbe.MaxWaitSecs > 0 {
+		waitTimeout = time.Duration(cfg.NetworkProbe.MaxWaitSecs)*time.Second + 45*time.Second
+	}
+	deadline := time.Now().Add(waitTimeout)
+	var lastProbeAttempts int
+	var probeDoneEmitted, hubStartingEmitted bool
+
+	if !cfg.NetworkProbe.Enabled {
+		emit("probe_skipped", nil)
+		probeDoneEmitted = true
+	}
+
+	for time.Now().Before(deadline) {
+		if !procutil.IsPIDAlive(daemonPID) {
+			return &StartResult{OK: false, DaemonPID: daemonPID, Error: "daemon exited while waiting for Hub readiness", Elapsed: time.Since(t0).Seconds()}
+		}
+		st := ReadState(paths)
+		if st != nil && st.DaemonPID == daemonPID {
+			if cfg.NetworkProbe.Enabled && !probeDoneEmitted {
+				if st.Probe.State == "ready" || st.Probe.State == "disabled" {
+					emit("probe_passed", map[string]any{"streak": st.Probe.Streak, "required": st.Probe.Required, "latency_ms": st.Probe.LastLatencyMs})
+					probeDoneEmitted = true
+				} else if st.Probe.Attempts > lastProbeAttempts {
+					lastProbeAttempts = st.Probe.Attempts
+					emit("probe_progress", map[string]any{
+						"streak":     st.Probe.Streak,
+						"required":   st.Probe.Required,
+						"attempts":   st.Probe.Attempts,
+						"last_error": st.Probe.LastError,
+					})
+				}
+			}
+			if !hubStartingEmitted && (st.AgyState == "starting" || st.AgyState == "running") {
+				emit("hub_starting", map[string]any{"agy_pid": st.AgyPID})
+				hubStartingEmitted = true
+			}
+
+			hubReady := st.AgyState == "running" && st.SessionReady && IsPortOpen(cfg.HubHost, cfg.HubPort)
+			proxyReady := !cfg.ProxyEnabled() || IsPortOpen(cfg.ProxyHost, cfg.ProxyPort)
+			if hubReady && proxyReady {
+				emit("hub_ready", map[string]any{"agy_pid": st.AgyPID, "port": cfg.HubPort, "version": st.AgyServerVersion})
+				if cfg.ProxyEnabled() {
+					emit("proxy_ready", map[string]any{"host": cfg.ProxyHost, "port": cfg.ProxyPort})
+				}
+				if cfg.TunnelEnabled() {
+					// Give SSH tunnel up to 3s to confirm connected.
+					tunDeadline := time.Now().Add(3 * time.Second)
+					for time.Now().Before(tunDeadline) {
+						st2 := ReadState(paths)
+						if st2 != nil {
+							st = st2
+							if st2.SSHState == "connected" {
+								break
+							}
+						}
+						time.Sleep(150 * time.Millisecond)
+					}
+					if st.SSHState == "connected" {
+						emit("tunnel_ready", map[string]any{"backend": st.SSHBackend, "host": cfg.SSH.Host, "remote_port": cfg.SSH.RemotePort})
+					} else {
+						emit("tunnel_pending", map[string]any{"backend": st.SSHBackend, "state": st.SSHState})
+					}
+				}
+				return &StartResult{OK: true, DaemonPID: daemonPID, State: st, Elapsed: time.Since(t0).Seconds()}
+			}
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+
+	return &StartResult{
+		OK:        false,
+		DaemonPID: daemonPID,
+		State:     ReadState(paths),
+		Error:     "timed out waiting for agy --hub to become ready",
+		Elapsed:   time.Since(t0).Seconds(),
+	}
+}
+
+// StopResult reports structured stop outcome.
+type StopResult struct {
+	OK          bool    `json:"ok"`
+	WasRunning  bool    `json:"was_running"`
+	PID         int     `json:"pid,omitempty"`
+	ForceKilled bool    `json:"force_killed,omitempty"`
+	Elapsed     float64 `json:"elapsed_secs"`
+	Error       string  `json:"error,omitempty"`
+}
+
+// StopDaemon gracefully signals the daemon via stop.flag, falling back to verified force kill on timeout.
+func StopDaemon(paths *config.ResolvedPaths, timeout time.Duration, onProgress ProgressCallback) *StopResult {
+	t0 := time.Now()
+	emit := func(stage string, data map[string]any) {
+		if onProgress != nil {
+			onProgress(ProgressEvent{Stage: stage, Data: data})
+		}
+	}
+
+	pid, ctime := GetRunningPID(paths)
+	if pid <= 0 {
+		_ = os.Remove(paths.StopFlag)
+		emit("stop_not_running", nil)
+		return &StopResult{OK: true, WasRunning: false, Elapsed: time.Since(t0).Seconds()}
+	}
+
+	// Write stop.flag atomically.
+	_ = atomicWrite(paths.StopFlag, []byte(fmt.Sprintf("%d\n", time.Now().Unix())), 0o600)
+	emit("stop_signal_sent", map[string]any{"pid": pid})
+
+	if timeout <= 0 {
+		timeout = 12 * time.Second
+	}
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if !procutil.PIDStillRunningForStop(pid, ctime) && !IsLockHeld(paths.LockFile) {
+			_ = os.Remove(paths.PIDFile)
+			_ = os.Remove(paths.StopFlag)
+			emit("stop_done", map[string]any{"pid": pid, "force_killed": false, "elapsed": time.Since(t0).Seconds()})
+			return &StopResult{OK: true, WasRunning: true, PID: pid, Elapsed: time.Since(t0).Seconds()}
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+
+	// Force kill fallback (only if PID creation time still matches!)
+	stopManagedAutostartService(paths)
+	forceKilled := false
+	if procutil.PIDMatchesCreateTime(pid, ctime) {
+		emit("stop_force_kill", map[string]any{"pid": pid})
+		procutil.KillProcessTree(pid)
+		forceKilled = true
+		time.Sleep(500 * time.Millisecond)
+	}
+	_ = os.Remove(paths.PIDFile)
+	_ = os.Remove(paths.StopFlag)
+	emit("stop_done", map[string]any{"pid": pid, "force_killed": forceKilled, "elapsed": time.Since(t0).Seconds()})
+	return &StopResult{OK: true, WasRunning: true, PID: pid, ForceKilled: forceKilled, Elapsed: time.Since(t0).Seconds()}
+}
+
+// ReadTailLines reads the last maxLines lines from file (reading at most maxBytes from EOF) and redacts secrets.
+func ReadTailLines(path string, maxLines int, maxBytes int64) []string {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || fi.Size() == 0 {
+		return nil
+	}
+	start := int64(0)
+	if fi.Size() > maxBytes {
+		start = fi.Size() - maxBytes
+	}
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return nil
+	}
+	b, err := io.ReadAll(f)
+	if err != nil {
+		return nil
+	}
+	if start > 0 {
+		if idx := bytes.IndexByte(b, '\n'); idx >= 0 {
+			b = b[idx+1:]
+		}
+	}
+	rawLines := strings.Split(strings.TrimRight(string(b), "\r\n"), "\n")
+	if len(rawLines) > maxLines {
+		rawLines = rawLines[len(rawLines)-maxLines:]
+	}
+	out := make([]string, 0, len(rawLines))
+	for _, ln := range rawLines {
+		ln = strings.TrimRight(ln, "\r")
+		if strings.TrimSpace(ln) != "" {
+			out = append(out, config.RedactSecrets(ln))
+		}
+	}
+	return out
+}
+
+// ReadDiagnosticLogs collects recent redacted log & err log lines for failure diagnostics.
+func ReadDiagnosticLogs(paths *config.ResolvedPaths) (logs, errLogs []string) {
+	return ReadTailLines(paths.LogFile, 6, 32768), ReadTailLines(paths.ErrLogFile, 6, 32768)
+}
+
+var ErrAlreadyRunning = errors.New("agy-hub daemon is already running")

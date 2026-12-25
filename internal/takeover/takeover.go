@@ -1,0 +1,1359 @@
+package takeover
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/hughcube/agy-hub/internal/config"
+	"github.com/hughcube/agy-hub/internal/procutil"
+	"github.com/hughcube/agy-hub/internal/syncer"
+)
+
+const (
+	MaxL1LockScan          = 120
+	ConfirmTokenTTL        = 25 * time.Second
+	MaxConfirmTokens       = 64
+	CIDSuccessCooldown     = 8 * time.Second
+	LockReleaseWait        = 3 * time.Second
+	CancelWaitTimeout      = 5 * time.Second
+	PostCancelQuiet        = 300 * time.Millisecond
+	DefaultL1CacheTTL      = 3 * time.Second
+	L1CurrentCIDTTL        = 800 * time.Millisecond
+	TakeoverEventMaxAgeSec = 300.0
+)
+
+var (
+	UUIDCIDRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+)
+
+func IsValidCID(cid string) bool {
+	return UUIDCIDRe.MatchString(strings.TrimSpace(cid))
+}
+
+type daemonFileInfo struct {
+	File          string
+	PID           int
+	HTTPPort      int
+	CSRFToken     string
+	SubclientType string
+	CLIVersion    string
+	MtimeNS       int64
+	Size          int64
+}
+
+type confirmEntry struct {
+	CID           string
+	PID           int
+	CreateTime    string
+	HTTPPort      int
+	DaemonFile    string
+	CSRFToken     string
+	Status        string
+	StepCount     *int
+	TotalSessions int
+	HubLoadedCID  bool
+	HubStaleSteps int
+	CreatedAt     time.Time
+	ExpiresAt     time.Time
+}
+
+// Callbacks connects TakeoverCoordinator to HubSupervisor and SummarySyncSupervisor cleanly without import cycles.
+type Callbacks struct {
+	GetHubPID          func() int
+	RestartStatus      func() (reloading bool, cooldownSecs float64)
+	RequestHubRestart  func() (ok bool, reason string, cooldownSecs float64)
+	SyncStatusSnapshot func(cid string) syncer.SyncStatusResponse
+	IsCIDLoaded        func(cid string) bool
+	HubStepForCID      func(cid string) *int
+	RefreshAndInspect  func(ctx context.Context) map[string]any
+	TriggerSync        func(bypassDebounce bool)
+}
+
+// Coordinator implements the Fail-Closed 2-phase inspect/execute Web takeover state machine and SWR L1 lock cache.
+type Coordinator struct {
+	convsDir    string
+	presenceDir string
+	daemonDir   string
+	eventsDir   string
+	cb          Callbacks
+	localClient *http.Client
+
+	execMu     sync.Mutex
+	execActive bool
+	execEpoch  uint64
+	inspectSem chan struct{}
+
+	tokenMu     sync.Mutex
+	tokens      map[string]*confirmEntry
+	cidCooldown map[string]time.Time
+
+	l1Mu         sync.Mutex
+	l1Gen        uint64
+	l1TS         time.Time
+	l1CIDs       []string
+	l1CurCache   map[string]l1CurEntry
+	l1Refreshing bool
+	l1Pending    []string
+}
+
+type l1CurEntry struct {
+	ts     time.Time
+	locked bool
+}
+
+func NewCoordinator(paths *config.ResolvedPaths, cb Callbacks) *Coordinator {
+	convsDir := paths.ConversationsDir
+	presenceDir := paths.PresenceDir
+	daemonDir := filepath.Join(filepath.Dir(convsDir), "daemon")
+	return &Coordinator{
+		convsDir:    convsDir,
+		presenceDir: presenceDir,
+		daemonDir:   daemonDir,
+		eventsDir:   paths.TakeoverEventsDir,
+		cb:          cb,
+		localClient: &http.Client{
+			Transport: &http.Transport{Proxy: nil},
+			Timeout:   4 * time.Second,
+		},
+		inspectSem:  make(chan struct{}, 2),
+		tokens:      map[string]*confirmEntry{},
+		cidCooldown: map[string]time.Time{},
+		l1CurCache:  map[string]l1CurEntry{},
+	}
+}
+
+func (c *Coordinator) lockPathForCID(cid string) string {
+	return filepath.Join(c.presenceDir, cid+".lock")
+}
+
+func (c *Coordinator) getHubPID() int {
+	if c.cb.GetHubPID != nil {
+		return c.cb.GetHubPID()
+	}
+	return 0
+}
+
+func (c *Coordinator) scanCLIDaemonFiles() []daemonFileInfo {
+	entries, err := os.ReadDir(c.daemonDir)
+	if err != nil {
+		return nil
+	}
+	var out []daemonFileInfo
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasPrefix(name, "cli_") || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		full := filepath.Join(c.daemonDir, name)
+		fi, err := os.Lstat(full)
+		if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() || fi.Size() > 64*1024 {
+			continue
+		}
+		b, err := os.ReadFile(full)
+		if err != nil {
+			continue
+		}
+		var raw map[string]any
+		if json.Unmarshal(b, &raw) != nil {
+			continue
+		}
+		pid := intFromAny(raw["pid"])
+		port := intFromAny(raw["httpPort"])
+		if pid <= 0 || !procutil.IsPIDAlive(pid) {
+			continue
+		}
+		csrf, _ := raw["csrfToken"].(string)
+		subType, _ := raw["subclientType"].(string)
+		ver, _ := raw["cliVersion"].(string)
+		out = append(out, daemonFileInfo{
+			File:          full,
+			PID:           pid,
+			HTTPPort:      port,
+			CSRFToken:     csrf,
+			SubclientType: subType,
+			CLIVersion:    ver,
+			MtimeNS:       fi.ModTime().UnixNano(),
+			Size:          fi.Size(),
+		})
+	}
+	return out
+}
+
+func intFromAny(v any) int {
+	switch x := v.(type) {
+	case float64:
+		return int(x)
+	case int:
+		return x
+	case int64:
+		return int(x)
+	}
+	return 0
+}
+
+func (c *Coordinator) buildOSLockCandidates() []int {
+	seen := map[int]bool{}
+	if hp := c.getHubPID(); hp > 0 {
+		seen[hp] = true
+	}
+	for _, d := range c.scanCLIDaemonFiles() {
+		if d.PID > 0 {
+			seen[d.PID] = true
+		}
+	}
+	out := make([]int, 0, len(seen))
+	for p := range seen {
+		out = append(out, p)
+	}
+	sort.Ints(out)
+	return out
+}
+
+func (c *Coordinator) isExternallyLocked(cid string, osCands []int) bool {
+	if !IsValidCID(cid) {
+		return false
+	}
+	lp := c.lockPathForCID(cid)
+	if !IsPresenceLockHeld(lp) {
+		return false
+	}
+	hubPID := c.getHubPID()
+	selfPID := os.Getpid()
+	if hubPID <= 0 {
+		return true
+	}
+	if osCands == nil {
+		osCands = c.buildOSLockCandidates()
+	}
+	supported, owners := FindOSLockOwners(lp, osCands)
+	if !supported {
+		return true
+	}
+	if len(owners) == 0 {
+		// Disambiguate transient unlock between probes.
+		return IsPresenceLockHeld(lp)
+	}
+	for _, p := range owners {
+		if p != hubPID && p != selfPID {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Coordinator) scanLockedCIDs(candidateCIDs []string) []string {
+	limit := min(len(candidateCIDs), MaxL1LockScan)
+	osCands := c.buildOSLockCandidates()
+	var locked []string
+	seen := map[string]bool{}
+	for _, cid := range candidateCIDs[:limit] {
+		if seen[cid] || !IsValidCID(cid) {
+			continue
+		}
+		seen[cid] = true
+		if c.isExternallyLocked(cid, osCands) {
+			locked = append(locked, cid)
+		}
+	}
+	return locked
+}
+
+// InvalidateL1Cache bumps the generation counter so any in-flight scan will not overwrite fresh state.
+func (c *Coordinator) InvalidateL1Cache() {
+	c.l1Mu.Lock()
+	c.l1Gen++
+	c.l1TS = time.Time{}
+	c.l1CIDs = nil
+	c.l1CurCache = map[string]l1CurEntry{}
+	c.l1Mu.Unlock()
+}
+
+func (c *Coordinator) triggerL1BackgroundRefresh(cands []string) {
+	if len(cands) == 0 {
+		return
+	}
+	clean := make([]string, 0, min(len(cands), MaxL1LockScan))
+	seen := map[string]bool{}
+	for _, cid := range cands {
+		if !seen[cid] && IsValidCID(cid) {
+			seen[cid] = true
+			clean = append(clean, cid)
+			if len(clean) >= MaxL1LockScan {
+				break
+			}
+		}
+	}
+	if len(clean) == 0 {
+		return
+	}
+
+	c.l1Mu.Lock()
+	if c.l1Refreshing {
+		// Merge deduplicated candidates into pending queue.
+		pseen := make(map[string]bool, len(c.l1Pending)+len(clean))
+		for _, p := range c.l1Pending {
+			pseen[p] = true
+		}
+		for _, cid := range clean {
+			if !pseen[cid] && len(c.l1Pending) < MaxL1LockScan {
+				pseen[cid] = true
+				c.l1Pending = append(c.l1Pending, cid)
+			}
+		}
+		c.l1Mu.Unlock()
+		return
+	}
+	c.l1Refreshing = true
+	genBefore := c.l1Gen
+	c.l1Mu.Unlock()
+
+	go func(batch []string, gen uint64) {
+		for {
+			locked := c.scanLockedCIDs(batch)
+			now := time.Now()
+			lockedSet := make(map[string]bool, len(locked))
+			for _, id := range locked {
+				lockedSet[id] = true
+			}
+
+			c.l1Mu.Lock()
+			if c.l1Gen == gen {
+				c.l1TS = now
+				c.l1CIDs = locked
+				if len(c.l1CurCache) > 256 {
+					c.l1CurCache = map[string]l1CurEntry{}
+				}
+				for _, cid := range batch {
+					c.l1CurCache[cid] = l1CurEntry{ts: now, locked: lockedSet[cid]}
+				}
+			}
+			if len(c.l1Pending) > 0 {
+				batch = c.l1Pending
+				c.l1Pending = nil
+				gen = c.l1Gen
+				c.l1Mu.Unlock()
+				continue
+			}
+			c.l1Refreshing = false
+			c.l1Mu.Unlock()
+			return
+		}
+	}(clean, genBefore)
+}
+
+// L1LockSnapshot returns (lockedCIDs, currentLocked) with non-blocking Stale-While-Revalidate semantics.
+func (c *Coordinator) L1LockSnapshot(candidateCIDs []string, currentCID string, nonBlocking bool) ([]string, bool) {
+	now := time.Now()
+	curS := strings.TrimSpace(currentCID)
+	curValid := IsValidCID(curS)
+
+	c.l1Mu.Lock()
+	genBefore := c.l1Gen
+	tsBefore := c.l1TS
+	cached := make([]string, len(c.l1CIDs))
+	copy(cached, c.l1CIDs)
+	curEntry, hasCurEntry := c.l1CurCache[curS]
+	c.l1Mu.Unlock()
+
+	cacheFresh := !tsBefore.IsZero() && now.Sub(tsBefore) < DefaultL1CacheTTL
+	var lockedList []string
+
+	if cacheFresh {
+		lockedList = cached
+	} else if nonBlocking {
+		lockedList = cached
+		staleCands := make([]string, 0, len(candidateCIDs)+1)
+		if curValid {
+			staleCands = append(staleCands, curS)
+		}
+		staleCands = append(staleCands, candidateCIDs...)
+		c.triggerL1BackgroundRefresh(staleCands)
+	} else {
+		allCands := make([]string, 0, len(candidateCIDs)+1)
+		if curValid {
+			allCands = append(allCands, curS)
+		}
+		allCands = append(allCands, candidateCIDs...)
+		lockedList = c.scanLockedCIDs(allCands)
+		c.l1Mu.Lock()
+		if c.l1Gen == genBefore {
+			c.l1TS = time.Now()
+			c.l1CIDs = make([]string, len(lockedList))
+			copy(c.l1CIDs, lockedList)
+		}
+		c.l1Mu.Unlock()
+	}
+
+	if !curValid {
+		return lockedList, false
+	}
+
+	reconcileCurInList := func(list []string, cid string, isLocked bool) []string {
+		out := make([]string, 0, len(list)+1)
+		if isLocked {
+			out = append(out, cid)
+		}
+		for _, id := range list {
+			if id != cid {
+				out = append(out, id)
+			}
+		}
+		return out
+	}
+
+	if hasCurEntry && now.Sub(curEntry.ts) < L1CurrentCIDTTL {
+		return reconcileCurInList(lockedList, curS, curEntry.locked), curEntry.locked
+	}
+
+	if nonBlocking {
+		if !IsPresenceLockHeld(c.lockPathForCID(curS)) {
+			// O(1) proof that current CID is unlocked. Guarded by l1Gen against concurrent InvalidateL1Cache.
+			c.l1Mu.Lock()
+			if c.l1Gen == genBefore {
+				if len(c.l1CurCache) > 256 {
+					c.l1CurCache = map[string]l1CurEntry{}
+				}
+				c.l1CurCache[curS] = l1CurEntry{ts: time.Now(), locked: false}
+				if c.l1TS.Equal(tsBefore) && !tsBefore.IsZero() {
+					c.l1CIDs = reconcileCurInList(c.l1CIDs, curS, false)
+				}
+			}
+			c.l1Mu.Unlock()
+			return reconcileCurInList(lockedList, curS, false), false
+		}
+		inList := false
+		for _, id := range lockedList {
+			if id == curS {
+				inList = true
+				break
+			}
+		}
+		cands := make([]string, 0, len(candidateCIDs)+1)
+		cands = append(cands, curS)
+		cands = append(cands, candidateCIDs...)
+		c.triggerL1BackgroundRefresh(cands)
+		return lockedList, inList
+	}
+
+	curLocked := c.isExternallyLocked(curS, nil)
+	lockedList = reconcileCurInList(lockedList, curS, curLocked)
+	c.l1Mu.Lock()
+	if c.l1Gen == genBefore {
+		if len(c.l1CurCache) > 256 {
+			c.l1CurCache = map[string]l1CurEntry{}
+		}
+		c.l1CurCache[curS] = l1CurEntry{ts: time.Now(), locked: curLocked}
+		if c.l1TS.Equal(tsBefore) && !tsBefore.IsZero() {
+			c.l1CIDs = reconcileCurInList(c.l1CIDs, curS, curLocked)
+		}
+	}
+	c.l1Mu.Unlock()
+	return lockedList, curLocked
+}
+
+func (c *Coordinator) getCLIServerPIDs() map[int]bool {
+	out := map[int]bool{}
+	lockP := filepath.Join(c.daemonDir, "cli-server.lock")
+	if _, err := os.Stat(lockP); err == nil {
+		if sup, owners := FindOSLockOwners(lockP, nil); sup {
+			for _, p := range owners {
+				out[p] = true
+			}
+		}
+	}
+	return out
+}
+
+func splitCmdlineArgs(cmdline string) []string {
+	var args []string
+	var cur strings.Builder
+	var quote rune
+	inTok := false
+	for _, r := range cmdline {
+		if quote != 0 {
+			if r == quote {
+				quote = 0
+			} else {
+				cur.WriteRune(r)
+			}
+			continue
+		}
+		switch r {
+		case '"', '\'':
+			quote = r
+			inTok = true
+		case ' ', '\t', '\r', '\n':
+			if inTok {
+				args = append(args, cur.String())
+				cur.Reset()
+				inTok = false
+			}
+		default:
+			cur.WriteRune(r)
+			inTok = true
+		}
+	}
+	if inTok {
+		args = append(args, cur.String())
+	}
+	return args
+}
+
+func cmdlineHasSubcommand(cmdline, sub string) bool {
+	fields := splitCmdlineArgs(cmdline)
+	for i := 1; i < len(fields); i++ {
+		f := strings.ToLower(fields[i])
+		if strings.HasPrefix(f, "-") {
+			continue
+		}
+		return f == sub
+	}
+	return false
+}
+
+// ClassifyProcessBloodline enforces strict Fail-Closed classification (only "cli_standalone" is eligible).
+func ClassifyProcessBloodline(ident *procutil.ProcessIdentity, dinfo *daemonFileInfo, hubPID, selfPID int, cliServerPIDs map[int]bool) (ownerKind, blockReason string) {
+	if ident == nil {
+		return "unknown", "unable to inspect locking process identity"
+	}
+	if ident.PID == selfPID || (hubPID > 0 && ident.PID == hubPID) {
+		return "hub_self", "locked by current Hub instance"
+	}
+	if cliServerPIDs[ident.PID] {
+		return "cli_shared_server", "locked by shared CLI server (refusing takeover)"
+	}
+	cmd := strings.TrimSpace(ident.Cmdline)
+	if cmd == "" {
+		return "unverifiable_cmdline", "unable to read process command line (fail-closed)"
+	}
+	low := strings.ToLower(cmd)
+	if strings.Contains(low, "--hub") || (dinfo != nil && strings.EqualFold(dinfo.SubclientType, "hub")) {
+		return "hub_other", "locked by another Hub process"
+	}
+	if strings.Contains(low, "--server") || strings.Contains(low, "cli-server") || cmdlineHasSubcommand(cmd, "server") {
+		return "cli_shared_server", "locked by shared CLI server (refusing takeover)"
+	}
+	ideHints := []string{"--type=", "electron", "antigravity.exe", "antigravity.app", "code.exe", "vscode"}
+	for _, h := range ideHints {
+		if strings.Contains(low, h) {
+			return "ide_or_external", "locked by IDE or non-CLI external process"
+		}
+	}
+	if ident.ExeName != "agy" && ident.ExeName != "agy.exe" {
+		return "ide_or_external", fmt.Sprintf("locked by non-agy process (%s)", ident.ExeName)
+	}
+	if dinfo == nil {
+		return "unknown_agy", "no matching CLI daemon metadata file found"
+	}
+	if !strings.EqualFold(dinfo.SubclientType, "cli") {
+		return "non_cli_daemon", fmt.Sprintf("daemon subclientType is %q, not cli", dinfo.SubclientType)
+	}
+	return "cli_standalone", ""
+}
+
+func (c *Coordinator) cliRPCPost(ctx context.Context, port int, csrf, method string, payload map[string]any) (map[string]any, error) {
+	u := fmt.Sprintf("http://127.0.0.1:%d/exa.language_server_pb.LanguageServerService/%s", port, method)
+	b, _ := json.Marshal(payload)
+	rctx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(rctx, http.MethodPost, u, bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
+	req.Host = fmt.Sprintf("localhost:%d", port)
+	req.Header.Set("Origin", fmt.Sprintf("http://localhost:%d", port))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-codeium-csrf-token", csrf)
+
+	resp, err := c.localClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	if len(raw) == 0 {
+		return map[string]any{}, nil
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *Coordinator) buildHubImpact(cid string, targetStepCount *int) map[string]any {
+	loaded := false
+	if c.cb.IsCIDLoaded != nil {
+		loaded = c.cb.IsCIDLoaded(cid)
+	}
+	var hubStep *int
+	if c.cb.HubStepForCID != nil {
+		hubStep = c.cb.HubStepForCID(cid)
+	}
+	staleSteps := 0
+	hubBusy := 0
+	if c.cb.SyncStatusSnapshot != nil {
+		snap := c.cb.SyncStatusSnapshot(cid)
+		staleSteps = snap.CurrentStaleSteps
+		hubBusy = snap.HubBusyCount
+	}
+	if loaded && hubStep != nil && targetStepCount != nil && *targetStepCount > *hubStep {
+		if diff := *targetStepCount - *hubStep; diff > staleSteps {
+			staleSteps = diff
+		}
+	}
+	reloading := false
+	cooldown := 0.0
+	if c.cb.RestartStatus != nil {
+		reloading, cooldown = c.cb.RestartStatus()
+	}
+	return map[string]any{
+		"hub_loaded_cid":          loaded,
+		"hub_step_count":          hubStep,
+		"hub_stale_steps":         staleSteps,
+		"requires_hub_restart":    loaded && staleSteps > 0,
+		"hub_busy_count":          hubBusy,
+		"reloading":               reloading,
+		"cooldown_remaining_secs": cooldown,
+	}
+}
+
+// Inspect executes Phase 1 of the takeover state machine.
+func (c *Coordinator) Inspect(ctx context.Context, cid string) (int, map[string]any) {
+	cidS := strings.TrimSpace(cid)
+	if !IsValidCID(cidS) {
+		return 400, map[string]any{"ok": false, "error": "invalid_cid", "block_reason": "invalid conversation ID"}
+	}
+
+	c.execMu.Lock()
+	if c.execActive {
+		c.execMu.Unlock()
+		return 409, map[string]any{"ok": false, "error": "takeover_in_progress", "block_reason": "another takeover is currently in progress"}
+	}
+	epochBefore := c.execEpoch
+	c.execMu.Unlock()
+
+	select {
+	case c.inspectSem <- struct{}{}:
+		defer func() { <-c.inspectSem }()
+	default:
+		return 429, map[string]any{
+			"ok":                      false,
+			"error":                   "inspect_busy",
+			"block_reason":            "too many concurrent inspect requests",
+			"cooldown_remaining_secs": 1.0,
+		}
+	}
+
+	return c.inspectInner(ctx, cidS, epochBefore)
+}
+
+func (c *Coordinator) inspectInner(ctx context.Context, cid string, epochBefore uint64) (int, map[string]any) {
+	lp := c.lockPathForCID(cid)
+	if !IsPresenceLockHeld(lp) {
+		return 200, map[string]any{
+			"ok":           true,
+			"cid":          cid,
+			"lock_held":    false,
+			"can_takeover": false,
+			"owner_kind":   "none",
+			"block_reason": "conversation lock is not currently held",
+			"risk_level":   "none",
+			"hub_impact":   c.buildHubImpact(cid, nil),
+		}
+	}
+
+	hubPID := c.getHubPID()
+	selfPID := os.Getpid()
+	daemons := c.scanCLIDaemonFiles()
+	byPID := make(map[int]*daemonFileInfo, len(daemons))
+	osCands := make([]int, 0, len(daemons)+1)
+	if hubPID > 0 {
+		osCands = append(osCands, hubPID)
+	}
+	for i := range daemons {
+		byPID[daemons[i].PID] = &daemons[i]
+		osCands = append(osCands, daemons[i].PID)
+	}
+
+	osSupported, osOwners := FindOSLockOwners(lp, osCands)
+	var extOwners []int
+	hubInOwners := false
+	for _, p := range osOwners {
+		if p == hubPID || p == selfPID {
+			if p == hubPID {
+				hubInOwners = true
+			}
+			continue
+		}
+		extOwners = append(extOwners, p)
+	}
+
+	if osSupported && len(extOwners) == 0 && hubInOwners {
+		return 200, map[string]any{
+			"ok":           true,
+			"cid":          cid,
+			"lock_held":    false,
+			"can_takeover": false,
+			"owner_kind":   "hub_self",
+			"block_reason": "locked by current Hub instance",
+			"risk_level":   "none",
+			"hub_impact":   c.buildHubImpact(cid, nil),
+		}
+	}
+
+	var targetPID int
+	var targetDaemon *daemonFileInfo
+	if osSupported {
+		if len(extOwners) > 1 {
+			return 200, map[string]any{
+				"ok":           true,
+				"cid":          cid,
+				"lock_held":    true,
+				"can_takeover": false,
+				"owner_kind":   "ambiguous_multi_owner",
+				"block_reason": "multiple external processes hold this lock",
+				"risk_level":   "blocked",
+				"hub_impact":   c.buildHubImpact(cid, nil),
+			}
+		}
+		if len(extOwners) == 0 {
+			return 200, map[string]any{
+				"ok":           true,
+				"cid":          cid,
+				"lock_held":    true,
+				"can_takeover": false,
+				"owner_kind":   "unknown",
+				"block_reason": "unable to identify lock owner process",
+				"risk_level":   "blocked",
+				"hub_impact":   c.buildHubImpact(cid, nil),
+			}
+		}
+		targetPID = extOwners[0]
+		targetDaemon = byPID[targetPID]
+	} else {
+		// Fallback when OS owner query is unsupported: probe live CLI daemons for cid ownership.
+		var matches []*daemonFileInfo
+		for i := range daemons {
+			d := &daemons[i]
+			if d.PID == hubPID || d.PID == selfPID || d.HTTPPort <= 0 || d.CSRFToken == "" {
+				continue
+			}
+			if resp, err := c.cliRPCPost(ctx, d.HTTPPort, d.CSRFToken, "GetAllCascadeTrajectories", map[string]any{}); err == nil {
+				if sums, ok := resp["trajectorySummaries"].(map[string]any); ok {
+					if _, has := sums[cid]; has {
+						matches = append(matches, d)
+					}
+				}
+			}
+		}
+		if len(matches) > 1 {
+			return 200, map[string]any{
+				"ok": true, "cid": cid, "lock_held": true, "can_takeover": false,
+				"owner_kind": "ambiguous_multi_owner", "block_reason": "multiple CLI processes own this conversation",
+				"risk_level": "blocked", "hub_impact": c.buildHubImpact(cid, nil),
+			}
+		}
+		if len(matches) == 0 {
+			return 200, map[string]any{
+				"ok": true, "cid": cid, "lock_held": true, "can_takeover": false,
+				"owner_kind": "unknown", "block_reason": "no matching standalone CLI process found",
+				"risk_level": "blocked", "hub_impact": c.buildHubImpact(cid, nil),
+			}
+		}
+		targetDaemon = matches[0]
+		targetPID = targetDaemon.PID
+	}
+
+	ident := procutil.GetProcessIdentity(targetPID)
+	ownerKind, blockReason := ClassifyProcessBloodline(ident, targetDaemon, hubPID, selfPID, c.getCLIServerPIDs())
+	if ownerKind != "cli_standalone" {
+		procName := ""
+		if ident != nil {
+			procName = ident.ExeName
+		}
+		return 200, map[string]any{
+			"ok":           true,
+			"cid":          cid,
+			"lock_held":    true,
+			"can_takeover": false,
+			"owner_kind":   ownerKind,
+			"block_reason": blockReason,
+			"risk_level":   "blocked",
+			"target_cli":   map[string]any{"pid": targetPID, "process_name": procName},
+			"hub_impact":   c.buildHubImpact(cid, nil),
+		}
+	}
+
+	if ident.CreateTime == "" {
+		return 200, map[string]any{
+			"ok": true, "cid": cid, "lock_held": true, "can_takeover": false,
+			"owner_kind": "unverifiable_ctime", "block_reason": "cannot verify process creation time",
+			"risk_level": "blocked", "target_cli": map[string]any{"pid": targetPID, "process_name": ident.ExeName},
+			"hub_impact": c.buildHubImpact(cid, nil),
+		}
+	}
+
+	resp, err := c.cliRPCPost(ctx, targetDaemon.HTTPPort, targetDaemon.CSRFToken, "GetAllCascadeTrajectories", map[string]any{})
+	var sums map[string]any
+	if err == nil {
+		sums, _ = resp["trajectorySummaries"].(map[string]any)
+	}
+	if sums == nil {
+		return 200, map[string]any{
+			"ok": true, "cid": cid, "lock_held": true, "can_takeover": false,
+			"owner_kind": "cli_rpc_unreachable", "block_reason": "target CLI RPC unreachable",
+			"risk_level": "blocked", "target_cli": map[string]any{"pid": targetPID, "process_name": ident.ExeName},
+			"hub_impact": c.buildHubImpact(cid, nil),
+		}
+	}
+	rawTarget, hasCID := sums[cid]
+	if !hasCID {
+		return 200, map[string]any{
+			"ok": true, "cid": cid, "lock_held": true, "can_takeover": false,
+			"owner_kind": "cli_rpc_unreachable", "block_reason": "target CLI does not host this conversation",
+			"risk_level": "blocked", "target_cli": map[string]any{"pid": targetPID, "process_name": ident.ExeName},
+			"hub_impact": c.buildHubImpact(cid, nil),
+		}
+	}
+	if len(sums) != 1 {
+		return 200, map[string]any{
+			"ok": true, "cid": cid, "lock_held": true, "can_takeover": false,
+			"owner_kind": "cli_multi_session", "block_reason": fmt.Sprintf("target CLI hosts %d sessions (only single-session CLI may be taken over)", len(sums)),
+			"risk_level": "blocked", "target_cli": map[string]any{"pid": targetPID, "process_name": ident.ExeName},
+			"hub_impact": c.buildHubImpact(cid, nil),
+		}
+	}
+
+	targetSummary, _ := rawTarget.(map[string]any)
+	targetStatus, _ := targetSummary["status"].(string)
+	targetStatus = strings.TrimSpace(targetStatus)
+	isIdle := targetStatus == "CASCADE_RUN_STATUS_IDLE"
+	targetSteps := syncer.ParseSummaryStepCount(targetSummary)
+	riskLevel := "high"
+	if isIdle {
+		riskLevel = "low"
+	}
+	hubImpact := c.buildHubImpact(cid, targetSteps)
+
+	// Re-check execEpoch before issuing confirm token.
+	c.execMu.Lock()
+	if c.execActive || c.execEpoch != epochBefore {
+		c.execMu.Unlock()
+		return 409, map[string]any{"ok": false, "error": "takeover_in_progress", "block_reason": "concurrent takeover state changed"}
+	}
+	c.execMu.Unlock()
+
+	tokBytes := make([]byte, 24)
+	_, _ = rand.Read(tokBytes)
+	tok := "tk_" + base64.RawURLEncoding.EncodeToString(tokBytes)
+	now := time.Now()
+	hubLoaded, _ := hubImpact["hub_loaded_cid"].(bool)
+	hubStale, _ := hubImpact["hub_stale_steps"].(int)
+
+	entry := &confirmEntry{
+		CID:           cid,
+		PID:           targetPID,
+		CreateTime:    ident.CreateTime,
+		HTTPPort:      targetDaemon.HTTPPort,
+		DaemonFile:    targetDaemon.File,
+		CSRFToken:     targetDaemon.CSRFToken,
+		Status:        targetStatus,
+		StepCount:     targetSteps,
+		TotalSessions: 1,
+		HubLoadedCID:  hubLoaded,
+		HubStaleSteps: hubStale,
+		CreatedAt:     now,
+		ExpiresAt:     now.Add(ConfirmTokenTTL),
+	}
+
+	c.tokenMu.Lock()
+	for k, v := range c.tokens {
+		if now.After(v.ExpiresAt) {
+			delete(c.tokens, k)
+		}
+	}
+	for len(c.tokens) >= MaxConfirmTokens {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, v := range c.tokens {
+			if oldestKey == "" || v.CreatedAt.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = v.CreatedAt
+			}
+		}
+		delete(c.tokens, oldestKey)
+	}
+	c.tokens[tok] = entry
+	c.tokenMu.Unlock()
+
+	return 200, map[string]any{
+		"ok":                    true,
+		"cid":                   cid,
+		"lock_held":             true,
+		"can_takeover":          true,
+		"owner_kind":            "cli_standalone",
+		"block_reason":          "",
+		"risk_level":            riskLevel,
+		"confirm_token":         tok,
+		"token_expires_in_secs": int(ConfirmTokenTTL.Seconds()),
+		"target_cli": map[string]any{
+			"pid":               targetPID,
+			"process_name":      ident.ExeName,
+			"cli_version":       targetDaemon.CLIVersion,
+			"total_sessions":    1,
+			"target_status":     targetStatus,
+			"target_step_count": targetSteps,
+			"is_idle":           isIdle,
+		},
+		"hub_impact": hubImpact,
+	}
+}
+
+// Execute runs Phase 2 of the takeover state machine under a singleflight lock with single-use token consumption.
+func (c *Coordinator) Execute(ctx context.Context, cid, confirmToken string, allowCancelRunning, forceHubRestart bool) (int, map[string]any) {
+	cidS := strings.TrimSpace(cid)
+	if !IsValidCID(cidS) {
+		return 400, map[string]any{"ok": false, "error": "invalid_cid", "detail": "invalid conversation ID"}
+	}
+	tokS := strings.TrimSpace(confirmToken)
+	if tokS == "" {
+		return 400, map[string]any{"ok": false, "error": "invalid_confirm_token", "detail": "missing confirm_token"}
+	}
+
+	c.execMu.Lock()
+	if c.execActive {
+		c.execMu.Unlock()
+		return 409, map[string]any{"ok": false, "reason": "takeover_in_progress", "detail": "another takeover is already running"}
+	}
+	c.execActive = true
+	c.execEpoch++
+	c.execMu.Unlock()
+	defer func() {
+		c.execMu.Lock()
+		c.execActive = false
+		c.execMu.Unlock()
+		c.InvalidateL1Cache()
+	}()
+
+	// Consume single-use token immediately (cannot be replayed regardless of outcome).
+	c.tokenMu.Lock()
+	entry := c.tokens[tokS]
+	delete(c.tokens, tokS)
+	lastSuccess := c.cidCooldown[cidS]
+	c.tokenMu.Unlock()
+
+	now := time.Now()
+	if entry == nil || entry.CID != cidS || now.After(entry.ExpiresAt) {
+		return 409, map[string]any{"ok": false, "reason": "stale_confirm_token", "detail": "confirm token expired or invalid; re-inspect required"}
+	}
+	if !lastSuccess.IsZero() {
+		if rem := (CIDSuccessCooldown - now.Sub(lastSuccess)).Seconds(); rem > 0 {
+			return 429, map[string]any{
+				"ok":                      false,
+				"reason":                  "takeover_cooldown",
+				"cooldown_remaining_secs": float64(int(rem*10+0.5)) / 10.0,
+				"detail":                  "recent takeover cooldown active",
+			}
+		}
+	}
+
+	if c.cb.RestartStatus != nil {
+		if reloading, _ := c.cb.RestartStatus(); reloading {
+			return 409, map[string]any{"ok": false, "reason": "hub_restarting", "detail": "Hub is currently restarting"}
+		}
+	}
+	// Pre-check Hub readiness BEFORE killing the CLI so we never leave the user stranded if Hub is down.
+	if c.cb.GetHubPID != nil && c.getHubPID() <= 0 {
+		return 503, map[string]any{"ok": false, "reason": "hub_not_ready", "detail": "Hub process is not running"}
+	}
+
+	// Capture daemon file lstat before termination for safe post-exit cleanup.
+	preDaemonFI, _ := os.Lstat(entry.DaemonFile)
+
+	// Terminate verified process with pre-kill RPC verification + takeover event receipt.
+	preKill := func() (bool, string, map[string]any) {
+		ok, reason, extra := c.finalVerifyAndQuiesce(ctx, entry, allowCancelRunning)
+		if !ok {
+			return false, reason, extra
+		}
+		c.writeTakeoverEvent(entry.PID, entry.CID, entry.CreateTime)
+		return true, "", nil
+	}
+
+	cliStopped := false
+	if procutil.PIDMatchesCreateTime(entry.PID, entry.CreateTime) {
+		ok, reason, extra := terminatePIDVerified(entry.PID, entry.CreateTime, preKill)
+		if !ok {
+			c.removeTakeoverEvent(entry.PID)
+			out := map[string]any{"ok": false, "reason": reason, "cli_stopped": false, "lock_released": false}
+			for k, v := range extra {
+				out[k] = v
+			}
+			status := 503
+			if reason == "state_drifted" || reason == "cli_running_requires_cancel" || reason == "cli_busy_timeout" {
+				status = 409
+			}
+			return status, out
+		}
+		cliStopped = true
+	}
+
+	// Wait up to LockReleaseWait for external lock release.
+	released := false
+	deadline := time.Now().Add(LockReleaseWait)
+	for time.Now().Before(deadline) {
+		if !c.isExternallyLocked(cidS, nil) {
+			released = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !released {
+		_, owners := FindOSLockOwners(c.lockPathForCID(cidS), nil)
+		return 503, map[string]any{
+			"ok":               false,
+			"reason":           "lock_still_held",
+			"cli_stopped":      cliStopped,
+			"lock_released":    false,
+			"remaining_owners": owners,
+		}
+	}
+
+	// Safe cleanup of stale daemon/cli_<port>.json (3-way check: PID dead + port refused + lstat unchanged).
+	c.cleanupStaleDaemonFile(entry, preDaemonFI)
+
+	// Read fresh on-disk step count.
+	dbSteps := syncer.ReadConvDBStepCount(filepath.Join(c.convsDir, cidS+".db"))
+
+	// Trigger fast-path sync / refresh inspection.
+	synced := 0
+	hubBusyCount := 0
+	refreshFailed := false
+	refreshStaleCount := 0
+	if c.cb.RefreshAndInspect != nil {
+		res := c.cb.RefreshAndInspect(ctx)
+		if v, ok := res["synced"].(int); ok {
+			synced = v
+		}
+		if v, ok := res["hub_busy_count"].(int); ok {
+			hubBusyCount = v
+		}
+		if v, ok := res["stale_count"].(int); ok {
+			refreshStaleCount = v
+		}
+		if okVal, _ := res["ok"].(bool); !okVal {
+			reason, _ := res["reason"].(string)
+			if reason == "hub_not_ready" {
+				return 503, map[string]any{"ok": false, "reason": "hub_not_ready", "cli_stopped": cliStopped, "lock_released": true, "db_step_count": dbSteps}
+			}
+			refreshFailed = true
+		}
+	}
+
+	hubLoaded := c.cb.IsCIDLoaded != nil && c.cb.IsCIDLoaded(cidS)
+	var hubStep *int
+	if c.cb.HubStepForCID != nil {
+		hubStep = c.cb.HubStepForCID(cidS)
+	}
+	curSnapStale := 0
+	if c.cb.SyncStatusSnapshot != nil {
+		curSnapStale = c.cb.SyncStatusSnapshot(cidS).CurrentStaleSteps
+	}
+	// Fail-Closed restart decision: restart if forced, if disk steps exceed hub steps, if inspect/sync observed stale steps,
+	// or if hub already loaded the CID and we could not prove freshness (dbSteps == nil or RefreshAndInspect failed).
+	stepsStale := hubLoaded && dbSteps != nil && (hubStep == nil || *dbSteps > *hubStep)
+	knownStale := (hubLoaded || entry.HubLoadedCID) && (entry.HubStaleSteps > 0 || curSnapStale > 0 || refreshStaleCount > 0)
+	unverifiableFresh := hubLoaded && (dbSteps == nil || refreshFailed)
+	needRestart := forceHubRestart || stepsStale || knownStale || unverifiableFresh
+
+	if !needRestart || c.cb.RequestHubRestart == nil {
+		c.recordCIDCooldown(cidS)
+		if c.cb.TriggerSync != nil {
+			c.cb.TriggerSync(true)
+		}
+		return 200, map[string]any{
+			"ok":            true,
+			"action":        "taken_over_without_restart",
+			"cli_stopped":   cliStopped,
+			"lock_released": true,
+			"db_step_count": dbSteps,
+			"synced":        synced,
+		}
+	}
+
+	if hubBusyCount > 0 && !forceHubRestart {
+		return 409, map[string]any{
+			"ok":             false,
+			"action":         "hub_busy_after_unlock",
+			"reason":         "hub_busy",
+			"cli_stopped":    cliStopped,
+			"lock_released":  true,
+			"db_step_count":  dbSteps,
+			"hub_busy_count": hubBusyCount,
+			"detail":         "CLI lock released, but Hub has active tasks; confirm force_hub_restart to proceed",
+		}
+	}
+
+	ok, rsReason, rsCooldown := c.cb.RequestHubRestart()
+	if !ok {
+		if rsReason == "cooldown" {
+			return 429, map[string]any{
+				"ok":                      false,
+				"action":                  "hub_cooldown_after_unlock",
+				"reason":                  "cooldown",
+				"cli_stopped":             cliStopped,
+				"lock_released":           true,
+				"db_step_count":           dbSteps,
+				"cooldown_remaining_secs": rsCooldown,
+				"detail":                  "Hub restart cooldown active",
+			}
+		}
+		if rsReason == "restarting" {
+			c.recordCIDCooldown(cidS)
+			return 202, map[string]any{
+				"ok":            true,
+				"action":        "restarting_hub",
+				"cli_stopped":   cliStopped,
+				"lock_released": true,
+				"db_step_count": dbSteps,
+			}
+		}
+		if rsReason == "" {
+			rsReason = "hub_restart_unavailable"
+		}
+		return 503, map[string]any{
+			"ok":            false,
+			"reason":        rsReason,
+			"cli_stopped":   cliStopped,
+			"lock_released": true,
+			"db_step_count": dbSteps,
+		}
+	}
+
+	c.recordCIDCooldown(cidS)
+	return 202, map[string]any{
+		"ok":            true,
+		"action":        "restarting_hub",
+		"cli_stopped":   cliStopped,
+		"lock_released": true,
+		"db_step_count": dbSteps,
+	}
+}
+
+func (c *Coordinator) recordCIDCooldown(cid string) {
+	c.tokenMu.Lock()
+	c.cidCooldown[cid] = time.Now()
+	c.tokenMu.Unlock()
+}
+
+func (c *Coordinator) finalVerifyAndQuiesce(ctx context.Context, entry *confirmEntry, allowCancelRunning bool) (bool, string, map[string]any) {
+	resp, err := c.cliRPCPost(ctx, entry.HTTPPort, entry.CSRFToken, "GetAllCascadeTrajectories", map[string]any{})
+	if err != nil {
+		return false, "cli_rpc_unreachable", map[string]any{"detail": err.Error()}
+	}
+	sums, _ := resp["trajectorySummaries"].(map[string]any)
+	if len(sums) != 1 {
+		return false, "state_drifted", map[string]any{"detail": "target CLI session count drifted"}
+	}
+	rawSum, ok := sums[entry.CID].(map[string]any)
+	if !ok {
+		return false, "state_drifted", map[string]any{"detail": "target CLI no longer holds conversation"}
+	}
+	actualStatus := strings.TrimSpace(fmt.Sprint(rawSum["status"]))
+	if actualStatus == "<nil>" {
+		actualStatus = ""
+	}
+	actualSteps := syncer.ParseSummaryStepCount(rawSum)
+	isIdle := actualStatus == "CASCADE_RUN_STATUS_IDLE"
+
+	if actualSteps == nil && entry.StepCount != nil {
+		return false, "state_drifted", map[string]any{"detail": "step count became unverifiable"}
+	}
+	if entry.StepCount != nil && actualSteps != nil {
+		if *actualSteps < *entry.StepCount {
+			return false, "state_drifted", map[string]any{
+				"expected_steps": *entry.StepCount,
+				"actual_steps":   *actualSteps,
+			}
+		}
+		// In IDLE (or when not authorized to cancel a running CLI), any forward step progress drifts from the inspected token!
+		if (entry.Status == "CASCADE_RUN_STATUS_IDLE" || !allowCancelRunning) && *actualSteps != *entry.StepCount {
+			return false, "state_drifted", map[string]any{
+				"expected_status": entry.Status,
+				"actual_status":   actualStatus,
+				"expected_steps":  *entry.StepCount,
+				"actual_steps":    *actualSteps,
+			}
+		}
+	}
+
+	if !isIdle {
+		if !allowCancelRunning {
+			return false, "cli_running_requires_cancel", map[string]any{"actual_status": actualStatus}
+		}
+		if _, err := c.cliRPCPost(ctx, entry.HTTPPort, entry.CSRFToken, "CancelCascadeInvocation", map[string]any{"cascadeId": entry.CID}); err != nil {
+			return false, "cancel_rpc_failed", map[string]any{"detail": err.Error()}
+		}
+		deadline := time.Now().Add(CancelWaitTimeout)
+		idleReached := false
+		var lastSteps *int
+		for time.Now().Before(deadline) {
+			time.Sleep(200 * time.Millisecond)
+			r2, err := c.cliRPCPost(ctx, entry.HTTPPort, entry.CSRFToken, "GetAllCascadeTrajectories", map[string]any{})
+			if err != nil {
+				continue
+			}
+			s2, _ := r2["trajectorySummaries"].(map[string]any)
+			if len(s2) != 1 {
+				return false, "state_drifted", map[string]any{"detail": "target CLI session count changed during cancel"}
+			}
+			sm2, ok := s2[entry.CID].(map[string]any)
+			if !ok {
+				return false, "state_drifted", map[string]any{"detail": "target conversation disappeared during cancel"}
+			}
+			st2 := strings.TrimSpace(fmt.Sprint(sm2["status"]))
+			if st2 == "CASCADE_RUN_STATUS_IDLE" {
+				idleReached = true
+				lastSteps = syncer.ParseSummaryStepCount(sm2)
+				break
+			}
+		}
+		if !idleReached {
+			return false, "cli_busy_timeout", map[string]any{"detail": "CLI did not become idle after cancel"}
+		}
+		// Fail-Closed PostCancelQuiet re-verification
+		time.Sleep(PostCancelQuiet)
+		r3, err := c.cliRPCPost(ctx, entry.HTTPPort, entry.CSRFToken, "GetAllCascadeTrajectories", map[string]any{})
+		if err != nil {
+			return false, "state_drifted", map[string]any{"detail": "post-cancel quiet verification RPC failed: " + err.Error()}
+		}
+		s3, _ := r3["trajectorySummaries"].(map[string]any)
+		if len(s3) != 1 {
+			return false, "state_drifted", map[string]any{"detail": "target CLI session count drifted during quiet window"}
+		}
+		sm3, ok := s3[entry.CID].(map[string]any)
+		if !ok {
+			return false, "state_drifted", map[string]any{"detail": "target conversation missing during quiet window"}
+		}
+		st3 := strings.TrimSpace(fmt.Sprint(sm3["status"]))
+		if st3 != "CASCADE_RUN_STATUS_IDLE" {
+			return false, "cli_busy_timeout", map[string]any{"detail": "CLI resumed activity during quiet window"}
+		}
+		st3Steps := syncer.ParseSummaryStepCount(sm3)
+		if lastSteps != nil && (st3Steps == nil || *st3Steps != *lastSteps) {
+			return false, "state_drifted", map[string]any{"detail": "step count changed during quiet window"}
+		}
+	}
+	return true, "", nil
+}
+
+func (c *Coordinator) cleanupStaleDaemonFile(entry *confirmEntry, preFI os.FileInfo) {
+	if entry.DaemonFile == "" || preFI == nil {
+		return
+	}
+	if procutil.IsPIDAlive(entry.PID) {
+		return
+	}
+	if entry.HTTPPort > 0 {
+		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", entry.HTTPPort), 200*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			return
+		}
+	}
+	curFI, err := os.Lstat(entry.DaemonFile)
+	if err != nil || curFI.Mode()&os.ModeSymlink != 0 {
+		return
+	}
+	if curFI.ModTime().UnixNano() != preFI.ModTime().UnixNano() || curFI.Size() != preFI.Size() {
+		return
+	}
+	_ = os.Remove(entry.DaemonFile)
+}
+
+func (c *Coordinator) writeTakeoverEvent(pid int, cid, createTime string) {
+	if c.eventsDir == "" || pid <= 0 {
+		return
+	}
+	if err := os.MkdirAll(c.eventsDir, 0o700); err != nil {
+		return
+	}
+	if fi, err := os.Lstat(c.eventsDir); err != nil || fi.Mode()&os.ModeSymlink != 0 {
+		return
+	}
+	// Lazily prune stale receipts older than 300s.
+	if entries, err := os.ReadDir(c.eventsDir); err == nil {
+		now := time.Now()
+		for _, e := range entries {
+			if !strings.HasSuffix(e.Name(), ".json") {
+				continue
+			}
+			p := filepath.Join(c.eventsDir, e.Name())
+			if fi, err := os.Lstat(p); err == nil && fi.Mode()&os.ModeSymlink == 0 {
+				if now.Sub(fi.ModTime()).Seconds() > TakeoverEventMaxAgeSec {
+					_ = os.Remove(p)
+				}
+			}
+		}
+	}
+
+	target := filepath.Join(c.eventsDir, fmt.Sprintf("%d.json", pid))
+	if fi, err := os.Lstat(target); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return
+	}
+	payload := map[string]any{
+		"pid":         pid,
+		"cid":         cid,
+		"create_time": createTime,
+		"reason":      "web_takeover",
+		"at":          float64(time.Now().UnixNano()) / 1e9,
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	tmp := filepath.Join(c.eventsDir, fmt.Sprintf(".%d.%d.%d.tmp", pid, os.Getpid(), time.Now().UnixNano()))
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		slog.Debug("write takeover event temp failed", "error", err)
+		return
+	}
+	if runtime.GOOS != "windows" {
+		_ = os.Chmod(tmp, 0o600)
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		_ = os.Remove(tmp)
+	}
+}
+
+func (c *Coordinator) removeTakeoverEvent(pid int) {
+	if c.eventsDir == "" || pid <= 0 {
+		return
+	}
+	target := filepath.Join(c.eventsDir, fmt.Sprintf("%d.json", pid))
+	if fi, err := os.Lstat(target); err == nil && fi.Mode()&os.ModeSymlink == 0 {
+		_ = os.Remove(target)
+	}
+}

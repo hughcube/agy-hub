@@ -1,0 +1,462 @@
+package probe
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	xproxy "golang.org/x/net/proxy"
+
+	"github.com/hughcube/agy-hub/internal/config"
+)
+
+// DefaultExternalUA is a neutral browser User-Agent for outbound probes & asset proxy fetches.
+const DefaultExternalUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+// Status represents a thread-safe snapshot of the network stability prober.
+type Status struct {
+	Enabled         bool     `json:"enabled"`
+	State           string   `json:"state"`
+	URL             string   `json:"url"`
+	Method          string   `json:"method"`
+	Streak          int      `json:"streak"`
+	Required        int      `json:"required"`
+	Attempts        int      `json:"attempts"`
+	LastStatus      *int     `json:"last_status"`
+	LastLatencyMs   *float64 `json:"last_latency_ms"`
+	LastError       string   `json:"last_error"`
+	LastCheckedAt   *float64 `json:"last_checked_at"`
+	ReadyAt         *float64 `json:"ready_at"`
+	EffectiveProxy  string   `json:"effective_proxy,omitempty"`
+}
+
+func lowerEnvPreferLower(env map[string]string) map[string]string {
+	out := make(map[string]string, len(env))
+	for k, v := range env {
+		lk := strings.ToLower(k)
+		if k != lk {
+			out[lk] = v
+		}
+	}
+	for k, v := range env {
+		if k == strings.ToLower(k) {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func normalizeProxyScheme(raw, defaultScheme string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.Contains(s, "://") {
+		return s
+	}
+	return defaultScheme + "://" + s
+}
+
+func isSOCKSProxy(u string) bool {
+	low := strings.ToLower(strings.TrimSpace(u))
+	return strings.HasPrefix(low, "socks://") ||
+		strings.HasPrefix(low, "socks4://") ||
+		strings.HasPrefix(low, "socks4a://") ||
+		strings.HasPrefix(low, "socks5://") ||
+		strings.HasPrefix(low, "socks5h://")
+}
+
+// IsBypassedByNoProxy evaluates NO_PROXY / no_proxy (CIDR, IP, port, wildcard, suffix).
+func IsBypassedByNoProxy(rawURL string, env map[string]string) bool {
+	if len(env) == 0 {
+		return false
+	}
+	lowered := lowerEnvPreferLower(env)
+	noProxy := strings.TrimSpace(lowered["no_proxy"])
+	if noProxy == "" {
+		return false
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	urlPort := 443
+	if scheme == "http" {
+		urlPort = 80
+	}
+	if p := u.Port(); p != "" {
+		if pn, err := strconv.Atoi(p); err == nil {
+			urlPort = pn
+		}
+	}
+	hostIP := net.ParseIP(host)
+
+	for _, entry := range strings.Split(noProxy, ",") {
+		tok := strings.ToLower(strings.TrimSpace(entry))
+		if tok == "" {
+			continue
+		}
+		if tok == "*" {
+			return true
+		}
+		entryPort := -1
+		if strings.HasPrefix(tok, "[") {
+			if idx := strings.IndexByte(tok, ']'); idx != -1 {
+				rest := tok[idx+1:]
+				tok = tok[1:idx]
+				if strings.HasPrefix(rest, ":") {
+					if pn, err := strconv.Atoi(rest[1:]); err == nil {
+						entryPort = pn
+					}
+				}
+			}
+		} else if !strings.Contains(tok, "/") && strings.Count(tok, ":") == 1 {
+			parts := strings.SplitN(tok, ":", 2)
+			if pn, err := strconv.Atoi(parts[1]); err == nil {
+				tok = parts[0]
+				entryPort = pn
+			}
+		}
+		if entryPort != -1 && entryPort != urlPort {
+			continue
+		}
+		if strings.Contains(tok, "/") && hostIP != nil {
+			if _, ipNet, err := net.ParseCIDR(tok); err == nil && ipNet.Contains(hostIP) {
+				return true
+			}
+			continue
+		}
+		if hostIP != nil {
+			if ip := net.ParseIP(tok); ip != nil && ip.Equal(hostIP) {
+				return true
+			}
+			continue
+		}
+		if strings.HasPrefix(tok, ".") {
+			if host == tok[1:] || strings.HasSuffix(host, tok) {
+				return true
+			}
+		} else if host == tok || strings.HasSuffix(host, "."+tok) {
+			return true
+		}
+	}
+	return false
+}
+
+// ResolveEffectiveProxy determines the effective proxy URL for targetURL given env.
+// If scheme_proxy is explicitly set to "", direct connection is enforced (no fallback to all_proxy).
+func ResolveEffectiveProxy(targetURL string, env map[string]string) string {
+	if IsBypassedByNoProxy(targetURL, env) {
+		return ""
+	}
+	if env == nil {
+		return ""
+	}
+	lowered := lowerEnvPreferLower(env)
+	u, err := url.Parse(targetURL)
+	if err != nil {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme == "" {
+		scheme = "https"
+	}
+	schemeKey := scheme + "_proxy"
+	if val, present := lowered[schemeKey]; present {
+		trimmed := strings.TrimSpace(val)
+		if trimmed == "" {
+			return ""
+		}
+		return normalizeProxyScheme(trimmed, "http")
+	}
+	if ap := strings.TrimSpace(lowered["all_proxy"]); ap != "" {
+		return normalizeProxyScheme(ap, "http")
+	}
+	for _, sk := range []string{"socks_proxy", "socks5h_proxy", "socks5_proxy", "socks4a_proxy", "socks4_proxy"} {
+		if sv := strings.TrimSpace(lowered[sk]); sv != "" {
+			def := "socks5h"
+			if strings.HasPrefix(sk, "socks4") {
+				def = "socks4a"
+			}
+			return normalizeProxyScheme(sv, def)
+		}
+	}
+	return ""
+}
+
+// BuildExternalHTTPClient creates an HTTP client strictly respecting env proxies (including native SOCKS5/SOCKS5H) with redirects disabled.
+func BuildExternalHTTPClient(targetURL string, env map[string]string, timeout time.Duration, allowRedirects bool) (*http.Client, string, error) {
+	effProxy := ResolveEffectiveProxy(targetURL, env)
+	dialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
+	tr := &http.Transport{
+		DialContext:           dialer.DialContext,
+		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+		TLSHandshakeTimeout:   timeout,
+		ResponseHeaderTimeout: timeout,
+		DisableKeepAlives:     true,
+		ForceAttemptHTTP2:     false,
+	}
+
+	if effProxy != "" {
+		pu, err := url.Parse(effProxy)
+		if err != nil {
+			return nil, effProxy, fmt.Errorf("invalid proxy URL %s: %w", config.RedactSecrets(effProxy), err)
+		}
+		if isSOCKSProxy(effProxy) {
+			// Normalize socks5h:// or socks:// to socks5:// for golang.org/x/net/proxy (which sends hostname to proxy).
+			puCopy := *pu
+			if puCopy.Scheme == "socks" || puCopy.Scheme == "socks5h" {
+				puCopy.Scheme = "socks5"
+			}
+			d, err := xproxy.FromURL(&puCopy, dialer)
+			if err != nil {
+				return nil, effProxy, fmt.Errorf("failed to build SOCKS dialer: %w", err)
+			}
+			tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if cd, ok := d.(xproxy.ContextDialer); ok {
+					return cd.DialContext(ctx, network, addr)
+				}
+				type res struct {
+					c   net.Conn
+					err error
+				}
+				ch := make(chan res)
+				go func() {
+					c, err := d.Dial(network, addr)
+					select {
+					case ch <- res{c, err}:
+					case <-ctx.Done():
+						if c != nil {
+							_ = c.Close()
+						}
+					}
+				}()
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case r := <-ch:
+					return r.c, r.err
+				}
+			}
+		} else {
+			tr.Proxy = http.ProxyURL(pu)
+		}
+	} else {
+		// Explicitly disable reading process os.Environ proxies when env is provided.
+		tr.Proxy = nil
+	}
+
+	client := &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+	}
+	if !allowRedirects {
+		client.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+	}
+	return client, effProxy, nil
+}
+
+// Once performs a single interruptible HTTPS/HTTP probe.
+func Once(ctx context.Context, targetURL, method string, timeout time.Duration, env map[string]string) (ok bool, statusCode int, latencyMs float64, errMsg string) {
+	t0 := time.Now()
+	if ctx.Err() != nil {
+		return false, 0, 0, "Stopped"
+	}
+	client, _, err := BuildExternalHTTPClient(targetURL, env, timeout, false)
+	if err != nil {
+		return false, 0, float64(time.Since(t0).Milliseconds()), config.RedactSecrets(err.Error())
+	}
+	defer client.CloseIdleConnections()
+
+	pctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(pctx, strings.ToUpper(method), targetURL, nil)
+	if err != nil {
+		return false, 0, float64(time.Since(t0).Milliseconds()), config.RedactSecrets(err.Error())
+	}
+	req.Header.Set("User-Agent", DefaultExternalUA)
+	req.Header.Set("Cache-Control", "no-cache")
+	req.Header.Set("Connection", "close")
+
+	resp, err := client.Do(req)
+	lat := float64(time.Since(t0).Microseconds()) / 1000.0
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return false, 0, lat, "Stopped"
+		}
+		return false, 0, lat, config.RedactSecrets(err.Error())
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+
+	// Any HTTP status < 500 (except 407 Proxy Auth Required) proves DNS + TCP + TLS + HTTP roundtrip succeeded.
+	if resp.StatusCode >= 100 && resp.StatusCode < 500 && resp.StatusCode != 407 {
+		return true, resp.StatusCode, lat, ""
+	}
+	return false, resp.StatusCode, lat, fmt.Sprintf("HTTP %d", resp.StatusCode)
+}
+
+// Prober manages consecutive stability gating before starting `agy --hub`.
+type Prober struct {
+	cfg    config.NetworkProbeConfig
+	mu     sync.Mutex
+	status Status
+}
+
+func NewProber(cfg config.NetworkProbeConfig) *Prober {
+	state := "disabled"
+	if cfg.Enabled {
+		state = "idle"
+	}
+	return &Prober{
+		cfg: cfg,
+		status: Status{
+			Enabled:  cfg.Enabled,
+			State:    state,
+			URL:      config.RedactSecrets(cfg.URL),
+			Method:   cfg.Method,
+			Required: cfg.ConsecutiveSuccesses,
+		},
+	}
+}
+
+func (p *Prober) Snapshot() Status {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	cp := p.status
+	return cp
+}
+
+// WaitUntilStable blocks until consecutive_successes are achieved, timeout expires, or ctx is canceled.
+func (p *Prober) WaitUntilStable(ctx context.Context, env map[string]string, onUpdate func(Status)) bool {
+	if !p.cfg.Enabled {
+		p.mu.Lock()
+		p.status.State = "disabled"
+		snap := p.status
+		p.mu.Unlock()
+		if onUpdate != nil {
+			onUpdate(snap)
+		}
+		return true
+	}
+
+	effProxy := config.RedactSecrets(ResolveEffectiveProxy(p.cfg.URL, env))
+	p.mu.Lock()
+	p.status.State = "probing"
+	p.status.Streak = 0
+	p.status.LastError = ""
+	p.status.EffectiveProxy = effProxy
+	snap := p.status
+	p.mu.Unlock()
+	if onUpdate != nil {
+		onUpdate(snap)
+	}
+
+	var deadline time.Time
+	if p.cfg.MaxWaitSecs > 0 {
+		deadline = time.Now().Add(time.Duration(p.cfg.MaxWaitSecs * float64(time.Second)))
+	}
+	timeout := time.Duration(p.cfg.TimeoutSecs * float64(time.Second))
+	succInt := time.Duration(p.cfg.SuccessIntervalSecs * float64(time.Second))
+	failInt := time.Duration(p.cfg.FailIntervalSecs * float64(time.Second))
+	reqStreak := p.cfg.ConsecutiveSuccesses
+	if reqStreak < 1 {
+		reqStreak = 1
+	}
+
+	for {
+		if ctx.Err() != nil {
+			return false
+		}
+		if !deadline.IsZero() && time.Now().After(deadline) {
+			p.mu.Lock()
+			p.status.State = "timeout"
+			snap = p.status
+			p.mu.Unlock()
+			if onUpdate != nil {
+				onUpdate(snap)
+			}
+			slog.Warn("network stability probe timed out", "url", config.RedactSecrets(p.cfg.URL), "on_timeout", p.cfg.OnTimeout)
+			return p.cfg.OnTimeout == "proceed"
+		}
+
+		ok, code, lat, errMsg := Once(ctx, p.cfg.URL, p.cfg.Method, timeout, env)
+		if ctx.Err() != nil {
+			return false
+		}
+		now := float64(time.Now().UnixNano()) / 1e9
+
+		p.mu.Lock()
+		p.status.Attempts++
+		p.status.LastCheckedAt = &now
+		p.status.LastLatencyMs = &lat
+		if code > 0 {
+			c := code
+			p.status.LastStatus = &c
+		} else {
+			p.status.LastStatus = nil
+		}
+		if ok {
+			p.status.Streak++
+			p.status.LastError = ""
+		} else {
+			p.status.Streak = 0
+			p.status.LastError = errMsg
+		}
+		streak := p.status.Streak
+		if streak >= reqStreak {
+			p.status.State = "ready"
+			p.status.ReadyAt = &now
+		}
+		snap = p.status
+		p.mu.Unlock()
+
+		if onUpdate != nil {
+			onUpdate(snap)
+		}
+
+		if ok {
+			slog.Info("network probe ok", "streak", fmt.Sprintf("%d/%d", streak, reqStreak), "status", code, "latency_ms", fmt.Sprintf("%.0f", lat))
+			if streak >= reqStreak {
+				return true
+			}
+			if !sleepCtx(ctx, succInt) {
+				return false
+			}
+		} else {
+			slog.Warn("network probe failed", "error", errMsg, "retry_in", failInt.String())
+			if !sleepCtx(ctx, failInt) {
+				return false
+			}
+		}
+	}
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}

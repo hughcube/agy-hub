@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Go test (Unix with race detector)
+        if: runner.os != 'Windows'
+        run: go test -v -race ./...
+
+      - name: Go test (Windows)
+        if: runner.os == 'Windows'
+        run: go test -v ./...
+
+  cross-compile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Verify CGO_ENABLED=0 cross-compilation matrix
+        run: |
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            EXT=""
+            [ "$GOOS" = "windows" ] && EXT=".exe"
+            echo "Building ${GOOS}/${GOARCH}..."
+            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -trimpath -ldflags="-s -w" -o "/tmp/agy-hub-${GOOS}-${GOARCH}${EXT}" ./cmd/agy-hub
+          done
+
+  frontend-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify embedded privacy_guard.js syntax
+        run: |
+          node -e '
+            const fs = require("fs");
+            const src = fs.readFileSync("internal/assets/privacy_guard.js", "utf8")
+              .replace(/__AGY_ALLOWED_HOSTS__/g, "[\"www.gstatic.com\"]")
+              .replace(/__AGY_BLOCKED_HOSTS__/g, "[\"csp.withgoogle.com\"]");
+            new Function(src);
+            console.log("privacy_guard.js syntax OK (" + src.length + " chars)");
+          '

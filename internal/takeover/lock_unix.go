@@ -1,0 +1,206 @@
+//go:build !windows
+
+package takeover
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/hughcube/agy-hub/internal/procutil"
+)
+
+// IsPresenceLockHeld probes a presence lock file with O_NOFOLLOW + flock(LOCK_SH|LOCK_NB) + F_GETLK.
+func IsPresenceLockHeld(lockPath string) bool {
+	fi, err := os.Lstat(lockPath)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return false
+	}
+	fd, err := unix.Open(lockPath, unix.O_RDONLY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return false
+	}
+	defer unix.Close(fd)
+
+	// Probe 1: BSD flock
+	if err := unix.Flock(fd, unix.LOCK_SH|unix.LOCK_NB); err != nil {
+		return true
+	}
+	_ = unix.Flock(fd, unix.LOCK_UN)
+
+	// Probe 2: POSIX fcntl record lock query
+	fl := unix.Flock_t{
+		Type:   unix.F_WRLCK,
+		Whence: int16(os.SEEK_SET),
+		Start:  0,
+		Len:    1,
+	}
+	if err := unix.FcntlFlock(uintptr(fd), unix.F_GETLK, &fl); err == nil {
+		if fl.Type != unix.F_UNLCK {
+			return true
+		}
+	}
+	return false
+}
+
+// FindOSLockOwners locates PIDs holding lockPath via /proc/locks (+ /proc/<pid>/fd fallback) on Linux,
+// or targeted lsof on macOS.
+func FindOSLockOwners(lockPath string, candidatePIDs []int) (bool, []int) {
+	realPath, err := filepath.EvalSymlinks(lockPath)
+	if err != nil {
+		realPath = lockPath
+	}
+
+	if runtime.GOOS == "linux" {
+		st, err := os.Stat(realPath)
+		if err != nil {
+			return true, nil
+		}
+		sysSt, ok := st.Sys().(*syscall.Stat_t)
+		if !ok {
+			return false, nil
+		}
+		maj := unix.Major(uint64(sysSt.Dev))
+		min := unix.Minor(uint64(sysSt.Dev))
+		targetKey := fmt.Sprintf("%02x:%02x:%d", maj, min, sysSt.Ino)
+
+		seen := map[int]bool{}
+		if raw, err := os.ReadFile("/proc/locks"); err == nil {
+			for _, line := range strings.Split(string(raw), "\n") {
+				parts := strings.Fields(line)
+				if len(parts) < 6 || parts[1] == "->" {
+					continue
+				}
+				if strings.EqualFold(parts[5], targetKey) {
+					if pid, err := strconv.Atoi(parts[4]); err == nil && pid > 0 {
+						seen[pid] = true
+					}
+				}
+			}
+		}
+		// OverlayFS/Btrfs fallback across known candidate PIDs
+		if len(seen) == 0 && len(candidatePIDs) > 0 {
+			for _, pid := range candidatePIDs {
+				fdDir := fmt.Sprintf("/proc/%d/fd", pid)
+				entries, err := os.ReadDir(fdDir)
+				if err != nil {
+					continue
+				}
+				for _, e := range entries {
+					if target, err := os.Readlink(filepath.Join(fdDir, e.Name())); err == nil && target == realPath {
+						seen[pid] = true
+						break
+					}
+				}
+			}
+		}
+		pids := make([]int, 0, len(seen))
+		for p := range seen {
+			pids = append(pids, p)
+		}
+		sort.Ints(pids)
+		return true, pids
+	}
+
+	if runtime.GOOS == "darwin" {
+		lsof, err := exec.LookPath("lsof")
+		if err != nil {
+			return false, nil
+		}
+		var args []string
+		if len(candidatePIDs) > 0 {
+			ps := make([]string, 0, len(candidatePIDs))
+			for _, p := range candidatePIDs {
+				if p > 0 {
+					ps = append(ps, strconv.Itoa(p))
+				}
+			}
+			if len(ps) > 0 {
+				args = []string{"-F", "pn", "-p", strings.Join(ps, ",")}
+			}
+		}
+		if len(args) == 0 {
+			args = []string{"-F", "pn", "--", realPath}
+		}
+		lctx, lcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer lcancel()
+		out, _ := exec.CommandContext(lctx, lsof, args...).Output()
+		seen := map[int]bool{}
+		curPID := 0
+		for _, line := range strings.Split(string(out), "\n") {
+			if strings.HasPrefix(line, "p") {
+				curPID, _ = strconv.Atoi(strings.TrimSpace(line[1:]))
+			} else if strings.HasPrefix(line, "n") && curPID > 0 {
+				if strings.TrimSpace(line[1:]) == realPath {
+					seen[curPID] = true
+				}
+			}
+		}
+		pids := make([]int, 0, len(seen))
+		for p := range seen {
+			pids = append(pids, p)
+		}
+		sort.Ints(pids)
+		return true, pids
+	}
+
+	return false, nil
+}
+
+func terminatePIDVerified(pid int, expectedCTime string, preKillHook func() (bool, string, map[string]any)) (bool, string, map[string]any) {
+	ident := procutil.GetProcessIdentity(pid)
+	if ident == nil || expectedCTime == "" || ident.CreateTime != expectedCTime || (ident.ExeName != "agy" && ident.ExeName != "agy.exe") {
+		return false, "process_identity_mismatch", map[string]any{"detail": "PID identity mismatch before termination"}
+	}
+	if preKillHook != nil {
+		ok, reason, extra := preKillHook()
+		if !ok {
+			return false, reason, extra
+		}
+	}
+	if !procutil.PIDMatchesCreateTime(pid, expectedCTime) {
+		return false, "process_identity_mismatch", map[string]any{"detail": "PID changed before SIGTERM"}
+	}
+	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
+		if err == syscall.ESRCH {
+			return true, "", nil
+		}
+		if err == syscall.EPERM {
+			return false, "permission_denied", map[string]any{"detail": err.Error()}
+		}
+		return false, "terminate_failed", map[string]any{"detail": err.Error()}
+	}
+
+	deadline := time.Now().Add(2500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if !procutil.PIDMatchesCreateTime(pid, expectedCTime) {
+			return true, "", nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	if !procutil.PIDMatchesCreateTime(pid, expectedCTime) {
+		return true, "", nil
+	}
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && err != syscall.ESRCH {
+		return false, "terminate_failed", map[string]any{"detail": err.Error()}
+	}
+	deadline2 := time.Now().Add(2500 * time.Millisecond)
+	for time.Now().Before(deadline2) {
+		if !procutil.PIDMatchesCreateTime(pid, expectedCTime) {
+			return true, "", nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return false, "terminate_timeout", map[string]any{"detail": "process did not exit after SIGKILL"}
+}

@@ -1,0 +1,21 @@
+# Restricted OpenSSH server snippet for the dedicated reverse tunnel account.
+# Place in /etc/ssh/sshd_config.d/90-agy-tunnel.conf and reload sshd.
+#
+# Create the account with no shell login:
+#   useradd -m -s /usr/sbin/nologin tunnel
+#   install -d -m 700 -o tunnel -g tunnel /home/tunnel/.ssh
+# Append the output of `agy-hub pubkey` to /home/tunnel/.ssh/authorized_keys with:
+#   restrict,port-forwarding,permitlisten="127.0.0.1:50205" ssh-ed25519 AAAA...
+
+Match User tunnel
+    AllowTcpForwarding remote
+    GatewayPorts no
+    PermitOpen none
+    PermitListen 127.0.0.1:50205
+    PermitTTY no
+    X11Forwarding no
+    AllowAgentForwarding no
+    ForceCommand /usr/sbin/nologin
+    ClientAliveInterval 4
+    ClientAliveCountMax 3
+    TCPKeepAlive yes

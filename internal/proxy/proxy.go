@@ -1,0 +1,1581 @@
+package proxy
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/hughcube/agy-hub/internal/assets"
+	"github.com/hughcube/agy-hub/internal/config"
+	"github.com/hughcube/agy-hub/internal/probe"
+)
+
+var (
+	blockedTelemetrySuffixes = []string{
+		"/RecordError",
+		"/RecordObservabilityData",
+		"/RecordAnalyticsEvent",
+		"/RecordAnalytics",
+		"/LogClientError",
+	}
+
+	strippedUpstreamReqHeaders = map[string]bool{
+		"host":                true,
+		"origin":              true,
+		"referer":             true,
+		"cookie":              true,
+		"accept-language":     true,
+		"x-forwarded-for":     true,
+		"x-forwarded-host":    true,
+		"x-forwarded-proto":   true,
+		"x-forwarded-port":    true,
+		"x-forwarded-server":  true,
+		"x-real-ip":           true,
+		"x-client-ip":         true,
+		"forwarded":           true,
+		"via":                 true,
+		"cf-connecting-ip":    true,
+		"true-client-ip":      true,
+		"fastly-client-ip":    true,
+		"proxy-authorization": true,
+		"proxy-connection":    true,
+		"expect":              true,
+		"x-agy-req-encoding":  true,
+	}
+
+	strippedRespHeaders = map[string]bool{
+		"report-to":                           true,
+		"reporting-endpoints":                 true,
+		"nel":                                 true,
+		"content-security-policy-report-only": true,
+		"connection":                          true,
+		"keep-alive":                          true,
+		"proxy-authenticate":                  true,
+		"proxy-authorization":                 true,
+		"te":                                  true,
+		"trailers":                            true,
+		"transfer-encoding":                   true,
+		"upgrade":                             true,
+	}
+
+	safeAssetNameRe = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+	safeSyncCIDRe   = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+)
+
+// Hooks wires ProxyServer to HubSupervisor, SummarySyncSupervisor, and TakeoverCoordinator.
+type Hooks struct {
+	ReadinessProvider  func() (string, probe.Status)
+	HubVersionProvider func() string
+	SyncStatusProvider func(cid string) map[string]any
+	HubRefreshHandler  func(ctx context.Context, force, reloadAnyway, confirmRestart bool) (int, map[string]any)
+	TakeoverInspect    func(ctx context.Context, cid string) (int, map[string]any)
+	TakeoverExecute    func(ctx context.Context, cid, confirmToken string, allowCancelRunning, forceHubRestart bool) (int, map[string]any)
+	ExternalEnvFn      func() map[string]string
+}
+
+type projectsCache struct {
+	mu      sync.Mutex
+	expires time.Time
+	raw     []byte
+	gz      []byte
+}
+
+// Server is the local high-performance transparent reverse proxy in front of `agy --hub`.
+type Server struct {
+	cfg           *config.Config
+	paths         *config.ResolvedPaths
+	auth          *AuthStore
+	hooks         Hooks
+	allowedHosts  map[string]bool
+	publicScheme  string
+	guardCache    *assets.PrivacyGuardCache
+	extProxy      *ExternalAssetProxy
+	jsCache       *UpstreamStaticCache
+	staticCache   *UpstreamStaticCache
+	projects      projectsCache
+	upstreamTr    *http.Transport
+	upstreamCli   *http.Client
+
+	probeMu       sync.Mutex
+	probeCacheAt  time.Time
+	probeCacheOK  bool
+
+	httpSrv       *http.Server
+	ln            net.Listener
+}
+
+func NewServer(cfg *config.Config, paths *config.ResolvedPaths, auth *AuthStore, hooks Hooks) *Server {
+	pubScheme := ""
+	if cfg.PublicURL != "" {
+		if u, err := url.Parse(cfg.PublicURL); err == nil {
+			pubScheme = strings.ToLower(u.Scheme)
+		}
+	}
+	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+	tr := &http.Transport{
+		Proxy: nil, // Strict loopback, never send local hub traffic through system proxy
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := dialer.DialContext(ctx, network, addr)
+			if err == nil {
+				if tc, ok := c.(*net.TCPConn); ok {
+					_ = tc.SetNoDelay(true)
+				}
+			}
+			return c, err
+		},
+		MaxIdleConns:        64,
+		MaxIdleConnsPerHost: 32,
+		IdleConnTimeout:     60 * time.Second,
+		DisableCompression:  true,
+		ForceAttemptHTTP2:   false,
+	}
+
+	assetsCacheDir := ""
+	guardOverride := ""
+	if paths != nil {
+		assetsCacheDir = paths.AssetsCacheDir
+		guardOverride = paths.PrivacyGuardFile
+	}
+
+	s := &Server{
+		cfg:          cfg,
+		paths:        paths,
+		auth:         auth,
+		hooks:        hooks,
+		allowedHosts: cfg.AllowedHostnames(),
+		publicScheme: pubScheme,
+		guardCache:   assets.NewPrivacyGuardCache(AllowedExternalHosts, BlockedExternalHosts, guardOverride),
+		extProxy:     NewExternalAssetProxy(assetsCacheDir, hooks.ExternalEnvFn),
+		jsCache:      NewUpstreamStaticCache(4, 32*1024*1024, assetsCacheDir),
+		staticCache:  NewUpstreamStaticCache(32, 16*1024*1024, ""),
+		upstreamTr:   tr,
+		upstreamCli: &http.Client{
+			Transport: tr,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+	}
+	return s
+}
+
+type tcpNoDelayListener struct {
+	*net.TCPListener
+}
+
+func (l tcpNoDelayListener) Accept() (net.Conn, error) {
+	tc, err := l.AcceptTCP()
+	if err != nil {
+		return nil, err
+	}
+	_ = tc.SetNoDelay(true)
+	_ = tc.SetKeepAlive(true)
+	_ = tc.SetKeepAlivePeriod(30 * time.Second)
+	return tc, nil
+}
+
+func (s *Server) Start() error {
+	addr := config.FormatHostPort(s.cfg.ProxyHost, s.cfg.ProxyPort)
+	rawLn, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("listen proxy on %s: %w", addr, err)
+	}
+	if tl, ok := rawLn.(*net.TCPListener); ok {
+		s.ln = tcpNoDelayListener{tl}
+	} else {
+		s.ln = rawLn
+	}
+	s.httpSrv = &http.Server{
+		Handler:           s,
+		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	go func() {
+		if err := s.httpSrv.Serve(s.ln); err != nil && err != http.ErrServerClosed {
+			slog.Warn("proxy server stopped with error", "error", err)
+		}
+	}()
+	slog.Info("local reverse proxy listening", "addr", addr, "upstream", config.FormatHostPort(s.cfg.HubHost, s.cfg.HubPort))
+	return nil
+}
+
+func (s *Server) Stop(ctx context.Context) {
+	if s.httpSrv != nil {
+		_ = s.httpSrv.Shutdown(ctx)
+	}
+	if s.upstreamTr != nil {
+		s.upstreamTr.CloseIdleConnections()
+	}
+}
+
+func (s *Server) invalidateHubProbeCache() {
+	s.probeMu.Lock()
+	s.probeCacheAt = time.Time{}
+	s.probeCacheOK = false
+	s.probeMu.Unlock()
+}
+
+func (s *Server) isHubPortUp() bool {
+	s.probeMu.Lock()
+	if !s.probeCacheAt.IsZero() && time.Since(s.probeCacheAt) < 300*time.Millisecond {
+		ok := s.probeCacheOK
+		s.probeMu.Unlock()
+		return ok
+	}
+	s.probeMu.Unlock()
+
+	addr := config.FormatHostPort(config.DialHost(s.cfg.HubHost), s.cfg.HubPort)
+	c, err := net.DialTimeout("tcp", addr, 250*time.Millisecond)
+	ok := err == nil
+	if c != nil {
+		_ = c.Close()
+	}
+	s.probeMu.Lock()
+	s.probeCacheAt = time.Now()
+	s.probeCacheOK = ok
+	s.probeMu.Unlock()
+	return ok
+}
+
+func splitHostPortSafe(hostport string) (host, port string) {
+	h := strings.TrimSpace(hostport)
+	if h == "" {
+		return "", ""
+	}
+	if strings.HasPrefix(h, "[") {
+		if idx := strings.IndexByte(h, ']'); idx != -1 {
+			host = strings.ToLower(h[1:idx])
+			rest := h[idx+1:]
+			if strings.HasPrefix(rest, ":") {
+				port = rest[1:]
+			}
+			return host, port
+		}
+	}
+	if strings.Count(h, ":") == 1 {
+		i := strings.IndexByte(h, ':')
+		return strings.ToLower(h[:i]), h[i+1:]
+	}
+	return strings.ToLower(h), ""
+}
+
+func (s *Server) isOriginAllowed(r *http.Request, reqHost, reqPort string, requireOrigin bool) bool {
+	origins := r.Header.Values("Origin")
+	if len(origins) > 1 {
+		return false
+	}
+	if len(origins) == 0 || strings.TrimSpace(origins[0]) == "" {
+		return !requireOrigin
+	}
+	orig := strings.TrimSpace(origins[0])
+	if strings.EqualFold(orig, "null") {
+		return false
+	}
+	u, err := url.Parse(orig)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	oh := strings.ToLower(u.Hostname())
+	op := u.Port()
+	if oh != reqHost {
+		return false
+	}
+	effPort := func(scheme, p string) string {
+		if p != "" {
+			return p
+		}
+		if scheme == "https" {
+			return "443"
+		}
+		return "80"
+	}
+	if reqPort != "" {
+		if op != reqPort && effPort(u.Scheme, op) != reqPort {
+			return false
+		}
+	} else if op != "" {
+		if (strings.EqualFold(u.Scheme, "http") && op != "80") || (strings.EqualFold(u.Scheme, "https") && op != "443") {
+			return false
+		}
+	}
+	// If public_url is configured and host matches public host, enforce scheme match too.
+	if s.publicScheme != "" && s.cfg.PublicURL != "" {
+		if pu, err := url.Parse(s.cfg.PublicURL); err == nil && strings.EqualFold(pu.Hostname(), reqHost) {
+			if !strings.EqualFold(u.Scheme, s.publicScheme) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	b, _ := json.Marshal(v)
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+	w.WriteHeader(status)
+	_, _ = w.Write(b)
+}
+
+func writePlain(w http.ResponseWriter, status int, msg string) {
+	b := []byte(msg)
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+	w.WriteHeader(status)
+	_, _ = w.Write(b)
+}
+
+func isWebSocketRequest(r *http.Request) bool {
+	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		return false
+	}
+	for _, c := range r.Header.Values("Connection") {
+		for _, tok := range strings.Split(c, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), "upgrade") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isBlockedTelemetryPath(p string) bool {
+	for _, suf := range blockedTelemetrySuffixes {
+		if strings.HasSuffix(p, suf) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodConnect {
+		writePlain(w, http.StatusMethodNotAllowed, "Method Not Allowed")
+		return
+	}
+	if len(r.Header.Values("Origin")) > 1 {
+		writePlain(w, http.StatusBadRequest, "Duplicate Origin Header")
+		return
+	}
+	reqHost, reqPort := splitHostPortSafe(r.Host)
+	if reqHost == "" || !s.allowedHosts[reqHost] {
+		writePlain(w, http.StatusForbidden, "Forbidden Host")
+		return
+	}
+
+	isWSUpgrade := isWebSocketRequest(r)
+	isWrite := r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions
+	if isWSUpgrade {
+		if r.Method != http.MethodGet {
+			writePlain(w, http.StatusMethodNotAllowed, "WebSocket Upgrade Requires GET")
+			return
+		}
+		if len(r.TransferEncoding) > 0 || r.ContentLength > 0 {
+			writePlain(w, http.StatusBadRequest, "WebSocket Upgrade Must Not Carry Body")
+			return
+		}
+		if !s.isOriginAllowed(r, reqHost, reqPort, true) {
+			writePlain(w, http.StatusForbidden, "Forbidden Origin")
+			return
+		}
+		s.handleWebSocket(w, r)
+		return
+	}
+	if isWrite {
+		requireOrigin := r.URL.Path == "/__agy_health/refresh" ||
+			r.URL.Path == "/__agy_hub/refresh" ||
+			r.URL.Path == "/__agy_takeover/inspect" ||
+			r.URL.Path == "/__agy_takeover/execute"
+		if !s.isOriginAllowed(r, reqHost, reqPort, requireOrigin) {
+			writePlain(w, http.StatusForbidden, "Forbidden Origin")
+			return
+		}
+	}
+
+	p := r.URL.Path
+	switch {
+	case p == "/favicon.ico" || p == "/apple-touch-icon.png" || p == "/apple-touch-icon-precomposed.png":
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			writePlain(w, http.StatusMethodNotAllowed, "Method Not Allowed")
+			return
+		}
+		b, _ := assets.AppleTouchPNG()
+		s.serveStaticBytes(w, r, "image/png", "public, max-age=604800", b, nil, false)
+		return
+	case p == "/favicon.svg":
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			writePlain(w, http.StatusMethodNotAllowed, "Method Not Allowed")
+			return
+		}
+		b, _ := assets.FaviconSVG()
+		s.serveStaticBytes(w, r, "image/svg+xml", "public, max-age=604800", b, assets.GzipBest(b), true)
+		return
+	case p == "/__agy_assets/noop" || strings.HasPrefix(p, "/__agy_assets/noop/"):
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	case p == "/__agy_assets/privacy_guard.js":
+		s.handlePrivacyGuardJS(w, r)
+		return
+	case strings.HasPrefix(p, "/__agy_assets/"):
+		s.handleBuiltinAsset(w, r)
+		return
+	case strings.HasPrefix(p, "/__agy_ext_raw/"):
+		s.handleExtRaw(w, r)
+		return
+	case p == "/__agy_health":
+		s.handleHealth(w, r, reqHost, reqPort, false)
+		return
+	case p == "/__agy_health/refresh":
+		if r.Method != http.MethodPost {
+			writePlain(w, http.StatusMethodNotAllowed, "Method Not Allowed")
+			return
+		}
+		if _, status, errCode := ReadBoundedBody(r, MaxBuiltinJSONBytes, MaxBuiltinJSONBytes); status != 0 {
+			writeJSON(w, status, map[string]any{"error": errCode})
+			return
+		}
+		s.handleHealth(w, r, reqHost, reqPort, true)
+		return
+	case p == "/__agy_projects":
+		s.handleProjects(w, r)
+		return
+	case p == "/__agy_sync_status":
+		s.handleSyncStatus(w, r)
+		return
+	case p == "/__agy_hub/refresh":
+		s.handleHubRefresh(w, r)
+		return
+	case p == "/__agy_takeover/inspect":
+		s.handleTakeoverInspect(w, r)
+		return
+	case p == "/__agy_takeover/execute":
+		s.handleTakeoverExecute(w, r)
+		return
+	case isBlockedTelemetryPath(p):
+		s.handleBlockedTelemetryRPC(w, r)
+		return
+	}
+
+	s.proxyToHub(w, r, reqHost, reqPort)
+}
+
+func (s *Server) serveStaticBytes(w http.ResponseWriter, r *http.Request, ct, cc string, raw, gz []byte, isSVG bool) {
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", cc)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	if isSVG {
+		w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
+	}
+	payload := raw
+	if len(gz) > 0 && ClientAcceptsGzip(r.Header.Get("Accept-Encoding")) {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Vary", "Accept-Encoding")
+		payload = gz
+	} else if len(gz) > 0 {
+		w.Header().Set("Vary", "Accept-Encoding")
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(payload)
+	}
+}
+
+func (s *Server) handlePrivacyGuardJS(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writePlain(w, http.StatusMethodNotAllowed, "Method Not Allowed")
+		return
+	}
+	raw, gz, sha12 := s.guardCache.Get()
+	etag := fmt.Sprintf(`W/"%s"`, sha12)
+	qs := r.URL.Query()
+	cc := "no-store"
+	if r.URL.RawQuery == "" {
+		cc = "no-cache"
+	} else if len(qs) == 1 && len(qs["v"]) == 1 && qs.Get("v") == sha12 {
+		cc = "public, max-age=31536000, immutable"
+	}
+
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Vary", "Accept-Encoding")
+	w.Header().Set("Cache-Control", cc)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+
+	if inm := r.Header.Get("If-None-Match"); inm != "" {
+		for _, tok := range strings.Split(inm, ",") {
+			t := strings.TrimSpace(tok)
+			if t == "*" || t == etag || t == `"`+sha12+`"` {
+				// RFC 9112 §6.3: 304 Not Modified omits Content-Length and body.
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+		}
+	}
+
+	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+	payload := raw
+	if len(gz) > 0 && ClientAcceptsGzip(r.Header.Get("Accept-Encoding")) {
+		w.Header().Set("Content-Encoding", "gzip")
+		payload = gz
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(payload)
+	}
+}
+
+func (s *Server) handleBuiltinAsset(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writePlain(w, http.StatusMethodNotAllowed, "Method Not Allowed")
+		return
+	}
+	name := strings.TrimPrefix(r.URL.Path, "/__agy_assets/")
+	if name == "" || strings.Contains(name, "..") || !safeAssetNameRe.MatchString(name) {
+		writePlain(w, http.StatusNotFound, "Not Found")
+		return
+	}
+	switch {
+	case strings.HasPrefix(name, "empty.css"):
+		s.serveStaticBytes(w, r, "text/css; charset=utf-8", "public, max-age=604800", []byte("/* localized */"), nil, false)
+	case name == "noop.js":
+		s.serveStaticBytes(w, r, "text/javascript; charset=utf-8", "no-store", []byte("/* blocked */"), nil, false)
+	case name == "noop.html":
+		s.serveStaticBytes(w, r, "text/html; charset=utf-8", "no-store", []byte("<!doctype html><title></title>"), nil, false)
+	case name == "manifest.webmanifest":
+		b, _ := assets.ManifestJSON()
+		s.serveStaticBytes(w, r, "application/manifest+json; charset=utf-8", "public, max-age=604800", b, assets.GzipBest(b), false)
+	case name == "favicon.svg":
+		b, _ := assets.FaviconSVG()
+		s.serveStaticBytes(w, r, "image/svg+xml", "public, max-age=604800", b, assets.GzipBest(b), true)
+	case name == "apple-touch-icon.png":
+		b, _ := assets.AppleTouchPNG()
+		s.serveStaticBytes(w, r, "image/png", "public, max-age=604800", b, nil, false)
+	case name == "antigravity-logo.png":
+		b, _ := assets.LogoPNG()
+		s.serveStaticBytes(w, r, "image/png", "public, max-age=604800", b, nil, false)
+	default:
+		if remote, ok := LocalizedExternalAssets[name]; ok {
+			u, _ := url.Parse(remote)
+			host := ""
+			if u != nil {
+				host = strings.ToLower(u.Hostname())
+			}
+			it, err := s.extProxy.Fetch(host, remote)
+			if err != nil {
+				s.serveStaticBytes(w, r, "image/svg+xml", "no-store", []byte(assets.FallbackIconSVG), nil, true)
+				return
+			}
+			s.serveStaticBytes(w, r, it.ct, "public, max-age=2592000, immutable", it.body, it.gz, it.ct == "image/svg+xml")
+			return
+		}
+		writePlain(w, http.StatusNotFound, "Not Found")
+	}
+}
+
+func (s *Server) handleExtRaw(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writePlain(w, http.StatusMethodNotAllowed, "Method Not Allowed")
+		return
+	}
+	host, remoteURL, isImage, ok := ParseExtRawTarget(r.URL.EscapedPath(), r.URL.RawQuery)
+	if !ok {
+		writePlain(w, http.StatusForbidden, "Forbidden External Target")
+		return
+	}
+	it, err := s.extProxy.Fetch(host, remoteURL)
+	if err != nil {
+		if isImage {
+			s.serveStaticBytes(w, r, "image/svg+xml", "no-store", []byte(assets.FallbackIconSVG), nil, true)
+			return
+		}
+		writePlain(w, http.StatusBadGateway, "Bad Gateway")
+		return
+	}
+	cc := "public, max-age=2592000, immutable"
+	if strings.HasPrefix(host, "lh") {
+		cc = "public, max-age=86400"
+	}
+	s.serveStaticBytes(w, r, it.ct, cc, it.body, it.gz, it.ct == "image/svg+xml")
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request, reqHost, reqPort string, forcePostRefresh bool) {
+	if !forcePostRefresh && r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writePlain(w, http.StatusMethodNotAllowed, "Method Not Allowed")
+		return
+	}
+	wantRefresh := forcePostRefresh
+	if !wantRefresh && r.Method == http.MethodGet {
+		rv := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("refresh")))
+		if (rv == "1" || rv == "true") && s.isOriginAllowed(r, reqHost, reqPort, true) {
+			wantRefresh = true
+		}
+	}
+
+	hubState := "running"
+	var ps probe.Status
+	if s.hooks.ReadinessProvider != nil {
+		hubState, ps = s.hooks.ReadinessProvider()
+	}
+
+	var hubUp bool
+	if hubState == "soft_restarting" {
+		s.invalidateHubProbeCache()
+		hubUp = false
+	} else {
+		hubUp = s.isHubPortUp()
+	}
+
+	var sess string
+	if hubUp {
+		if wantRefresh {
+			sess = s.auth.EnsureSessionTokenEx(true, true)
+		} else {
+			sess = s.auth.GetSession()
+			if sess == "" {
+				sess = s.auth.EnsureSessionToken(false)
+			}
+		}
+	}
+
+	ok := hubUp && sess != ""
+	effectiveState := hubState
+	if ok {
+		effectiveState = "running"
+	} else if hubUp && sess == "" {
+		effectiveState = "authenticating"
+	}
+
+	probeMap := map[string]any{}
+	if !ok {
+		probeMap = map[string]any{
+			"state":          ps.State,
+			"consecutive_ok": ps.Streak,
+			"required_ok":    ps.Required,
+		}
+	}
+	status := http.StatusServiceUnavailable
+	if ok {
+		status = http.StatusOK
+	}
+	payload := map[string]any{
+		"ok":            ok,
+		"hub_state":     effectiveState,
+		"session_ready": sess != "",
+		"csrf_hash":     s.auth.CSRFHash(),
+		"probe":         probeMap,
+	}
+	b, _ := json.Marshal(payload)
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+	w.WriteHeader(status)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(b)
+	}
+}
+
+func (s *Server) handleProjects(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writePlain(w, http.StatusMethodNotAllowed, "Method Not Allowed")
+		return
+	}
+	if s.auth.GetSession() == "" {
+		s.auth.EnsureSessionToken(false)
+	}
+	if !s.auth.VerifyCSRF(r.Header.Get("X-Codeium-Csrf-Token")) {
+		writePlain(w, http.StatusForbidden, "Forbidden")
+		return
+	}
+
+	raw, gz := s.loadProjectsCached()
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	payload := raw
+	if len(gz) > 0 && ClientAcceptsGzip(r.Header.Get("Accept-Encoding")) {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Vary", "Accept-Encoding")
+		payload = gz
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(payload)
+	}
+}
+
+func (s *Server) loadProjectsCached() ([]byte, []byte) {
+	s.projects.mu.Lock()
+	if s.projects.raw != nil && time.Now().Before(s.projects.expires) {
+		raw, gz := s.projects.raw, s.projects.gz
+		s.projects.mu.Unlock()
+		return raw, gz
+	}
+	s.projects.mu.Unlock()
+
+	projDir := ""
+	if s.paths != nil && s.paths.ProjectsDir != "" {
+		projDir = s.paths.ProjectsDir
+	} else {
+		home, _ := os.UserHomeDir()
+		projDir = filepath.Join(home, ".gemini", "config", "projects")
+	}
+	out := map[string]map[string]string{}
+	if entries, err := os.ReadDir(projDir); err == nil {
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+				continue
+			}
+			b, err := os.ReadFile(filepath.Join(projDir, e.Name()))
+			if err != nil {
+				continue
+			}
+			var raw map[string]any
+			if json.Unmarshal(b, &raw) != nil {
+				continue
+			}
+			id := strings.TrimSuffix(e.Name(), ".json")
+			if v, ok := raw["id"].(string); ok && strings.TrimSpace(v) != "" {
+				id = strings.TrimSpace(v)
+			}
+			name, _ := raw["name"].(string)
+			pth, _ := raw["path"].(string)
+			uri, _ := raw["uri"].(string)
+			if pth == "" && uri != "" {
+				if u, err := url.Parse(uri); err == nil && u.Scheme == "file" {
+					pth = u.Path
+				}
+			}
+			if name == "" && pth != "" {
+				name = filepath.Base(pth)
+			}
+			out[id] = map[string]string{"name": name, "path": pth, "uri": uri}
+		}
+	}
+	rawBytes, _ := json.Marshal(out)
+	var gzBytes []byte
+	if len(rawBytes) >= GzipMinBytes {
+		gzBytes = assets.GzipBest(rawBytes)
+	}
+	s.projects.mu.Lock()
+	s.projects.raw = rawBytes
+	s.projects.gz = gzBytes
+	s.projects.expires = time.Now().Add(3 * time.Second)
+	s.projects.mu.Unlock()
+	return rawBytes, gzBytes
+}
+
+func (s *Server) handleSyncStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writePlain(w, http.StatusMethodNotAllowed, "Method Not Allowed")
+		return
+	}
+	// Strictly memory-only CSRF verification (zero IO, no auto-exchange).
+	if !s.auth.VerifyCSRF(r.Header.Get("X-Codeium-Csrf-Token")) {
+		writePlain(w, http.StatusForbidden, "Forbidden")
+		return
+	}
+	cid := strings.TrimSpace(r.URL.Query().Get("cid"))
+	if len(cid) > 128 || !safeSyncCIDRe.MatchString(cid) {
+		cid = ""
+	}
+	res := map[string]any{
+		"stale_count":             0,
+		"current_stale_steps":     0,
+		"other_stale_count":       0,
+		"hub_busy_count":          0,
+		"stale_cids":              map[string]int{},
+		"locked_cids":             []string{},
+		"current_locked":          false,
+		"reloading":               false,
+		"cooldown_remaining_secs": 0.0,
+	}
+	if s.hooks.SyncStatusProvider != nil {
+		for k, v := range s.hooks.SyncStatusProvider(cid) {
+			res[k] = v
+		}
+	}
+	b, _ := json.Marshal(res)
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(b)
+	}
+}
+
+func (s *Server) checkFiveGateJSON(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	if r.Method != http.MethodPost {
+		writePlain(w, http.StatusMethodNotAllowed, "Method Not Allowed")
+		return nil, false
+	}
+	// Gate 1 (Host) & Gate 2 (Origin) already enforced in ServeHTTP.
+	// Gate 3: Constant-time CSRF
+	if !s.auth.VerifyCSRF(r.Header.Get("X-Codeium-Csrf-Token")) {
+		writePlain(w, http.StatusForbidden, "Forbidden")
+		return nil, false
+	}
+	// Gate 4: Strict Content-Type == application/json
+	if primaryMime(r.Header.Get("Content-Type")) != "application/json" {
+		writeJSON(w, http.StatusUnsupportedMediaType, map[string]any{"error": "content_type_must_be_json"})
+		return nil, false
+	}
+	// Gate 5: Strict <= 4KB body limit (wire + decompressed)
+	body, status, errCode := ReadBoundedBody(r, MaxBuiltinJSONBytes, MaxBuiltinJSONBytes)
+	if status != 0 {
+		writeJSON(w, status, map[string]any{"error": errCode})
+		return nil, false
+	}
+	return body, true
+}
+
+func (s *Server) handleHubRefresh(w http.ResponseWriter, r *http.Request) {
+	body, ok := s.checkFiveGateJSON(w, r)
+	if !ok {
+		return
+	}
+	if s.hooks.HubRefreshHandler == nil {
+		writeJSON(w, http.StatusNotImplemented, map[string]any{"error": "refresh_not_configured"})
+		return
+	}
+	var force, reloadAnyway, confirmRestart bool
+	if len(bytes.TrimSpace(body)) > 0 {
+		var raw map[string]any
+		if err := json.Unmarshal(body, &raw); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json_body"})
+			return
+		}
+		for k, v := range raw {
+			b, isBool := v.(bool)
+			if !isBool {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json_body"})
+				return
+			}
+			switch k {
+			case "force":
+				force = b
+			case "reload_anyway":
+				reloadAnyway = b
+			case "confirm_restart":
+				confirmRestart = b
+			default:
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json_body"})
+				return
+			}
+		}
+	}
+	status, payload := s.hooks.HubRefreshHandler(r.Context(), force, reloadAnyway, confirmRestart)
+	if status == http.StatusAccepted {
+		s.invalidateHubProbeCache()
+	}
+	if status == http.StatusTooManyRequests {
+		if cd, ok := payload["cooldown_remaining_secs"].(float64); ok {
+			ra := int(cd + 0.5)
+			if ra < 1 {
+				ra = 1
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(ra))
+		}
+	}
+	writeJSON(w, status, payload)
+}
+
+func (s *Server) handleTakeoverInspect(w http.ResponseWriter, r *http.Request) {
+	body, ok := s.checkFiveGateJSON(w, r)
+	if !ok {
+		return
+	}
+	if s.hooks.TakeoverInspect == nil {
+		writeJSON(w, http.StatusNotImplemented, map[string]any{"error": "takeover_not_configured"})
+		return
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(body, &raw); err != nil || len(raw) != 1 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_takeover_payload"})
+		return
+	}
+	cid, isStr := raw["cid"].(string)
+	if !isStr || len(cid) == 0 || len(cid) > 128 || !safeSyncCIDRe.MatchString(cid) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_takeover_payload"})
+		return
+	}
+	status, payload := s.hooks.TakeoverInspect(r.Context(), cid)
+	if status == http.StatusTooManyRequests {
+		w.Header().Set("Retry-After", "1")
+	}
+	writeJSON(w, status, payload)
+}
+
+func (s *Server) handleTakeoverExecute(w http.ResponseWriter, r *http.Request) {
+	body, ok := s.checkFiveGateJSON(w, r)
+	if !ok {
+		return
+	}
+	if s.hooks.TakeoverExecute == nil {
+		writeJSON(w, http.StatusNotImplemented, map[string]any{"error": "takeover_not_configured"})
+		return
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(body, &raw); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_takeover_payload"})
+		return
+	}
+	var cid, confirmToken string
+	var allowCancel, forceRestart bool
+	for k, v := range raw {
+		switch k {
+		case "cid":
+			sVal, ok := v.(string)
+			if !ok {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_takeover_payload"})
+				return
+			}
+			cid = sVal
+		case "confirm_token":
+			sVal, ok := v.(string)
+			if !ok {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_takeover_payload"})
+				return
+			}
+			confirmToken = sVal
+		case "allow_cancel_running":
+			bVal, ok := v.(bool)
+			if !ok {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_takeover_payload"})
+				return
+			}
+			allowCancel = bVal
+		case "force_hub_restart":
+			bVal, ok := v.(bool)
+			if !ok {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_takeover_payload"})
+				return
+			}
+			forceRestart = bVal
+		default:
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_takeover_payload"})
+			return
+		}
+	}
+	if cid == "" || len(cid) > 128 || !safeSyncCIDRe.MatchString(cid) || strings.TrimSpace(confirmToken) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_takeover_payload"})
+		return
+	}
+	status, payload := s.hooks.TakeoverExecute(r.Context(), cid, confirmToken, allowCancel, forceRestart)
+	if status == http.StatusAccepted {
+		s.invalidateHubProbeCache()
+	}
+	if status == http.StatusTooManyRequests {
+		if cd, ok := payload["cooldown_remaining_secs"].(float64); ok {
+			ra := int(cd + 0.5)
+			if ra < 1 {
+				ra = 1
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(ra))
+		}
+	}
+	writeJSON(w, status, payload)
+}
+
+func (s *Server) handleBlockedTelemetryRPC(w http.ResponseWriter, r *http.Request) {
+	if RequestHasBody(r) {
+		n, _ := io.Copy(io.Discard, io.LimitReader(r.Body, 256*1024+1))
+		if n > 256*1024 {
+			writePlain(w, http.StatusRequestEntityTooLarge, "Payload Too Large")
+			return
+		}
+	}
+	reqCT := strings.ToLower(r.Header.Get("Content-Type"))
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	var ct string
+	var body []byte
+	if strings.Contains(reqCT, "connect+") {
+		ct = "application/connect+json"
+		body = []byte{2, 0, 0, 0, 2, 123, 125}
+	} else if strings.Contains(reqCT, "proto") {
+		ct = "application/proto"
+		body = nil
+	} else {
+		ct = "application/json; charset=utf-8"
+		body = []byte("{}")
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead && len(body) > 0 {
+		_, _ = w.Write(body)
+	}
+}
+
+func (s *Server) writeWaitingPage(w http.ResponseWriter, r *http.Request, reqHost, reqPort string) {
+	hubState := "starting"
+	var ps probe.Status
+	if s.hooks.ReadinessProvider != nil {
+		hubState, ps = s.hooks.ReadinessProvider()
+	}
+	wantHTML := r.Method == http.MethodGet && strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html")
+	ct, body := BuildWaitingResponse(wantHTML, hubState, ps, reqHost, reqPort)
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Retry-After", "3")
+	w.Header().Set("X-Agy-Hub-State", hubState)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	if wantHTML {
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Content-Security-Policy", BuildStrictCSP(reqHost, reqPort))
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(http.StatusServiceUnavailable)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(body)
+	}
+}
+
+func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		writePlain(w, http.StatusInternalServerError, "WebSocket hijack unsupported")
+		return
+	}
+	upAddr := config.FormatHostPort(config.DialHost(s.cfg.HubHost), s.cfg.HubPort)
+	upConn, err := net.DialTimeout("tcp", upAddr, 5*time.Second)
+	if err != nil {
+		s.writeWaitingPage(w, r, "", "")
+		return
+	}
+	if tc, ok := upConn.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
+	defer upConn.Close()
+
+	clientConn, clientRW, err := hj.Hijack()
+	if err != nil {
+		return
+	}
+	defer clientConn.Close()
+	if tc, ok := clientConn.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
+
+	// Build cleaned HTTP/1.1 WebSocket upgrade request preserving Sec-WebSocket-Extensions (permessage-deflate).
+	var reqBuf bytes.Buffer
+	fmt.Fprintf(&reqBuf, "%s %s HTTP/1.1\r\n", r.Method, r.URL.RequestURI())
+	fmt.Fprintf(&reqBuf, "Host: localhost:%d\r\n", s.cfg.HubPort)
+	fmt.Fprintf(&reqBuf, "Origin: http://localhost:%d\r\n", s.cfg.HubPort)
+	reqBuf.WriteString("Accept-Language: en-US,en;q=0.9\r\n")
+	for k, vals := range r.Header {
+		lk := strings.ToLower(k)
+		if strippedUpstreamReqHeaders[lk] || lk == "content-length" || lk == "transfer-encoding" {
+			continue
+		}
+		for _, v := range vals {
+			fmt.Fprintf(&reqBuf, "%s: %s\r\n", k, v)
+		}
+	}
+	reqBuf.WriteString("\r\n")
+	if _, err := upConn.Write(reqBuf.Bytes()); err != nil {
+		return
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if n := clientRW.Reader.Buffered(); n > 0 {
+			_, _ = io.CopyN(upConn, clientRW.Reader, int64(n))
+		}
+		_, _ = io.Copy(upConn, clientConn)
+		if tc, ok := upConn.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(clientConn, upConn)
+		if tc, ok := clientConn.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+	}()
+	wg.Wait()
+}
+
+func (s *Server) proxyToHub(w http.ResponseWriter, r *http.Request, reqHost, reqPort string) {
+	// Fast gate: if Hub is soft restarting, return 503 immediately.
+	if s.hooks.ReadinessProvider != nil {
+		if st, _ := s.hooks.ReadinessProvider(); st == "soft_restarting" {
+			s.writeWaitingPage(w, r, reqHost, reqPort)
+			return
+		}
+	}
+
+	acceptGzip := ClientAcceptsGzip(r.Header.Get("Accept-Encoding"))
+
+	// 1. Check patched /main.js and /prism_bundle.js cache
+	isPatchedJS := (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+		(r.URL.Path == "/main.js" || r.URL.Path == "/prism_bundle.js") &&
+		strings.TrimSpace(r.URL.Query().Get("v")) != ""
+	var jsCacheKey, hubVer string
+	if isPatchedJS {
+		vVal := r.URL.Query().Get("v")
+		jsCacheKey = r.URL.Path + "?v=" + vVal
+		if s.hooks.HubVersionProvider != nil {
+			hubVer = s.hooks.HubVersionProvider()
+		}
+		if ent := s.jsCache.Get(jsCacheKey); ent != nil {
+			s.serveStaticBytes(w, r, ent.ct, "public, max-age=31536000, immutable", ent.raw, ent.gz, false)
+			return
+		}
+		if acceptGzip {
+			if diskGZ := s.jsCache.LoadDiskGZ(hubVer, jsCacheKey); len(diskGZ) > 0 {
+				w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+				w.Header().Set("Content-Encoding", "gzip")
+				w.Header().Set("Vary", "Accept-Encoding")
+				w.Header().Set("X-Content-Type-Options", "nosniff")
+				w.Header().Set("Content-Length", strconv.Itoa(len(diskGZ)))
+				w.WriteHeader(http.StatusOK)
+				if r.Method != http.MethodHead {
+					_, _ = w.Write(diskGZ)
+				}
+				return
+			}
+		}
+	}
+
+	// 2. Check upstream static cache (/jetbox.css, /compiled_tailwind.css, /i18n/*)
+	isStaticCSS, isStaticI18n, isCacheableStatic := false, false, false
+	var staticKey string
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		isStaticCSS, isStaticI18n, isCacheableStatic = IsCacheableUpstreamStaticPath(r.URL.Path, r.URL.RawQuery)
+		if isCacheableStatic {
+			staticKey = r.URL.Path + "?v=" + r.URL.Query().Get("v")
+			if ent := s.staticCache.Get(staticKey); ent != nil {
+				s.serveStaticBytes(w, r, ent.ct, "public, max-age=31536000, immutable", ent.raw, ent.gz, false)
+				return
+			}
+		}
+	}
+
+	// 3. Upstream request body handling (decompress agy-gzip when present; never synthesize Content-Length: 0 on bodyless GET/HEAD)
+	var upBody io.Reader
+	var upContentLength int64 = -1
+	stripCE := false
+	if IsAgyGzipRequest(r.Header) {
+		stripCE = true
+		if RequestHasBody(r) {
+			raw, errStatus, errCode := ReadBoundedBody(r, MaxReqGzipWireBytes, MaxReqGzipRawBytes)
+			if errStatus != 0 {
+				w.Header().Set("Connection", "close")
+				writeJSON(w, errStatus, map[string]any{"error": errCode})
+				return
+			}
+			upBody = bytes.NewReader(raw)
+			upContentLength = int64(len(raw))
+		}
+	} else if RequestHasBody(r) {
+		upBody = r.Body
+		upContentLength = r.ContentLength
+	}
+
+	upURL := fmt.Sprintf("http://%s%s", config.FormatHostPort(config.DialHost(s.cfg.HubHost), s.cfg.HubPort), r.URL.RequestURI())
+	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, upURL, upBody)
+	if err != nil {
+		writePlain(w, http.StatusBadGateway, "Bad Gateway")
+		return
+	}
+	if upContentLength >= 0 {
+		upReq.ContentLength = upContentLength
+	}
+	upReq.Host = fmt.Sprintf("localhost:%d", s.cfg.HubPort)
+	for k, vals := range r.Header {
+		lk := strings.ToLower(k)
+		if strippedUpstreamReqHeaders[lk] {
+			continue
+		}
+		if stripCE && (lk == "content-encoding" || lk == "transfer-encoding" || lk == "content-length") {
+			continue
+		}
+		for _, v := range vals {
+			upReq.Header.Add(k, v)
+		}
+	}
+	upReq.Header.Set("Origin", fmt.Sprintf("http://localhost:%d", s.cfg.HubPort))
+	upReq.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	if isPatchedJS || isCacheableStatic || r.URL.Path == "/exa.language_server_pb.LanguageServerService/GetUserStatus" {
+		upReq.Header.Set("Accept-Encoding", "gzip")
+	} else if r.Method == http.MethodGet {
+		if acceptGzip {
+			upReq.Header.Set("Accept-Encoding", "gzip")
+		} else {
+			upReq.Header.Set("Accept-Encoding", "identity")
+		}
+	}
+
+	upResp, err := s.upstreamCli.Do(upReq)
+	if err != nil {
+		s.writeWaitingPage(w, r, reqHost, reqPort)
+		return
+	}
+	defer upResp.Body.Close()
+
+	ct := upResp.Header.Get("Content-Type")
+	pm := primaryMime(ct)
+	upCE := strings.ToLower(strings.TrimSpace(upResp.Header.Get("Content-Encoding")))
+	canDecodeUpCE := upCE == "" || upCE == "identity" || upCE == "gzip"
+
+	// Helper to decode gzipped upstream response safely up to limit
+	readDecodedUpstream := func(limit int64) ([]byte, error) {
+		if upCE == "gzip" {
+			return ReadBoundedGzipBody(upResp.Body, limit, limit)
+		}
+		b, err := io.ReadAll(io.LimitReader(upResp.Body, limit+1))
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(b)) > limit {
+			return nil, errWireTooLarge
+		}
+		return b, nil
+	}
+
+	// Branch A: Patched /main.js & /prism_bundle.js (ONLY populate cache on GET, never on HEAD!)
+	if isPatchedJS && r.Method == http.MethodGet && upResp.StatusCode == http.StatusOK && canDecodeUpCE && (pm == "text/javascript" || pm == "application/javascript" || pm == "application/x-javascript") {
+		raw, err := readDecodedUpstream(MaxRewriteBodyBytes)
+		if err != nil {
+			writePlain(w, http.StatusBadGateway, "Upstream JS Decode Failed")
+			return
+		}
+		patched := PatchMainJS(raw)
+		gz := assets.GzipBest(patched)
+		s.jsCache.Put(jsCacheKey, ct, patched, gz)
+		s.jsCache.SaveDiskGZ(hubVer, jsCacheKey, gz)
+		s.serveStaticBytes(w, r, ct, "public, max-age=31536000, immutable", patched, gz, false)
+		return
+	}
+
+	// Branch B: Cacheable upstream static (/jetbox.css, /compiled_tailwind.css, /i18n/*) — ONLY cache on GET!
+	if isCacheableStatic && r.Method == http.MethodGet && upResp.StatusCode == http.StatusOK && canDecodeUpCE {
+		mimeOK := (isStaticCSS && pm == "text/css") || (isStaticI18n && cachedI18nAllowedMimes[pm])
+		if mimeOK {
+			raw, err := readDecodedUpstream(GzipMaxPassthroughBytes)
+			if err != nil {
+				writePlain(w, http.StatusBadGateway, "Upstream Static Decode Failed")
+				return
+			}
+			if isStaticCSS && r.URL.Path != "/compiled_tailwind.css" {
+				raw = assets.MinifyCSS(raw)
+			} else if isStaticI18n && pm == "application/json" {
+				raw = assets.MinifyJSON(raw)
+			}
+			gz := assets.GzipBest(raw)
+			s.staticCache.Put(staticKey, ct, raw, gz)
+			s.serveStaticBytes(w, r, ct, "public, max-age=31536000, immutable", raw, gz, false)
+			return
+		}
+	}
+
+	// Branch C: GET 200 HTML -> auto-login CSRF injection + privacy_guard.js + strict CSP + minify + gzip
+	if r.Method == http.MethodGet && upResp.StatusCode == http.StatusOK && canDecodeUpCE && (pm == "text/html" || pm == "application/xhtml+xml") {
+		sess := s.auth.GetSession()
+		if sess == "" {
+			sess = s.auth.EnsureSessionToken(false)
+		}
+		if sess == "" && s.hooks.ReadinessProvider != nil {
+			st, _ := s.hooks.ReadinessProvider()
+			if st == "starting" || st == "soft_restarting" || st == "restarting" {
+				for i := 0; i < 10 && sess == ""; i++ {
+					time.Sleep(100 * time.Millisecond)
+					sess = s.auth.GetSession()
+					if sess == "" {
+						sess = s.auth.EnsureSessionToken(false)
+					}
+				}
+			}
+			if sess == "" {
+				s.writeWaitingPage(w, r, reqHost, reqPort)
+				return
+			}
+		}
+		raw, err := readDecodedUpstream(MaxRewriteBodyBytes)
+		if err != nil {
+			writePlain(w, http.StatusBadGateway, "Upstream HTML Decode Failed")
+			return
+		}
+		_, _, sha12 := s.guardCache.Get()
+		patched := PatchIndexHTML(raw, sess, sha12)
+		bodyOut, compressed := MaybeGzipResponseBody(patched, ct, acceptGzip)
+		copySanitizedHeaders(w.Header(), upResp.Header, true, false, s.cfg.HubPort)
+		w.Header().Del("Content-Encoding")
+		w.Header().Del("ETag")
+		w.Header().Del("Accept-Ranges")
+		w.Header().Set("Content-Type", ct)
+		w.Header().Set("Content-Security-Policy", BuildStrictCSP(reqHost, reqPort))
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+		if compressed {
+			w.Header().Set("Content-Encoding", "gzip")
+			appendVaryHeader(w.Header(), "Accept-Encoding")
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(bodyOut)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(bodyOut)
+		return
+	}
+
+	// Branch D: POST GetUserStatus JSON URL localization
+	if r.Method == http.MethodPost && r.URL.Path == "/exa.language_server_pb.LanguageServerService/GetUserStatus" &&
+		upResp.StatusCode == http.StatusOK && canDecodeUpCE && pm == "application/json" {
+		raw, err := readDecodedUpstream(GzipMaxPassthroughBytes)
+		if err != nil {
+			writePlain(w, http.StatusBadGateway, "Upstream JSON Decode Failed")
+			return
+		}
+		rewritten := RewriteExternalURLsInJSON(raw)
+		bodyOut, compressed := MaybeGzipResponseBody(rewritten, ct, acceptGzip)
+		copySanitizedHeaders(w.Header(), upResp.Header, false, false, s.cfg.HubPort)
+		w.Header().Del("Content-Encoding")
+		w.Header().Del("ETag")
+		w.Header().Del("Accept-Ranges")
+		if compressed {
+			w.Header().Set("Content-Encoding", "gzip")
+			appendVaryHeader(w.Header(), "Accept-Encoding")
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(bodyOut)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(bodyOut)
+		return
+	}
+
+	// Branch E: General passthrough (with downstream gzip for eligible responses + bounded spill-to-stream for chunked)
+	isSVG := pm == "image/svg+xml"
+	copySanitizedHeaders(w.Header(), upResp.Header, false, isSVG, s.cfg.HubPort)
+	if isPatchedJS {
+		// Patched JS fell through unpatched; never allow immutable caching.
+		w.Header().Set("Cache-Control", "no-store")
+	}
+
+	// Decide whether downstream compression is allowed.
+	canGzip := acceptGzip &&
+		r.Method != http.MethodHead &&
+		upResp.StatusCode >= 200 && upResp.StatusCode != http.StatusNoContent && upResp.StatusCode != http.StatusNotModified && upResp.StatusCode != http.StatusPartialContent &&
+		upResp.Header.Get("Content-Range") == "" &&
+		(upCE == "" || upCE == "identity") &&
+		IsCompressibleContentType(ct)
+
+	// Fixed-length compressible response within [512B, 8MB]
+	if canGzip && upResp.ContentLength >= GzipMinBytes && upResp.ContentLength <= GzipMaxPassthroughBytes {
+		raw, err := io.ReadAll(io.LimitReader(upResp.Body, GzipMaxPassthroughBytes+1))
+		if err != nil {
+			writePlain(w, http.StatusBadGateway, "Upstream Read Failed")
+			return
+		}
+		bodyOut, compressed := MaybeGzipResponseBody(raw, ct, true)
+		if compressed {
+			w.Header().Del("ETag")
+			w.Header().Del("Accept-Ranges")
+			w.Header().Set("Content-Encoding", "gzip")
+			appendVaryHeader(w.Header(), "Accept-Encoding")
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(bodyOut)))
+		w.WriteHeader(upResp.StatusCode)
+		_, _ = w.Write(bodyOut)
+		return
+	}
+
+	// Chunked / unknown-length non-streaming response: bounded probe (8MB / 2s) with lossless spill-to-stream fallback!
+	if canGzip && upResp.ContentLength < 0 && IsNonStreamingChunkedCandidate(ct, r.URL.Path) {
+		probed, complete, rest, err := ProbeBodyBoundedOrSpill(upResp.Body, ChunkedProbeMaxBytes, ChunkedProbeMaxDuration)
+		if err != nil {
+			writePlain(w, http.StatusBadGateway, "Upstream Chunked Read Failed")
+			return
+		}
+		if complete {
+			bodyOut, compressed := MaybeGzipResponseBody(probed, ct, true)
+			if compressed {
+				w.Header().Del("ETag")
+				w.Header().Del("Accept-Ranges")
+				w.Header().Set("Content-Encoding", "gzip")
+				appendVaryHeader(w.Header(), "Accept-Encoding")
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(bodyOut)))
+			w.WriteHeader(upResp.StatusCode)
+			_, _ = w.Write(bodyOut)
+			return
+		}
+		// Spill losslessly to streaming response!
+		w.Header().Del("Content-Length")
+		w.WriteHeader(upResp.StatusCode)
+		fl, hasFl := w.(http.Flusher)
+		if len(probed) > 0 {
+			_, _ = w.Write(probed)
+			if hasFl {
+				fl.Flush()
+			}
+		}
+		if rest != nil {
+			streamCopyWithFlush(w, rest, hasFl, fl)
+		}
+		return
+	}
+
+	// Pure zero-buffer streaming passthrough (SSE, Connect streams, large/binary responses, HEAD, 204, 304)
+	if upResp.StatusCode == http.StatusNotModified || upResp.StatusCode == http.StatusNoContent {
+		w.Header().Del("Content-Length")
+		w.WriteHeader(upResp.StatusCode)
+		return
+	}
+	if upResp.ContentLength >= 0 {
+		w.Header().Set("Content-Length", strconv.FormatInt(upResp.ContentLength, 10))
+	} else {
+		w.Header().Del("Content-Length")
+	}
+	w.WriteHeader(upResp.StatusCode)
+	if r.Method == http.MethodHead {
+		return
+	}
+	fl, hasFl := w.(http.Flusher)
+	if pm == "text/event-stream" || upResp.ContentLength < 0 {
+		streamCopyWithFlush(w, upResp.Body, hasFl, fl)
+	} else {
+		_, _ = io.Copy(w, upResp.Body)
+	}
+}
+
+func appendVaryHeader(h http.Header, token string) {
+	for _, v := range h.Values("Vary") {
+		for _, part := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), token) {
+				return
+			}
+		}
+	}
+	h.Add("Vary", token)
+}
+
+func streamCopyWithFlush(w io.Writer, src io.Reader, hasFl bool, fl http.Flusher) {
+	buf := make([]byte, 16*1024)
+	for {
+		n, err := src.Read(buf)
+		if n > 0 {
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return
+			}
+			if hasFl {
+				fl.Flush()
+			}
+		}
+		if err != nil {
+			if err != io.EOF {
+				panic(http.ErrAbortHandler)
+			}
+			return
+		}
+	}
+}
+
+func copySanitizedHeaders(dst, src http.Header, isHTML, isSVG bool, hubPort int) {
+	for k, vals := range src {
+		lk := strings.ToLower(k)
+		if strippedRespHeaders[lk] || strings.HasPrefix(lk, "access-control-") {
+			continue
+		}
+		if lk == "link" {
+			for _, v := range vals {
+				low := strings.ToLower(v)
+				if strings.Contains(low, "preconnect") || strings.Contains(low, "dns-prefetch") {
+					continue
+				}
+				dst.Add(k, v)
+			}
+			continue
+		}
+		if lk == "content-security-policy" {
+			if isHTML || isSVG {
+				continue
+			}
+			for _, v := range vals {
+				if cleaned := StripCSPReportDirectives(v); cleaned != "" {
+					dst.Add(k, cleaned)
+				}
+			}
+			continue
+		}
+		if lk == "location" {
+			for _, v := range vals {
+				dst.Add(k, rewriteUpstreamLocation(v, hubPort))
+			}
+			continue
+		}
+		for _, v := range vals {
+			dst.Add(k, v)
+		}
+	}
+	if isSVG {
+		dst.Set("Content-Security-Policy", "sandbox; default-src 'none'")
+	}
+}
+
+func sanitizeRelativeRedirectPath(rel string) string {
+	// Collapse any leading combination of '/' and '\' (defends against //evil.com and /\evil.com WHATWG redirects).
+	trimmed := strings.TrimLeft(rel, `/\`)
+	return "/" + trimmed
+}
+
+func rewriteUpstreamLocation(loc string, hubPort int) string {
+	s := strings.TrimSpace(loc)
+	if s == "" {
+		return s
+	}
+	if idx := strings.Index(strings.ToLower(s), "#t="); idx != -1 {
+		s = s[:idx]
+	}
+	// Guard protocol-relative or backslash-relative redirects (e.g. //evil.com, /\evil.com, \\evil.com)
+	if strings.HasPrefix(s, "//") || strings.HasPrefix(s, `/\`) || strings.HasPrefix(s, `\`) {
+		return sanitizeRelativeRedirectPath(s)
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return s
+	}
+	h := strings.ToLower(u.Hostname())
+	if (u.Scheme == "http" || u.Scheme == "https") && (h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "0.0.0.0" || h == "::") {
+		if u.Port() == "" || u.Port() == strconv.Itoa(hubPort) {
+			rel := sanitizeRelativeRedirectPath(u.Path)
+			if u.RawQuery != "" {
+				rel += "?" + u.RawQuery
+			}
+			return rel
+		}
+	}
+	return s
+}

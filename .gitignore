@@ -1,0 +1,23 @@
+# Binaries & build outputs
+/agy-hub
+/agy-hub.exe
+/dist/
+*.exe
+*.out
+*.test
+
+# Local config, keys & runtime files
+config.json
+tunnel.key
+tunnel.pub
+known_hosts
+*.log
+*.pid
+*.lock
+*.flag
+
+# IDE / OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

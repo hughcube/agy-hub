@@ -1,0 +1,77 @@
+{
+  "launch_mode": "local",
+  "public_url": "",
+  "agy_bin": "",
+  "hub_host": "127.0.0.1",
+  "hub_port": 4400,
+  "proxy_host": "127.0.0.1",
+  "proxy_port": 4401,
+  "paths": {
+    "run_dir": "",
+    "cache_dir": "",
+    "log_file": "",
+    "err_log_file": "",
+    "takeover_events_dir": "",
+    "presence_dir": "",
+    "projects_dir": "",
+    "privacy_guard_file": ""
+  },
+  "logging": {
+    "level": "info",
+    "max_size_mb": 10,
+    "max_backups": 3
+  },
+  "hub": {
+    "mode": "",
+    "permission_mode": "default",
+    "sandbox": false,
+    "server_mode": "default",
+    "remote_control": false,
+    "model": "",
+    "effort": "",
+    "cwd": "",
+    "add_dirs": [],
+    "settings": "",
+    "extra_args": [],
+    "env": {
+      "AI_HOOK_NO_GUI": "1",
+      "AGY_DANGEROUSLY_SKIP_PERMISSIONS": null
+    }
+  },
+  "network_probe": {
+    "enabled": true,
+    "url": "https://daily-cloudcode-pa.googleapis.com/",
+    "method": "HEAD",
+    "timeout_secs": 5.0,
+    "consecutive_successes": 3,
+    "success_interval_secs": 1.5,
+    "fail_interval_secs": 3.0,
+    "max_wait_secs": 0.0,
+    "on_timeout": "proceed",
+    "on_restart": true
+  },
+  "sync": {
+    "enabled": true,
+    "interval_secs": 3.0,
+    "lookback_days": 7,
+    "include_default_cli": false,
+    "db_path": "",
+    "conversations_dir": ""
+  },
+  "ssh": {
+    "enabled": false,
+    "backend": "auto",
+    "executable": "",
+    "host": "tunnel.example.com",
+    "port": 22,
+    "user": "tunnel",
+    "key_path": "",
+    "known_hosts_path": "",
+    "host_key": "",
+    "remote_port": 50205,
+    "keepalive_interval": 5,
+    "keepalive_count_max": 3,
+    "connect_timeout": 10,
+    "ciphers": "aes128-gcm@openssh.com,chacha20-poly1305@openssh.com,aes256-gcm@openssh.com"
+  }
+}

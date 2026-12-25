@@ -1,0 +1,151 @@
+//go:build windows
+
+package service
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"syscall"
+
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
+
+	"github.com/hughcube/agy-hub/internal/config"
+)
+
+const runKeyPath = `Software\Microsoft\Windows\CurrentVersion\Run`
+
+// InstanceLock holds a non-blocking exclusive OS file lock on lockPath.
+type InstanceLock struct {
+	path string
+	f    *os.File
+}
+
+func AcquireInstanceLock(lockPath string) (*InstanceLock, error) {
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	h := windows.Handle(f.Fd())
+	var ov windows.Overlapped
+	err = windows.LockFileEx(h, windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov)
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("instance lock already held: %w", err)
+	}
+	return &InstanceLock{path: lockPath, f: f}, nil
+}
+
+func (l *InstanceLock) Release() {
+	if l == nil || l.f == nil {
+		return
+	}
+	h := windows.Handle(l.f.Fd())
+	var ov windows.Overlapped
+	_ = windows.UnlockFileEx(h, 0, 1, 0, &ov)
+	_ = l.f.Close()
+	l.f = nil
+}
+
+func IsLockHeld(lockPath string) bool {
+	lk, err := AcquireInstanceLock(lockPath)
+	if err != nil {
+		return true
+	}
+	lk.Release()
+	return false
+}
+
+func startDetachedProcess(exe string, args []string, errLogFile string) (int, error) {
+	errF, err := openAppendNoSymlink(errLogFile)
+	if err != nil {
+		return 0, err
+	}
+	defer errF.Close()
+
+	// Try with CREATE_BREAKAWAY_FROM_JOB first so daemon escapes caller Job Objects; fallback without it.
+	flagsList := []uint32{
+		windows.DETACHED_PROCESS | windows.CREATE_NO_WINDOW | windows.CREATE_NEW_PROCESS_GROUP | windows.CREATE_BREAKAWAY_FROM_JOB,
+		windows.DETACHED_PROCESS | windows.CREATE_NO_WINDOW | windows.CREATE_NEW_PROCESS_GROUP,
+	}
+	var lastErr error
+	for _, fl := range flagsList {
+		cmd := exec.Command(exe, args...)
+		cmd.Stdin = nil
+		cmd.Stdout = nil
+		cmd.Stderr = errF
+		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: fl}
+		if err := cmd.Start(); err == nil {
+			pid := cmd.Process.Pid
+			_ = cmd.Process.Release()
+			return pid, nil
+		} else {
+			lastErr = err
+		}
+	}
+	return 0, lastErr
+}
+
+// RegisterAutostart installs a Windows HKCU\...\Run entry.
+func RegisterAutostart(paths *config.ResolvedPaths, exe string, extraArgs []string) (string, error) {
+	k, _, err := registry.CreateKey(registry.CURRENT_USER, runKeyPath, registry.SET_VALUE)
+	if err != nil {
+		return "", err
+	}
+	defer k.Close()
+
+	parts := []string{quoteCmdPart(exe)}
+	for _, a := range extraArgs {
+		parts = append(parts, quoteCmdPart(a))
+	}
+	val := strings.Join(parts, " ")
+	if err := k.SetStringValue(paths.ServiceName, val); err != nil {
+		return "", err
+	}
+	return `HKCU\` + runKeyPath + `\` + paths.ServiceName, nil
+}
+
+func UnregisterAutostart(paths *config.ResolvedPaths) (bool, error) {
+	k, err := registry.OpenKey(registry.CURRENT_USER, runKeyPath, registry.SET_VALUE)
+	if err != nil {
+		return false, nil
+	}
+	defer k.Close()
+	if err := k.DeleteValue(paths.ServiceName); err != nil {
+		if err == registry.ErrNotExist {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+func GetAutostartStatus(paths *config.ResolvedPaths) (bool, string) {
+	k, err := registry.OpenKey(registry.CURRENT_USER, runKeyPath, registry.QUERY_VALUE)
+	if err != nil {
+		return false, ""
+	}
+	defer k.Close()
+	val, _, err := k.GetStringValue(paths.ServiceName)
+	if err != nil {
+		return false, ""
+	}
+	return true, val
+}
+
+func stopManagedAutostartService(_ *config.ResolvedPaths) {}
+
+func quoteCmdPart(s string) string {
+	return syscall.EscapeArg(s)
+}
+
+func EnableVTMode() {
+	for _, h := range []windows.Handle{windows.Stdout, windows.Stderr} {
+		var mode uint32
+		if windows.GetConsoleMode(h, &mode) == nil {
+			_ = windows.SetConsoleMode(h, mode|windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING)
+		}
+	}
+}

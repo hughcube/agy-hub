@@ -1,0 +1,463 @@
+package cli
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/hughcube/agy-hub/internal/config"
+	"github.com/hughcube/agy-hub/internal/probe"
+	"github.com/hughcube/agy-hub/internal/proxy"
+	"github.com/hughcube/agy-hub/internal/ptyproc"
+	"github.com/hughcube/agy-hub/internal/service"
+	"github.com/hughcube/agy-hub/internal/syncer"
+	"github.com/hughcube/agy-hub/internal/takeover"
+	"github.com/hughcube/agy-hub/internal/tunnel"
+)
+
+// RunDaemon executes the main supervisor loop (foreground or --daemon) with 2-phase shutdown and self-handoff restart.
+func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noProbe bool, rawRunArgs []string) int {
+	if noProbe {
+		cfg.NetworkProbe.Enabled = false
+	}
+
+	if err := os.MkdirAll(paths.RunDir, 0o700); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to create run_dir %s: %v\n", paths.RunDir, err)
+		return 1
+	}
+
+	// Acquire single-instance lock with brief retry (immune to transient status probes).
+	var lock *service.InstanceLock
+	for i := 0; i < 16; i++ {
+		lk, err := service.AcquireInstanceLock(paths.LockFile)
+		if err == nil {
+			lock = lk
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if lock == nil {
+		fmt.Fprintf(os.Stderr, "another agy-hub instance is already running for profile %s\n", paths.ProfileID)
+		return 1
+	}
+
+	closeLogs := service.SetupLogger(cfg, paths, !daemonMode)
+	startedAt := float64(time.Now().UnixNano()) / 1e9
+	_ = service.WritePIDFile(paths, os.Getpid())
+	_ = os.Remove(paths.StopFlag)
+	_ = os.Remove(paths.RestartFlag)
+
+	slog.Info("agy-hub daemon starting",
+		"pid", os.Getpid(),
+		"profile", paths.ProfileID,
+		"mode", cfg.LaunchMode,
+		"hub", config.FormatHostPort(cfg.HubHost, cfg.HubPort),
+		"proxy_enabled", cfg.ProxyEnabled(),
+		"tunnel_enabled", cfg.TunnelEnabled(),
+		"config", paths.ConfigFile,
+		"log", paths.LogFile,
+	)
+
+	rootCtx, rootCancel := context.WithCancel(context.Background())
+	defer rootCancel()
+	hubCtx, hubCancel := context.WithCancel(context.Background())
+	defer hubCancel()
+
+	auth := proxy.NewAuthStore(cfg.HubHost, cfg.HubPort)
+	prober := probe.NewProber(cfg.NetworkProbe)
+
+	var (
+		stateMu   sync.Mutex
+		hubSup    *ptyproc.Supervisor
+		tunSup    *tunnel.Supervisor
+		syncSup   *syncer.Supervisor
+		takeCoord *takeover.Coordinator
+		proxySrv  *proxy.Server
+	)
+
+	writeState := func() {
+		stateMu.Lock()
+		defer stateMu.Unlock()
+		bootReady, sessReady, authUpd := auth.Snapshot()
+		st := &service.DaemonState{
+			DaemonPID:      os.Getpid(),
+			StartedAt:      startedAt,
+			LaunchMode:     cfg.LaunchMode,
+			HubMode:        cfg.Hub.Mode,
+			PermissionMode: cfg.Hub.PermissionMode,
+			Sandbox:        cfg.Hub.Sandbox,
+			BootstrapReady: bootReady,
+			SessionReady:   sessReady,
+			AuthUpdatedAt:  authUpd,
+			Probe:          prober.Snapshot(),
+			SSHEnabled:     cfg.TunnelEnabled(),
+		}
+		if hubSup != nil {
+			st.AgyPID = hubSup.PID()
+			st.AgyPIDCTime = hubSup.PIDCreateTime()
+			st.AgyState = hubSup.State()
+			st.AgyRestarts = hubSup.Restarts()
+			st.AgyServerVersion = hubSup.ServerVersion()
+		}
+		if tunSup != nil {
+			st.SSHBackend = tunSup.Backend()
+			st.SSHPID = tunSup.PID()
+			st.SSHPIDCTime = tunSup.PIDCreateTime()
+			st.SSHState = tunSup.State()
+			st.SSHReconnects = tunSup.Reconnects()
+		}
+		if syncSup != nil {
+			ss := syncSup.StatusSnapshot()
+			st.SyncLoaded = ss.SyncLoaded
+			st.SyncLastAt = ss.SyncLastAt
+			st.SyncLastError = ss.SyncLastError
+			st.SyncStaleCount = ss.SyncStaleCount
+		} else {
+			st.SyncLastError = "disabled"
+		}
+		service.WriteState(paths, st)
+	}
+
+	var onNetReady func()
+	if cfg.TunnelEnabled() {
+		var err error
+		tunSup, err = tunnel.NewSupervisor(cfg, paths, "", writeState)
+		if err != nil {
+			slog.Error("failed to initialize SSH tunnel supervisor", "error", err)
+			closeLogs()
+			lock.Release()
+			_ = os.Remove(paths.PIDFile)
+			return 1
+		}
+		var tunStartOnce sync.Once
+		onNetReady = func() {
+			tunStartOnce.Do(func() {
+				tunSup.Start(rootCtx)
+			})
+		}
+	}
+
+	if cfg.Sync.Enabled && cfg.Sync.IntervalSecs > 0 {
+		syncSup = syncer.NewSupervisor(cfg, paths, auth, writeState, func(cids []string) {
+			if takeCoord != nil {
+				takeCoord.L1LockSnapshot(cids, "", true)
+			}
+		})
+	}
+
+	hubSup = ptyproc.NewSupervisor(
+		cfg, paths, auth, prober,
+		writeState,
+		onNetReady,
+		func() {
+			if syncSup != nil {
+				syncSup.TriggerNow(true)
+			}
+		},
+	)
+
+	takeCoord = takeover.NewCoordinator(paths, takeover.Callbacks{
+		GetHubPID: func() int { return hubSup.PID() },
+		RestartStatus: func() (bool, float64) { return hubSup.RestartStatus() },
+		RequestHubRestart: func() (bool, string, float64) { return hubSup.RequestRestart() },
+		SyncStatusSnapshot: func(cid string) syncer.SyncStatusResponse {
+			if syncSup == nil {
+				return syncer.SyncStatusResponse{StaleCIDs: map[string]int{}}
+			}
+			return syncSup.SyncStatusSnapshot(cid)
+		},
+		IsCIDLoaded: func(cid string) bool {
+			return syncSup != nil && syncSup.IsCIDLoaded(cid)
+		},
+		HubStepForCID: func(cid string) *int {
+			if syncSup == nil {
+				return nil
+			}
+			return syncSup.HubStepForCID(cid)
+		},
+		RefreshAndInspect: func(ctx context.Context) map[string]any {
+			if syncSup == nil {
+				return map[string]any{"ok": true, "synced": 0, "stale_count": 0, "hub_busy_count": 0}
+			}
+			return syncSup.RefreshAndInspect(ctx)
+		},
+		TriggerSync: func(bypass bool) {
+			if syncSup != nil {
+				syncSup.TriggerNow(bypass)
+			}
+		},
+	})
+
+	if cfg.ProxyEnabled() {
+		hooks := proxy.Hooks{
+			ReadinessProvider: func() (string, probe.Status) {
+				return hubSup.ReadinessStatus()
+			},
+			HubVersionProvider: func() string {
+				return hubSup.ServerVersion()
+			},
+			ExternalEnvFn: func() map[string]string {
+				return config.EnvSliceToMap(cfg.Hub.BuildEnv(nil))
+			},
+			SyncStatusProvider: func(cid string) map[string]any {
+				reloading, cooldown := hubSup.RestartStatus()
+				out := map[string]any{
+					"stale_count":             0,
+					"current_stale_steps":     0,
+					"other_stale_count":       0,
+					"hub_busy_count":          0,
+					"stale_cids":              map[string]int{},
+					"locked_cids":             []string{},
+					"current_locked":          false,
+					"reloading":               reloading,
+					"cooldown_remaining_secs": cooldown,
+				}
+				var tracked []string
+				if syncSup != nil {
+					ss := syncSup.SyncStatusSnapshot(cid)
+					out["stale_count"] = ss.StaleCount
+					out["current_stale_steps"] = ss.CurrentStaleSteps
+					out["other_stale_count"] = ss.OtherStaleCount
+					out["hub_busy_count"] = ss.HubBusyCount
+					out["stale_cids"] = ss.StaleCIDs
+					tracked = syncSup.TrackedCIDsSnapshot(takeover.MaxL1LockScan)
+				}
+				locked, curLocked := takeCoord.L1LockSnapshot(tracked, cid, true)
+				if locked == nil {
+					locked = []string{}
+				}
+				out["locked_cids"] = locked
+				out["current_locked"] = curLocked
+				return out
+			},
+			HubRefreshHandler: func(ctx context.Context, force, reloadAnyway, confirmRestart bool) (int, map[string]any) {
+				reloading, cd := hubSup.RestartStatus()
+				if reloading {
+					return 202, map[string]any{"ok": true, "action": "restarting_hub", "reloading": true}
+				}
+				if cd > 0 && (force || confirmRestart || reloadAnyway) {
+					return 429, map[string]any{"ok": false, "reason": "cooldown", "cooldown_remaining_secs": cd}
+				}
+				var inspect map[string]any
+				if syncSup != nil {
+					inspect = syncSup.RefreshAndInspect(ctx)
+				} else {
+					inspect = map[string]any{"ok": true, "synced": 0, "stale_count": 0, "hub_busy_count": 0}
+				}
+				if okVal, _ := inspect["ok"].(bool); !okVal {
+					return 503, inspect
+				}
+				staleCnt, _ := inspect["stale_count"].(int)
+				busyCnt, _ := inspect["hub_busy_count"].(int)
+				syncedCnt, _ := inspect["synced"].(int)
+				if staleCnt == 0 && !reloadAnyway && !force {
+					return 200, map[string]any{"ok": true, "action": "synced_only", "synced": syncedCnt, "stale_count": 0, "hub_busy_count": busyCnt}
+				}
+				if busyCnt > 0 && !force {
+					return 409, map[string]any{"ok": false, "reason": "hub_busy", "synced": syncedCnt, "stale_count": staleCnt, "hub_busy_count": busyCnt}
+				}
+				if !confirmRestart && !force && !reloadAnyway {
+					return 409, map[string]any{"ok": false, "reason": "confirm_restart_required", "synced": syncedCnt, "stale_count": staleCnt, "hub_busy_count": busyCnt}
+				}
+				ok, reason, cooldown := hubSup.RequestRestart()
+				if !ok {
+					if reason == "cooldown" {
+						return 429, map[string]any{"ok": false, "reason": "cooldown", "cooldown_remaining_secs": cooldown}
+					}
+					if reason == "restarting" {
+						return 202, map[string]any{"ok": true, "action": "restarting_hub"}
+					}
+					return 503, map[string]any{"ok": false, "reason": reason}
+				}
+				return 202, map[string]any{"ok": true, "action": "restarting_hub", "synced": syncedCnt, "stale_count": staleCnt}
+			},
+			TakeoverInspect: func(ctx context.Context, cid string) (int, map[string]any) {
+				return takeCoord.Inspect(ctx, cid)
+			},
+			TakeoverExecute: func(ctx context.Context, cid, confirmToken string, allowCancel, forceRestart bool) (int, map[string]any) {
+				return takeCoord.Execute(ctx, cid, confirmToken, allowCancel, forceRestart)
+			},
+		}
+		proxySrv = proxy.NewServer(cfg, paths, auth, hooks)
+		if err := proxySrv.Start(); err != nil {
+			slog.Error("failed to start reverse proxy", "error", err)
+			closeLogs()
+			lock.Release()
+			_ = os.Remove(paths.PIDFile)
+			return 1
+		}
+	}
+
+	writeState()
+	hubSup.Start(hubCtx)
+	if syncSup != nil {
+		syncSup.Start(rootCtx)
+	}
+	// If probe is disabled, start tunnel immediately.
+	if tunSup != nil && !cfg.NetworkProbe.Enabled && onNetReady != nil {
+		onNetReady()
+	}
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+
+	var restartReq *service.RestartRequest
+	pollTicker := time.NewTicker(150 * time.Millisecond)
+	defer pollTicker.Stop()
+
+waitLoop:
+	for {
+		select {
+		case sig := <-sigCh:
+			slog.Info("received OS signal; shutting down", "signal", sig.String())
+			break waitLoop
+		case <-pollTicker.C:
+			if _, err := os.Stat(paths.StopFlag); err == nil {
+				slog.Info("stop.flag detected; shutting down cleanly")
+				break waitLoop
+			}
+			if req := service.ReadRestartFlag(paths); req != nil {
+				slog.Info("restart.flag detected; initiating safe self-handoff")
+				restartReq = req
+				break waitLoop
+			}
+		}
+	}
+
+	// Phase 1: concurrently stop tunnel, syncer, and proxy (bounded 5s).
+	rootCancel()
+	var wg sync.WaitGroup
+	if tunSup != nil {
+		wg.Add(1)
+		go func() { defer wg.Done(); tunSup.Stop() }()
+	}
+	if syncSup != nil {
+		wg.Add(1)
+		go func() { defer wg.Done(); syncSup.Stop() }()
+	}
+	if proxySrv != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sctx, scancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer scancel()
+			proxySrv.Stop(sctx)
+		}()
+	}
+	p1Done := make(chan struct{})
+	go func() { wg.Wait(); close(p1Done) }()
+	select {
+	case <-p1Done:
+	case <-time.After(5 * time.Second):
+	}
+
+	// Phase 2: stop `agy --hub` cleanly.
+	hubCancel()
+	hubSup.Stop()
+	writeState()
+
+	// Check if a concurrent stop.flag arrived during shutdown (stop overrides restart).
+	if _, err := os.Stat(paths.StopFlag); err == nil {
+		restartReq = nil
+	}
+
+	_ = os.Remove(paths.PIDFile)
+	_ = os.Remove(paths.StopFlag)
+	_ = os.Remove(paths.RestartFlag)
+	lock.Release()
+
+	slog.Info("agy-hub daemon stopped cleanly")
+	closeLogs()
+
+	// Safe self-handoff restart after releasing lock and log file handles (avoids Windows file-lock conflicts).
+	if restartReq != nil {
+		handoffArgs := buildHandoffRunArgs(rawRunArgs, paths, restartReq)
+		for attempt := 0; attempt < 3; attempt++ {
+			res := service.StartDaemon(cfg, paths, handoffArgs, false, nil)
+			if res.OK {
+				return 0
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+		return 1
+	}
+	return 0
+}
+
+func buildHandoffRunArgs(baseArgs []string, paths *config.ResolvedPaths, req *service.RestartRequest) []string {
+	// Preserve every runtime flag from baseArgs (--home, --log-file, --log-level, --debug, --run-dir,
+	// --cache-dir, --agy-bin, --hub-port, --proxy-port, --proxy-host, etc.) and only override fields in req.
+	overrideVal := map[string]string{}
+	if req != nil {
+		if req.LaunchMode != "" {
+			overrideVal["--launch-mode"] = req.LaunchMode
+		}
+		if req.SSHBackend != "" {
+			overrideVal["--ssh-backend"] = req.SSHBackend
+		}
+		if req.HubPort > 0 {
+			overrideVal["--hub-port"] = fmt.Sprintf("%d", req.HubPort)
+		}
+		if req.ProxyPort > 0 {
+			overrideVal["--proxy-port"] = fmt.Sprintf("%d", req.ProxyPort)
+		}
+		if req.ProxyHost != "" {
+			overrideVal["--proxy-host"] = req.ProxyHost
+		}
+	}
+
+	valFlags := map[string]bool{
+		"--config": true, "-c": true, "--home": true, "--log-file": true,
+		"--log-level": true, "--run-dir": true, "--cache-dir": true, "--agy-bin": true,
+		"--launch-mode": true, "--ssh-backend": true, "--hub-port": true,
+		"--proxy-port": true, "--proxy-host": true,
+	}
+
+	if len(baseArgs) == 0 {
+		baseArgs = []string{"run", "--daemon", "--config", paths.ConfigFile}
+	}
+
+	out := make([]string, 0, len(baseArgs)+6)
+	seen := map[string]bool{}
+	hasNoProbe := false
+	for i := 0; i < len(baseArgs); i++ {
+		tok := baseArgs[i]
+		if tok == "--no-probe" {
+			if req != nil && req.NoProbe != nil {
+				if *req.NoProbe {
+					out = append(out, "--no-probe")
+					hasNoProbe = true
+				}
+				continue
+			}
+			out = append(out, tok)
+			hasNoProbe = true
+			continue
+		}
+		if valFlags[tok] && i+1 < len(baseArgs) {
+			if rep, ok := overrideVal[tok]; ok {
+				out = append(out, tok, rep)
+				seen[tok] = true
+			} else {
+				out = append(out, tok, baseArgs[i+1])
+			}
+			i++
+			continue
+		}
+		out = append(out, tok)
+	}
+	for _, k := range []string{"--launch-mode", "--ssh-backend", "--hub-port", "--proxy-port", "--proxy-host"} {
+		if rep, ok := overrideVal[k]; ok && !seen[k] {
+			out = append(out, k, rep)
+		}
+	}
+	if req != nil && req.NoProbe != nil && *req.NoProbe && !hasNoProbe {
+		out = append(out, "--no-probe")
+	}
+	return out
+}

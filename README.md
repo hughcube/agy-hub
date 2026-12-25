@@ -1,0 +1,186 @@
+# agy-hub
+
+English | [简体中文](README.zh-CN.md)
+
+[![CI](https://github.com/hughcube/agy-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/hughcube/agy-hub/actions/workflows/ci.yml)
+[![Release](https://github.com/hughcube/agy-hub/actions/workflows/release.yml/badge.svg)](https://github.com/hughcube/agy-hub/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+A single-binary, cross-platform Go daemon that wraps `agy --hub` with a high-performance transparent reverse proxy, zero-Google direct connection defense, bidirectional HTTP gzip compression, external CLI session pre-warming, fail-closed Web takeover, and an optional resilient SSH reverse tunnel.
+
+## Features
+
+- **Zero-Dependency Static Binary (`CGO_ENABLED=0`)**: Ships as a single self-contained executable for Linux, macOS, and Windows (`amd64` / `arm64`) with pure-Go SQLite (`modernc.org/sqlite`), mature static minification (`tdewolff/minify/v2`), built-in ED25519 keygen & pure-Go SSH fallback (`golang.org/x/crypto/ssh`), and embedded frontend assets.
+- **Zero-Google Direct Connection Defense**: Strict CSP, telemetry header stripping, telemetry RPC blocking, `/main.js` & `/prism_bundle.js` patching, and SSRF-safe `/__agy_ext_raw/` local asset caching with per-host MIME whitelists.
+- **Low-Latency Bidirectional Compression**: `TCP_NODELAY`, HTTP/1.1 Keep-Alive pooling, precompressed `gzip-9` static caches, bounded chunked compression with lossless spill-to-stream fallback, WebSocket `permessage-deflate` passthrough, and Gzip-Bomb-safe upstream request decompression.
+- **External CLI Session Sync & Fail-Closed Web Takeover**: Read-only SQLite incremental pre-warmer and 2-phase (`inspect` / `execute`) OS-lock-verified takeover of standalone CLI sessions with single-use confirmation tokens and PID creation-time pinning.
+- **Cross-Platform PTY & Process Isolation**: Windows ConPTY + Win32 Job Objects (`KILL_ON_JOB_CLOSE`) and POSIX PTY + process-group cleanup.
+- **Machine-Independent Flexible Paths**: Defaults to `~/.config/agy/hub/` with every path (`config`, `log_file`, `run_dir`, `cache_dir`, `takeover_events_dir`, `ssh.*`, `sync.*`) configurable inside `config.json`, via CLI flags, or via `AGY_HUB_*` environment variables.
+
+---
+
+## Global Installation
+
+### Option 1: Install via Prebuilt Release Binary (Recommended)
+
+Download the archive for your OS & architecture from [GitHub Releases](https://github.com/hughcube/agy-hub/releases) and place `agy-hub` in a global `PATH` directory.
+
+#### macOS / Linux
+
+```bash
+# Detect OS & ARCH (linux/darwin, amd64/arm64)
+OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+ARCH="$(uname -m | sed -e 's/x86_64/amd64/' -e 's/aarch64/arm64/')"
+
+# Choose a directory already on your PATH (override with INSTALL_DIR=/your/bin/dir)
+INSTALL_DIR="${INSTALL_DIR:-/usr/local/bin}"
+
+# Download latest release binary
+curl -fsSL "https://github.com/hughcube/agy-hub/releases/latest/download/agy-hub-${OS}-${ARCH}" -o agy-hub
+chmod +x agy-hub
+
+# Install globally
+mkdir -p "$INSTALL_DIR"
+mv agy-hub "$INSTALL_DIR/agy-hub"   # prefix with sudo if installing into a root-owned directory
+
+agy-hub version
+```
+
+#### Windows (PowerShell)
+
+```powershell
+$arch = if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64') { 'arm64' } else { 'amd64' }
+
+# Pick a writable bin directory (override $InstallDir as needed, or pick an existing directory in $env:Path)
+$InstallDir = if ($env:AGY_HUB_INSTALL_DIR) { $env:AGY_HUB_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'Programs\agy-hub' }
+New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+
+$dst = Join-Path $InstallDir 'agy-hub.exe'
+Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/hughcube/agy-hub/releases/latest/download/agy-hub-windows-${arch}.exe" -OutFile $dst
+
+# Persist $InstallDir to user PATH only if not already present
+$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+if ($userPath -notlike "*$InstallDir*") {
+    $newPath = if ([string]::IsNullOrWhiteSpace($userPath)) { $InstallDir } else { "$userPath;$InstallDir" }
+    [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
+    $env:Path = "$env:Path;$InstallDir"
+}
+
+agy-hub version
+```
+
+### Option 2: Install Globally with Go Toolchain (`Go 1.24+`)
+
+```bash
+go install github.com/hughcube/agy-hub/cmd/agy-hub@latest
+agy-hub version
+```
+
+### Option 3: Build & Install from Source
+
+```bash
+git clone https://github.com/hughcube/agy-hub.git
+cd agy-hub
+make install   # optionally override: make install PREFIX=/your/bin/dir
+agy-hub version
+```
+
+---
+
+## AI Agent Global Installation Guide
+
+Copy and paste the following prompt to your AI coding assistant (Antigravity, Claude Code, Cursor, Codex, etc.) to install and verify `agy-hub` globally on your machine:
+
+```text
+Please install `agy-hub` globally on my machine from https://github.com/hughcube/agy-hub:
+1. Detect my OS (linux / darwin / windows) and CPU architecture (amd64 / arm64).
+2. Download the latest `agy-hub-<os>-<arch>[.exe]` binary and `SHA256SUMS.txt` from GitHub Releases (or build with `CGO_ENABLED=0 go install github.com/hughcube/agy-hub/cmd/agy-hub@latest` if Go is available).
+3. Verify the SHA-256 checksum before installing.
+4. Detect an appropriate writable global bin directory already on my `PATH` (do not hardcode a fixed personal path; if none is writable on `PATH`, pick a standard per-OS user bin directory, place the binary there, and persist it in my shell/user `PATH`), and set executable permissions on Unix (`chmod +x`).
+5. Run `agy-hub version`, `agy-hub init`, and `agy-hub validate` to confirm the binary works from any directory and configuration is valid, then report the exact installed path and version.
+```
+
+---
+
+## Quick Start
+
+### 1. Local Mode (Default — Zero VPS Required)
+
+```bash
+agy-hub init
+agy-hub start
+agy-hub status
+```
+
+Open `http://127.0.0.1:4401/` in your browser.
+
+### 2. Optional SSH Reverse Tunnel Mode
+
+1. Edit `~/.config/agy/hub/config.json`:
+   - Set `"launch_mode": "tunnel"` and `"public_url": "https://agy.example.com/"`.
+   - Under `"ssh"`, set `"enabled": true`, `"host"`, `"port"`, `"user"`, `"remote_port"`, and your server's `"host_key"` (e.g. from `ssh-keyscan`).
+2. Add the dedicated public key printed by `agy-hub pubkey` to your gateway server's restricted tunnel account (see [`deploy/sshd-tunnel.conf.example`](deploy/sshd-tunnel.conf.example), [`deploy/nginx.conf.example`](deploy/nginx.conf.example), and [`deploy/Caddyfile.example`](deploy/Caddyfile.example)).
+3. Validate and restart:
+
+```bash
+agy-hub validate
+agy-hub restart
+```
+
+---
+
+## Configuration & Flexible Paths
+
+Default layout under `~/.config/agy/hub/`:
+
+```text
+~/.config/agy/hub/
+├── config.json          # Main configuration (--config / AGY_HUB_CONFIG)
+├── tunnel.key           # Dedicated ED25519 private key (0600 / Windows DACL)
+├── tunnel.pub           # Public key (`agy-hub pubkey`)
+├── known_hosts          # Pinned SSH server host key
+├── logs/
+│   ├── agy-hub.log      # Rotated & secret-redacted main log (--log-file / AGY_HUB_LOG_FILE)
+│   └── agy-hub.err.log  # Detached daemon stderr log
+├── run/
+│   ├── agy-hub.pid      # PID + process creation-time fingerprint
+│   ├── agy-hub.lock     # OS single-instance lock
+│   ├── state.json       # Live status snapshot (zero tokens)
+│   └── takeover_events/ # One-shot takeover receipts for CLI wrappers
+└── cache/
+    └── assets/          # Patched upstream JS & external asset disk cache
+```
+
+- **Precedence**: **CLI flags > `AGY_HUB_*` environment variables > `config.json` > derived defaults**.
+- **Profile Isolation**: Passing a non-default `--config /path/to/profile.json` automatically isolates `run/`, `logs/`, and `cache/` under `~/.config/agy/hub/profiles/<hash>/` unless explicitly overridden.
+- **Relative Paths**: Relative paths inside `config.json` resolve relative to the directory containing `config.json`; relative paths passed via CLI flags or env vars resolve relative to the current working directory.
+
+See [`config.example.json`](config.example.json) for all available fields.
+
+---
+
+## CLI Reference
+
+```bash
+agy-hub init [--force]               # Create config.json & ED25519 tunnel keypair
+agy-hub pubkey                       # Print dedicated SSH public key
+agy-hub config [--show-secrets]      # Show effective config & resolved paths
+agy-hub validate                     # Validate configuration strictly
+agy-hub probe [--once]               # Test pre-flight network stability probe
+agy-hub start [-q|--quiet] [--json]  # Start detached background daemon
+agy-hub stop  [-q|--quiet] [--json]  # Gracefully stop daemon & child tree
+agy-hub restart [-q] [--json]        # Restart (safe self-handoff if inside Hub tree)
+agy-hub status [--json]              # Inspect live daemon, hub, proxy & tunnel state
+agy-hub log [-n 50] [-f|--follow]    # Tail redacted logs
+agy-hub register / unregister        # Manage OS autostart (Registry / LaunchAgent / systemd)
+agy-hub run [--daemon]               # Foreground / daemon supervisor loop
+agy-hub upgrade [--check] [--version vX.Y.Z]  # Self-upgrade from GitHub Releases (SHA-256 verified)
+agy-hub version [--json]             # Show version & build metadata
+agy-hub completion [bash|zsh|fish|powershell]
+```
+
+## Security & Contributing
+
+- Security model and disclosure policy: [`SECURITY.md`](SECURITY.md)
+- Contributing guide: [`CONTRIBUTING.md`](CONTRIBUTING.md)
+- License: [MIT](LICENSE)
