@@ -85,7 +85,7 @@ func TestProcessPTYBufferSlidingTailAndANSI(t *testing.T) {
 }
 
 func TestSplitCompleteUTF8AcrossChunkBoundaries(t *testing.T) {
-	// 3-byte Chinese "你好" (6 bytes) + 4-byte emoji "🚀" (4 bytes) split at EVERY possible byte boundary
+	// 3-byte CJK runes (6 bytes) + 4-byte emoji (4 bytes) split at EVERY possible byte boundary
 	full := []byte("hello你好🚀world")
 	for split := 1; split < len(full); split++ {
 		c1, rem := splitCompleteUTF8(full[:split])
@@ -296,4 +296,212 @@ func TestRunOnceSpawnFailureSetsErrorAndSkipsRestartCounter(t *testing.T) {
 
 	cancel()
 	sup.Stop()
+}
+
+func TestPTYConcurrentReadAndTerminateTree(t *testing.T) {
+	if os.Getenv("AGY_TEST_PTY_HELPER") == "sleep" {
+		time.Sleep(30 * time.Second)
+		return
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	proc, err := SpawnPTY([]string{exe, "-test.run=^TestPTYConcurrentReadAndTerminateTree$"}, append(os.Environ(), "AGY_TEST_PTY_HELPER=sleep"), "")
+	if err != nil {
+		t.Fatalf("SpawnPTY failed: %v", err)
+	}
+
+	drainDone := make(chan struct{})
+	go func() {
+		defer close(drainDone)
+		for {
+			if chunk := proc.ReadChunk(4096); len(chunk) == 0 {
+				return
+			}
+		}
+	}()
+
+	// Let ReadChunk enter its blocking Poll / ReadFile wait with activeReads > 0.
+	time.Sleep(80 * time.Millisecond)
+	t0 := time.Now()
+	proc.TerminateTree(100 * time.Millisecond)
+
+	select {
+	case <-drainDone:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("ReadChunk did not exit promptly after TerminateTree (elapsed=%v)", time.Since(t0))
+	}
+	if chunk := proc.ReadChunk(4096); len(chunk) != 0 {
+		t.Fatalf("expected nil ReadChunk after TerminateTree, got %q", string(chunk))
+	}
+}
+
+func TestPTYDrainAfterExit(t *testing.T) {
+	if os.Getenv("AGY_TEST_PTY_HELPER") == "echo" {
+		_, _ = os.Stdout.WriteString("pty_drain_ok\n")
+		return
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	proc, err := SpawnPTY([]string{exe, "-test.run=^TestPTYDrainAfterExit$"}, append(os.Environ(), "AGY_TEST_PTY_HELPER=echo"), "")
+	if err != nil {
+		t.Fatalf("SpawnPTY failed: %v", err)
+	}
+
+	var out strings.Builder
+	drainDone := make(chan struct{})
+	if runtime.GOOS == "windows" {
+		// On Windows ConPTY, conhost keeps rOut open until ClosePseudoConsole in TerminateTree.
+		go func() {
+			defer close(drainDone)
+			for {
+				chunk := proc.ReadChunk(4096)
+				if len(chunk) == 0 {
+					return
+				}
+				out.Write(chunk)
+			}
+		}()
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	exited := false
+	for time.Now().Before(deadline) {
+		if _, ok := proc.Poll(); ok {
+			exited = true
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !exited {
+		proc.TerminateTree(100 * time.Millisecond)
+		t.Fatal("child process did not exit in time")
+	}
+
+	if runtime.GOOS == "windows" {
+		proc.TerminateTree(100 * time.Millisecond)
+		<-drainDone
+	} else {
+		// On POSIX, ReadChunk after child exit must drain remaining buffered bytes and return nil cleanly.
+		for {
+			chunk := proc.ReadChunk(4096)
+			if len(chunk) == 0 {
+				break
+			}
+			out.Write(chunk)
+		}
+		proc.TerminateTree(100 * time.Millisecond)
+	}
+	if !strings.Contains(out.String(), "pty_drain_ok") {
+		t.Fatalf("expected drained output to contain pty_drain_ok, got %q", out.String())
+	}
+}
+
+func TestTrimLongTailPreservesBannerTokenAcross1024Boundary(t *testing.T) {
+	// Place a long URL token right across the 1024-byte boundary without newlines;
+	// trimLongTail must back off to the preceding space so the token is never split.
+	prefix := strings.Repeat("a", 950)
+	tokenURL := "http://127.0.0.1:4400/#t=very_long_bootstrap_token_1234567890_abcdef"
+	input := prefix + " " + tokenURL + strings.Repeat(" ", 40)
+
+	var lines []string
+	tail := ProcessPTYBuffer(input, func(line string) {
+		lines = append(lines, line)
+	})
+	if !strings.Contains(tail, tokenURL) {
+		// If it was flushed as a complete line, that's also fine as long as it wasn't split.
+		found := false
+		for _, ln := range lines {
+			if strings.Contains(ln, tokenURL) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("banner token was split across 1024 boundary: lines=%v tail=%q", lines, tail)
+		}
+	}
+}
+
+func TestRequestRestartRejectedDuringExitingRun(t *testing.T) {
+	cfg := config.Default()
+	sup := NewSupervisor(cfg, &config.ResolvedPaths{}, &mockAuth{}, nil, nil, nil, nil)
+	sup.mu.Lock()
+	sup.ctx = context.Background()
+	sup.state = "running"
+	sup.proc = &PTYProcess{}
+	sup.exitingRun = true
+	sup.mu.Unlock()
+
+	ok, reason, _ := sup.RequestRestart()
+	if ok || reason != "not_running" {
+		t.Fatalf("expected RequestRestart to reject when exitingRun=true, got ok=%v reason=%q", ok, reason)
+	}
+}
+
+func TestPTYHighVolumeExitNoDeadlockAndReentrantTerminate(t *testing.T) {
+	if os.Getenv("AGY_TEST_PTY_HELPER") == "highvol" {
+		// Emit >28KB of output to fill ConPTY / PTY pipe buffers before exiting.
+		line := strings.Repeat("X", 200) + "\n"
+		for i := 0; i < 150; i++ {
+			_, _ = os.Stdout.WriteString(line)
+		}
+		return
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	proc, err := SpawnPTY([]string{exe, "-test.run=^TestPTYHighVolumeExitNoDeadlockAndReentrantTerminate$"}, append(os.Environ(), "AGY_TEST_PTY_HELPER=highvol"), "")
+	if err != nil {
+		t.Fatalf("SpawnPTY failed: %v", err)
+	}
+	var totalBytes int
+	drainDone := make(chan struct{})
+	go func() {
+		defer close(drainDone)
+		for {
+			chunk := proc.ReadChunk(4096)
+			if len(chunk) == 0 {
+				return
+			}
+			totalBytes += len(chunk)
+		}
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := proc.Poll(); ok {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Invoke concurrent TerminateTree calls to verify re-entrant wait completes cleanly without deadlock.
+	done1 := make(chan struct{})
+	done2 := make(chan struct{})
+	t0 := time.Now()
+	go func() { proc.TerminateTree(200 * time.Millisecond); close(done1) }()
+	go func() { proc.TerminateTree(100 * time.Millisecond); close(done2) }()
+	select {
+	case <-done1:
+	case <-time.After(4 * time.Second):
+		t.Fatalf("primary TerminateTree deadlocked (elapsed=%v)", time.Since(t0))
+	}
+	select {
+	case <-done2:
+	case <-time.After(4 * time.Second):
+		t.Fatalf("reentrant TerminateTree deadlocked (elapsed=%v)", time.Since(t0))
+	}
+	select {
+	case <-drainDone:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("drain goroutine did not exit after TerminateTree")
+	}
+	if totalBytes < 20000 {
+		t.Fatalf("expected high-volume output to drain (>20KB), got %d bytes", totalBytes)
+	}
 }

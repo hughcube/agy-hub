@@ -1,15 +1,22 @@
 package service
 
 import (
+	"bytes"
+	"log/slog"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/hughcube/agy-hub/internal/config"
+	"github.com/hughcube/agy-hub/internal/probe"
+	"github.com/hughcube/agy-hub/internal/procutil"
 )
 
 func TestInstanceLockAndPIDLifecycle(t *testing.T) {
@@ -279,9 +286,8 @@ func TestStopDaemonKillsRecordedChildren(t *testing.T) {
 
 	mainProc := startHelper()
 	agyProc := startHelper()
-	sshProc := startHelper()
 	defer func() {
-		for _, p := range []*exec.Cmd{mainProc, agyProc, sshProc} {
+		for _, p := range []*exec.Cmd{mainProc, agyProc} {
 			_ = p.Process.Kill()
 			_ = p.Wait()
 		}
@@ -290,27 +296,21 @@ func TestStopDaemonKillsRecordedChildren(t *testing.T) {
 	if err := WritePIDFile(paths, mainProc.Process.Pid); err != nil {
 		t.Fatal(err)
 	}
-	// Read recorded ctimes by calling ReadPIDFile helper logic via WritePIDFile or procutil indirectly.
-	// Write a temp PID file for agy & ssh to obtain their exact ctime fingerprints.
+	// Read recorded ctime by calling WritePIDFile/ReadPIDFile on a temp path.
 	tmpPaths := *paths
 	tmpPaths.PIDFile = filepath.Join(tmp, "agy.pid")
 	_ = WritePIDFile(&tmpPaths, agyProc.Process.Pid)
 	agyPID, agyCTime := ReadPIDFile(&tmpPaths)
-	tmpPaths.PIDFile = filepath.Join(tmp, "ssh.pid")
-	_ = WritePIDFile(&tmpPaths, sshProc.Process.Pid)
-	sshPID, sshCTime := ReadPIDFile(&tmpPaths)
 
 	WriteState(paths, &DaemonState{
 		DaemonPID:   mainProc.Process.Pid,
 		AgyPID:      agyPID,
 		AgyPIDCTime: agyCTime,
-		SSHPID:      sshPID,
-		SSHPIDCTime: sshCTime,
 	})
 
 	res := StopDaemon(paths, 250*time.Millisecond, nil)
 	if !res.OK || !res.ForceKilled {
-		t.Fatalf("expected ForceKilled OK=true, got %+v (agy=%s ssh=%s)", res, strconv.Itoa(agyPID), strconv.Itoa(sshPID))
+		t.Fatalf("expected ForceKilled OK=true, got %+v (agy=%s)", res, strconv.Itoa(agyPID))
 	}
 	if _, err := os.Stat(paths.PIDFile); !os.IsNotExist(err) {
 		t.Fatal("expected PIDFile to be removed after clean force kill")
@@ -319,4 +319,519 @@ func TestStopDaemonKillsRecordedChildren(t *testing.T) {
 
 func TestEnableVTMode(t *testing.T) {
 	_ = EnableVTMode()
+}
+
+func TestDetachConsoleForDaemonHelper(t *testing.T) {
+	if os.Getenv("AGY_TEST_DETACH_CONSOLE") == "1" {
+		DetachConsoleForDaemon()
+		return
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(exe, "-test.run=^TestDetachConsoleForDaemonHelper$")
+	cmd.Env = append(os.Environ(), "AGY_TEST_DETACH_CONSOLE=1")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("DetachConsoleForDaemon helper failed: %v (%s)", err, string(out))
+	}
+}
+
+func TestAtomicWriteWindowsRetryAndWriteStateLogsError(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Default()
+	paths := config.ResolvePaths(cfg, tmp, filepath.Join(tmp, "config.json"), config.Overrides{})
+
+	if runtime.GOOS == "windows" {
+		target := filepath.Join(tmp, "state.json")
+		if err := os.WriteFile(target, []byte(`{"daemon_pid":1}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Hold target open without FILE_SHARE_DELETE (os.Open default on Windows) briefly
+		// so os.Rename encounters a transient sharing/access violation and succeeds on retry.
+		f, err := os.Open(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			time.Sleep(80 * time.Millisecond)
+			_ = f.Close()
+		}()
+		if err := atomicWrite(target, []byte(`{"daemon_pid":2}`), 0o600); err != nil {
+			wg.Wait()
+			t.Fatalf("expected atomicWrite to succeed after retry, got: %v", err)
+		}
+		wg.Wait()
+		got, err := os.ReadFile(target)
+		if err != nil || string(got) != `{"daemon_pid":2}` {
+			t.Fatalf("unexpected target content: %q (err=%v)", string(got), err)
+		}
+	}
+
+	// Verify WriteState logs a warning instead of silently discarding errors.
+	if err := os.MkdirAll(paths.RunDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Make StateFile a non-empty directory so os.Rename fails cleanly on every OS.
+	if err := os.MkdirAll(filepath.Join(paths.StateFile, "nested"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var logBuf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	defer slog.SetDefault(prev)
+
+	WriteState(paths, &DaemonState{DaemonPID: os.Getpid()})
+	if !strings.Contains(logBuf.String(), "failed to write daemon state") {
+		t.Fatalf("expected slog warning on WriteState failure, got: %q", logBuf.String())
+	}
+}
+
+func TestGetRunningPIDTransientCtimeAndDeadPID(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Default()
+	paths := config.ResolvePaths(cfg, tmp, filepath.Join(tmp, "config.json"), config.Overrides{})
+	if err := os.MkdirAll(paths.RunDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	origAlive := checkPIDAlive
+	origCtime := readPIDCreateTime
+	defer func() {
+		checkPIDAlive = origAlive
+		readPIDCreateTime = origCtime
+	}()
+
+	writeFakePID := func(pid int, ctime string) {
+		if err := os.WriteFile(paths.PIDFile, []byte(strconv.Itoa(pid)+"\n"+ctime+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Dead PID -> unlink PIDFile and return (0, "")
+	writeFakePID(424242, "ctime-1")
+	checkPIDAlive = func(int) bool { return false }
+	readPIDCreateTime = func(int) string { return "" }
+	if pid, ctime := GetRunningPID(paths); pid != 0 || ctime != "" {
+		t.Fatalf("expected (0, \"\") for dead PID, got (%d, %q)", pid, ctime)
+	}
+	if _, err := os.Stat(paths.PIDFile); !os.IsNotExist(err) {
+		t.Fatal("expected dead PID file to be unlinked")
+	}
+
+	// 2. Alive PID with transient empty actualCtime -> MUST keep PIDFile and return (pid, ctime)
+	writeFakePID(424243, "ctime-2")
+	checkPIDAlive = func(int) bool { return true }
+	readPIDCreateTime = func(int) string { return "" }
+	if pid, ctime := GetRunningPID(paths); pid != 424243 || ctime != "ctime-2" {
+		t.Fatalf("expected (424243, \"ctime-2\") on transient ctime failure, got (%d, %q)", pid, ctime)
+	}
+	if _, err := os.Stat(paths.PIDFile); err != nil {
+		t.Fatalf("live PID file must NOT be unlinked on transient ctime read failure: %v", err)
+	}
+
+	// 3. Alive PID with mismatched non-empty actualCtime (PID reuse) -> unlink PIDFile and return (0, "")
+	readPIDCreateTime = func(int) string { return "ctime-reused" }
+	if pid, ctime := GetRunningPID(paths); pid != 0 || ctime != "" {
+		t.Fatalf("expected (0, \"\") on ctime mismatch, got (%d, %q)", pid, ctime)
+	}
+	if _, err := os.Stat(paths.PIDFile); !os.IsNotExist(err) {
+		t.Fatal("expected reused PID file to be unlinked")
+	}
+}
+
+func TestIsInsideDaemonTreeRequiresMatchingDaemonPID(t *testing.T) {
+	if os.Getppid() <= 0 {
+		t.Skip("no valid parent PID")
+	}
+	if os.Getenv("AGY_TEST_HELPER_DAEMON") == "1" {
+		time.Sleep(30 * time.Second)
+		return
+	}
+
+	tmp := t.TempDir()
+	cfg := config.Default()
+	paths := config.ResolvePaths(cfg, tmp, filepath.Join(tmp, "config.json"), config.Overrides{})
+	if err := os.MkdirAll(paths.RunDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	ppid := os.Getppid()
+	ppidCtime := procutil.GetPIDCreateTime(ppid)
+
+	// Spawn an unrelated live child so GetRunningPID succeeds with a non-ancestor PID.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(exe, "-test.run=^TestIsInsideDaemonTreeRequiresMatchingDaemonPID$")
+	cmd.Env = append(os.Environ(), "AGY_TEST_HELPER_DAEMON=1")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}()
+
+	// Case 1: No PID file, stale state.json has AgyPID=ppid -> must return false.
+	WriteState(paths, &DaemonState{
+		DaemonPID:   cmd.Process.Pid,
+		AgyPID:      ppid,
+		AgyPIDCTime: ppidCtime,
+	})
+	if IsInsideDaemonTree(paths) {
+		t.Fatal("IsInsideDaemonTree must return false when no running daemon PID file exists")
+	}
+
+	// Case 2: PID file has live daemon PID, but state.json DaemonPID mismatches -> must NOT trust AgyPID.
+	if err := WritePIDFile(paths, cmd.Process.Pid); err != nil {
+		t.Fatal(err)
+	}
+	WriteState(paths, &DaemonState{
+		DaemonPID:   cmd.Process.Pid + 1000,
+		AgyPID:      ppid,
+		AgyPIDCTime: ppidCtime,
+	})
+	if IsInsideDaemonTree(paths) {
+		t.Fatal("IsInsideDaemonTree must ignore AgyPID when state.DaemonPID != running daemon PID")
+	}
+
+	// Case 3: state.DaemonPID matches running daemon PID -> trusts AgyPID=ppid -> returns true.
+	WriteState(paths, &DaemonState{
+		DaemonPID:   cmd.Process.Pid,
+		AgyPID:      ppid,
+		AgyPIDCTime: ppidCtime,
+	})
+	if !IsInsideDaemonTree(paths) {
+		t.Fatal("IsInsideDaemonTree expected true when state.DaemonPID matches running daemon PID and AgyPID is ancestor")
+	}
+}
+
+func TestRotateErrFileTrailingNewlineEdgeCase(t *testing.T) {
+	tmp := t.TempDir()
+	errLog := filepath.Join(tmp, "agy-hub.err.log")
+	// Write >5MB where the final 256KB tail has NO '\n' except at the very last byte.
+	prefix := strings.Repeat("a", 5*1024*1024) + "\n"
+	tail := strings.Repeat("b", 256*1024-1) + "\n"
+	if err := os.WriteFile(errLog, []byte(prefix+tail), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rotateErrFileIfNeeded(errLog)
+
+	got, err := os.ReadFile(errLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("expected trailing-newline 256KB partial line to be trimmed to 0 bytes, got %d bytes", len(got))
+	}
+}
+
+func TestRunDirPermissionsTightenedOnUnix(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits only")
+	}
+	tmp := t.TempDir()
+	cfg := config.Default()
+	paths := config.ResolvePaths(cfg, tmp, filepath.Join(tmp, "config.json"), config.Overrides{})
+	if err := os.MkdirAll(paths.RunDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(paths.RunDir, 0o755)
+
+	if err := WritePIDFile(paths, os.Getpid()); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(paths.RunDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o700 {
+		t.Fatalf("expected RunDir mode 0700 after WritePIDFile, got %o", fi.Mode().Perm())
+	}
+
+	_ = os.Chmod(paths.RunDir, 0o755)
+	WriteState(paths, &DaemonState{DaemonPID: os.Getpid()})
+	fi, err = os.Stat(paths.RunDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o700 {
+		t.Fatalf("expected RunDir mode 0700 after WriteState, got %o", fi.Mode().Perm())
+	}
+}
+
+func TestRegisterAutostartLinuxChecksSystemctlBeforeWritingUnit(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux systemd autostart only")
+	}
+	tmp := t.TempDir()
+	emptyPath := filepath.Join(tmp, "empty-bin")
+	if err := os.MkdirAll(emptyPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", tmp)
+	t.Setenv("PATH", emptyPath)
+
+	cfg := config.Default()
+	paths := config.ResolvePaths(cfg, tmp, filepath.Join(tmp, "config.json"), config.Overrides{})
+	unitPath, err := RegisterAutostart(paths, "/usr/bin/true", []string{"run", "--daemon"})
+	if err == nil || !strings.Contains(err.Error(), "systemctl") {
+		t.Fatalf("expected systemctl missing error, got unitPath=%q err=%v", unitPath, err)
+	}
+	expectedUnit := filepath.Join(tmp, ".config", "systemd", "user", paths.LinuxServiceName)
+	if _, statErr := os.Stat(expectedUnit); !os.IsNotExist(statErr) {
+		t.Fatalf("expected no orphan unit file at %s when systemctl is missing", expectedUnit)
+	}
+}
+
+func TestWindowsReparseSafeOpenAppendAndLock(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows only")
+	}
+	tmp := t.TempDir()
+	logPath := filepath.Join(tmp, "err.log")
+	f1, err := openAppendNoFollow(logPath)
+	if err != nil {
+		t.Fatalf("openAppendNoFollow create failed: %v", err)
+	}
+	_, _ = f1.WriteString("first\n")
+	_ = f1.Close()
+
+	f2, err := openAppendNoFollow(logPath)
+	if err != nil {
+		t.Fatalf("openAppendNoFollow append failed: %v", err)
+	}
+	_, _ = f2.WriteString("second\n")
+	_ = f2.Close()
+
+	got, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "first\nsecond\n" {
+		t.Fatalf("expected append semantics, got %q", string(got))
+	}
+
+	// Verify directories are rejected by openAppendNoFollow and AcquireInstanceLock.
+	dirPath := filepath.Join(tmp, "adir")
+	if err := os.MkdirAll(dirPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openAppendNoFollow(dirPath); err == nil {
+		t.Fatal("expected openAppendNoFollow to reject directory")
+	}
+	if _, err := AcquireInstanceLock(dirPath); err == nil {
+		t.Fatal("expected AcquireInstanceLock to reject directory")
+	}
+
+	// Verify symlinks are rejected if symlink creation is permitted.
+	target := filepath.Join(tmp, "target.txt")
+	_ = os.WriteFile(target, []byte("x"), 0o600)
+	symLog := filepath.Join(tmp, "sym.log")
+	if err := os.Symlink(target, symLog); err == nil {
+		if _, err := openAppendNoFollow(symLog); err == nil {
+			t.Fatal("expected openAppendNoFollow to reject symlink")
+		}
+	}
+}
+
+func TestAppendErrLogLineSymlinkAndRedaction(t *testing.T) {
+	tmp := t.TempDir()
+	errLog := filepath.Join(tmp, "logs", "agy-hub.err.log")
+
+	AppendErrLogLine(errLog, "handoff failed with Authorization: Bearer secret12345678")
+	AppendErrLogLine(errLog, "second line\n")
+
+	got, err := os.ReadFile(errLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(got)
+	if strings.Contains(s, "secret12345678") {
+		t.Fatalf("AppendErrLogLine leaked secret: %q", s)
+	}
+	if !strings.Contains(s, "[REDACTED]") || !strings.Contains(s, "second line\n") {
+		t.Fatalf("unexpected AppendErrLogLine output: %q", s)
+	}
+
+	// Empty path is a safe no-op.
+	AppendErrLogLine("", "ignored")
+
+	// Symlink file target must be refused.
+	target := filepath.Join(tmp, "secret_target.log")
+	if err := os.WriteFile(target, []byte("untouched\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symFile := filepath.Join(tmp, "logs", "sym.err.log")
+	if err := os.Symlink(target, symFile); err == nil {
+		AppendErrLogLine(symFile, "overwrite attempt")
+		after, _ := os.ReadFile(target)
+		if string(after) != "untouched\n" {
+			t.Fatalf("AppendErrLogLine wrote through symlink file: %q", string(after))
+		}
+	}
+}
+
+func TestWaitHubReadyProbeAndTunnelEvents(t *testing.T) {
+	tmp := t.TempDir()
+	hubLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hubLn.Close()
+	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxyLn.Close()
+
+	cfg := config.Default()
+	cfg.LaunchMode = "tunnel"
+	cfg.HubHost = "127.0.0.1"
+	cfg.HubPort = hubLn.Addr().(*net.TCPAddr).Port
+	cfg.ProxyHost = "127.0.0.1"
+	cfg.ProxyPort = proxyLn.Addr().(*net.TCPAddr).Port
+	cfg.SSH.Enabled = true
+	cfg.SSH.Host = "tunnel.example.com"
+	cfg.SSH.RemotePort = 4400
+	cfg.NetworkProbe.Enabled = true
+	cfg.NetworkProbe.MaxWaitSecs = 5
+	cfg.NetworkProbe.OnTimeout = "proceed"
+
+	paths := config.ResolvePaths(cfg, tmp, filepath.Join(tmp, "config.json"), config.Overrides{})
+	if err := os.MkdirAll(paths.RunDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	daemonPID := os.Getpid()
+	lat := 12.5
+
+	// 1. Write initial probing state, then update to ready + tunnel connected in background.
+	WriteState(paths, &DaemonState{
+		DaemonPID: daemonPID,
+		AgyState:  "starting",
+		AgyPID:    12345,
+		Probe: probe.Status{
+			Enabled:     true,
+			State:       "probing",
+			Streak:      1,
+			Required:    3,
+			Attempts:    2,
+			ElapsedSecs: 1.25,
+			LastError:   "dial timeout",
+		},
+	})
+
+	go func() {
+		time.Sleep(180 * time.Millisecond)
+		WriteState(paths, &DaemonState{
+			DaemonPID:        daemonPID,
+			AgyState:         "running",
+			AgyPID:           12345,
+			AgyServerVersion: "1.2.3",
+			SessionReady:     true,
+			Probe: probe.Status{
+				Enabled:       true,
+				State:         "ready",
+				Streak:        3,
+				Required:      3,
+				Attempts:      4,
+				ElapsedSecs:   2.5,
+				LastLatencyMs: &lat,
+			},
+			SSHEnabled: true,
+			SSHState:   "connected",
+		})
+	}()
+
+	var events []ProgressEvent
+	res := waitHubReady(cfg, paths, daemonPID, time.Now(), func(stage string, data map[string]any) {
+		events = append(events, ProgressEvent{Stage: stage, Data: data})
+	})
+	if !res.OK {
+		t.Fatalf("expected waitHubReady OK=true, got %+v", res)
+	}
+
+	byStage := map[string]map[string]any{}
+	for _, ev := range events {
+		byStage[ev.Stage] = ev.Data
+	}
+
+	ppProg, ok := byStage["probe_progress"]
+	if !ok {
+		t.Fatalf("expected probe_progress event, got %v", events)
+	}
+	if ppProg["elapsed_secs"] != 1.25 || ppProg["attempts"] != 2 {
+		t.Fatalf("unexpected probe_progress payload: %v", ppProg)
+	}
+
+	ppPass, ok := byStage["probe_passed"]
+	if !ok {
+		t.Fatalf("expected probe_passed event, got %v", events)
+	}
+	latVal, isFloat := ppPass["latency_ms"].(float64)
+	if !isFloat || latVal != 12.5 {
+		t.Fatalf("expected plain float64 latency_ms=12.5, got %T (%v)", ppPass["latency_ms"], ppPass["latency_ms"])
+	}
+	if ppPass["attempts"] != 4 || ppPass["elapsed_secs"] != 2.5 {
+		t.Fatalf("expected attempts=4 and elapsed_secs=2.5 in probe_passed, got %v", ppPass)
+	}
+
+	tunReady, ok := byStage["tunnel_ready"]
+	if !ok {
+		t.Fatalf("expected tunnel_ready event, got %v", events)
+	}
+	if _, hasBackend := tunReady["backend"]; hasBackend {
+		t.Fatalf("tunnel_ready must not include backend: %v", tunReady)
+	}
+	if tunReady["host"] != "tunnel.example.com" || tunReady["remote_port"] != 4400 {
+		t.Fatalf("unexpected tunnel_ready payload: %v", tunReady)
+	}
+
+	// 2. Also check timeout proceed path includes attempts & elapsed_secs.
+	WriteState(paths, &DaemonState{
+		DaemonPID:    daemonPID,
+		AgyState:     "running",
+		AgyPID:       12345,
+		SessionReady: true,
+		Probe: probe.Status{
+			Enabled:     true,
+			State:       "timeout",
+			Streak:      0,
+			Required:    3,
+			Attempts:    9,
+			ElapsedSecs: 10.5,
+		},
+		SSHEnabled: true,
+		SSHState:   "reconnecting",
+	})
+
+	// Override waitHubReady tunnel wait? It waits up to 3s for non-connected SSHState, which is fine in a quick test;
+	// or use local mode for fast timeout-proceed check.
+	cfg.LaunchMode = "local"
+	var events2 []ProgressEvent
+	res2 := waitHubReady(cfg, paths, daemonPID, time.Now(), func(stage string, data map[string]any) {
+		events2 = append(events2, ProgressEvent{Stage: stage, Data: data})
+	})
+	if !res2.OK {
+		t.Fatalf("expected waitHubReady timeout-proceed OK=true, got %+v", res2)
+	}
+	var pass2 map[string]any
+	for _, ev := range events2 {
+		if ev.Stage == "probe_passed" {
+			pass2 = ev.Data
+		}
+	}
+	if pass2 == nil || pass2["proceed_on_timeout"] != true || pass2["attempts"] != 9 || pass2["elapsed_secs"] != 10.5 {
+		t.Fatalf("unexpected timeout-proceed probe_passed payload: %v", pass2)
+	}
+	if _, hasLat := pass2["latency_ms"]; hasLat {
+		t.Fatalf("expected latency_ms omitted when LastLatencyMs is nil, got %v", pass2)
+	}
 }

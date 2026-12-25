@@ -39,7 +39,7 @@ releases, and installing or upgrading to the latest published GitHub Release.
 | `internal/procutil/` | Cross-platform PID liveness, creation-time fingerprints (`win:`/`linux:`/`darwin:`), parent tree traversal |
 | `internal/assets/` | Embedded `privacy_guard.js`, original geometric SVG/PNG icons, `tdewolff/minify/v2` wrapper |
 | `internal/ptyproc/` | Windows ConPTY + Win32 Job Object (`KILL_ON_JOB_CLOSE`), POSIX PTY + process groups, banner token capture, soft restart |
-| `internal/tunnel/` | Resilient SSH reverse tunnel (`openssh` primary + built-in pure-Go `gossh` fallback) |
+| `internal/tunnel/` | Resilient built-in pure-Go SSH reverse tunnel (`golang.org/x/crypto/ssh`) |
 | `internal/syncer/` | Pure-Go read-only SQLite (`modernc.org/sqlite`) external CLI session pre-warmer & stale step tracker |
 | `internal/takeover/` | Fail-Closed 2-phase `inspect`/`execute` Web takeover, OS lock ownership (Restart Manager / `/proc/locks` / `lsof`), SWR L1 cache |
 | `internal/proxy/` | HTTP/1.1 Keep-Alive + `TCP_NODELAY` + WebSocket hijack bridge, zero-Google 3-layer defense, bidirectional gzip, 5-gate `/__agy_*` endpoints |
@@ -228,7 +228,7 @@ agy-hub validate
 | :--- | :--- |
 | `agy-hub start` times out waiting for network | Run `agy-hub probe --once`; verify proxy env vars (`HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`) or pass `--no-probe` to isolate |
 | Proxy returns 503 waiting page | Run `agy-hub status --json` and `agy-hub log -n 50`; check `agy_state`, `bootstrap_ready`, `session_ready` |
-| Public URL unreachable (`502` on gateway) | Check `ssh_state` in `agy-hub status`, test `--ssh-backend gossh`, verify `known_hosts` & gateway `PermitListen` |
+| Public URL unreachable (`502` on gateway) | Check `ssh_state` and `ssh_last_error` in `agy-hub status`, verify `known_hosts` / `ssh.host_key` & gateway `PermitListen` |
 | External CLI sessions missing in Web UI | Verify `sync.db_path` / `sync.conversations_dir` in `agy-hub config` and check `sync_last_error` in `agy-hub status` |
 | Web takeover blocked (`owner_kind` != `cli_standalone`) | Inspect `block_reason` from `/__agy_takeover/inspect`; shared CLI servers, multi-session CLIs, and IDEs are intentionally Fail-Closed |
 | `agy-hub upgrade` fails with SHA-256 mismatch or missing asset | Check `gh release view <tag>` to confirm `release.yml` finished uploading both the platform binary and `SHA256SUMS.txt` |

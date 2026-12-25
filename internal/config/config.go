@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -36,7 +37,6 @@ var (
 	ValidEfforts         = map[string]bool{"": true, "none": true, "low": true, "medium": true, "high": true, "xhigh": true, "max": true}
 	ValidProbeMethods    = map[string]bool{"HEAD": true, "GET": true}
 	ValidProbeOnTimeout  = map[string]bool{"proceed": true, "abort": true}
-	ValidSSHBackends     = map[string]bool{"auto": true, "openssh": true, "gossh": true}
 	ValidLogLevels       = map[string]bool{"debug": true, "info": true, "warn": true, "error": true}
 
 	TokenRe = regexp.MustCompile(`#t=([a-zA-Z0-9_.\-=]{7,}[a-zA-Z0-9_\-=])`)
@@ -56,12 +56,12 @@ type scrubRule struct {
 var scrubRules = []scrubRule{
 	{regexp.MustCompile(`(?i)(#t=|%23t%3[dD])([a-zA-Z0-9_.\-=]+)`), `${1}[REDACTED]`},
 	{regexp.MustCompile(`(?i)(["']?(?:sessionToken|csrfToken|bootstrapToken|accessToken|refreshToken|idToken|apiKey|api_key|access_token|refresh_token|client_secret|private_key|csrf_token|session_token|auth_token|x-goog-api-key|password|passwd|privateKey|clientSecret|token|secret)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')`), `${1}"[REDACTED]"`},
-	{regexp.MustCompile(`(?i)(\b(?:sessionToken|csrfToken|bootstrapToken|accessToken|refreshToken|idToken|apiKey|api_key|access_token|refresh_token|client_secret|private_key|csrf_token|session_token|auth_token|x-goog-api-key|password|passwd|privateKey|clientSecret|token|secret)\s*[:=]\s*)([^\s"',;}\])]+)`), `${1}[REDACTED]`},
+	{regexp.MustCompile(`(?i)(\b(?:sessionToken|csrfToken|bootstrapToken|accessToken|refreshToken|idToken|apiKey|api_key|access_token|refresh_token|client_secret|private_key|csrf_token|session_token|auth_token|x-goog-api-key|password|passwd|privateKey|clientSecret|token|secret)\s*[:=]\s*)([^\s"',;}\]&)]+)`), `${1}[REDACTED]`},
 	{regexp.MustCompile(`(?i)([?&](?:token|access_token|refresh_token|id_token|api_key|apikey|secret|password|passwd|key|auth|sig|signature)=)[^&\s"'<>)]+`), `${1}[REDACTED]`},
-	{regexp.MustCompile(`(?i)(["']?(?:x-codeium-csrf-token|x-api-key|x-goog-api-key|cookie|set-cookie)["']?\s*:\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\r\n,}]+)`), `${1}[REDACTED]`},
-	{regexp.MustCompile(`(?i)((?:proxy-)?authorization\s*:\s*(?:bearer|basic|token|digest)\s+)\S+`), `${1}[REDACTED]`},
+	{regexp.MustCompile(`(?i)(["']?(?:x-codeium-csrf-token|x-api-key|x-goog-api-key|cookie|set-cookie)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\r\n,}]+)`), `${1}[REDACTED]`},
+	{regexp.MustCompile(`(?i)(["']?(?:proxy-)?authorization["']?\s*[:=]\s*["']?(?:bearer|basic|token|digest)\s+)[^\s"']+`), `${1}[REDACTED]`},
 	{regexp.MustCompile(`(?i)(\bbearer\s+)[A-Za-z0-9._\-+/=]{8,}`), `${1}[REDACTED]`},
-	{regexp.MustCompile(`(?i)(--?(?:token|access-token|refresh-token|api-key|apikey|secret|password|passwd|private-key|client-secret|csrf-token|cookie|auth|bearer)(?:=|\s+))\S+`), `${1}[REDACTED]`},
+	{regexp.MustCompile(`(?i)(--?(?:token|access[-_]token|refresh[-_]token|session[-_]token|api[-_]key|apikey|x[-_]goog[-_]api[-_]key|secret|password|passwd|private[-_]key|client[-_]secret|csrf[-_]token|cookie|auth|bearer)(?:=|\s+))\S+`), `${1}[REDACTED]`},
 	{regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]*:)([^/\s@]+)(@)`), `${1}[REDACTED]${3}`},
 	{regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+)(@)`), `${1}[REDACTED]${3}`},
 	{regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`), `[REDACTED PRIVATE KEY]`},
@@ -185,8 +185,25 @@ func ExpandPath(raw, baseDir string) string {
 				s = filepath.Join(home, s[2:])
 			}
 		}
+	} else if strings.HasPrefix(s, "~") && len(s) > 1 {
+		restIdx := strings.IndexAny(s[1:], "/\\")
+		username := s[1:]
+		rest := ""
+		if restIdx >= 0 {
+			username = s[1 : 1+restIdx]
+			rest = s[1+restIdx+1:]
+		}
+		if username != "" {
+			if u, err := user.Lookup(username); err == nil && u.HomeDir != "" {
+				if rest == "" {
+					s = u.HomeDir
+				} else {
+					s = filepath.Join(u.HomeDir, rest)
+				}
+			}
+		}
 	}
-	if !filepath.IsAbs(s) && baseDir != "" {
+	if !strings.HasPrefix(s, "~") && !filepath.IsAbs(s) && baseDir != "" {
 		s = filepath.Join(baseDir, s)
 	}
 	return filepath.Clean(s)
@@ -332,11 +349,9 @@ type SyncConfig struct {
 	ConversationsDir  string  `json:"conversations_dir,omitempty"`
 }
 
-// SSHConfig controls the reverse SSH tunnel (openssh or pure-Go gossh backend).
+// SSHConfig controls the built-in pure-Go reverse SSH tunnel.
 type SSHConfig struct {
 	Enabled           bool   `json:"enabled"`
-	Backend           string `json:"backend"`
-	Executable        string `json:"executable,omitempty"`
 	Host              string `json:"host,omitempty"`
 	Port              int    `json:"port"`
 	User              string `json:"user,omitempty"`
@@ -380,8 +395,8 @@ type Overrides struct {
 	HubPort    int
 	ProxyHost  string
 	ProxyPort  int
-	SSHBackend string
 	AgyBin     string
+	NoProbe    bool
 }
 
 // ResolvedPaths contains fully resolved, absolute filesystem paths and service identifiers.
@@ -469,7 +484,6 @@ func Default() *Config {
 		},
 		SSH: SSHConfig{
 			Enabled:           false,
-			Backend:           "auto",
 			Host:              "",
 			Port:              22,
 			User:              "tunnel",
@@ -704,8 +718,6 @@ type syncDecode struct {
 
 type sshDecode struct {
 	Enabled           *bool  `json:"enabled"`
-	Backend           string `json:"backend"`
-	Executable        string `json:"executable"`
 	Host              string `json:"host"`
 	Port              int    `json:"port"`
 	User              string `json:"user"`
@@ -747,6 +759,58 @@ func Load(ov Overrides, validate bool) (*Config, *ResolvedPaths, error) {
 
 // LoadStrict reads config from disk with explicit missing-file handling, applies env & CLI overrides, resolves all paths, and validates.
 func LoadStrict(configPath string, explicitConfig bool, ov Overrides, validate bool) (*Config, *ResolvedPaths, error) {
+	cfg, homeDir, cfgFile, explicitSSHEnabled, err := loadRawConfig(configPath, explicitConfig, ov)
+	if err != nil {
+		return nil, nil, asValidationErr(err)
+	}
+	if validate {
+		if err := checkRawControlChars(cfg); err != nil {
+			return nil, nil, asValidationErr(err)
+		}
+	}
+	normalizeConfig(cfg)
+	// When ssh.enabled is omitted from config.json, derive it cleanly from launch_mode so
+	// setting launch_mode="tunnel" does not silently fail due to a redundant boolean toggle.
+	if !explicitSSHEnabled {
+		cfg.SSH.Enabled = cfg.LaunchMode == "tunnel"
+	}
+
+	paths := ResolvePaths(cfg, homeDir, cfgFile, ov)
+
+	if validate {
+		if err := cfg.Validate(paths); err != nil {
+			return nil, nil, asValidationErr(err)
+		}
+	}
+	return cfg, paths, nil
+}
+
+// LoadForValidate loads config from disk, validates raw control characters before normalization,
+// resolves paths, and collects every validation error across all sections.
+func LoadForValidate(cfgFile string, explicitConfig bool, ov Overrides) (*Config, *ResolvedPaths, []error) {
+	cfg, homeDir, resolvedCfgFile, explicitSSHEnabled, err := loadRawConfig(cfgFile, explicitConfig, ov)
+	if err != nil {
+		return nil, nil, []error{asValidationErr(err)}
+	}
+	var errs []error
+	errs = append(errs, checkRawControlCharsAll(cfg)...)
+	normalizeConfig(cfg)
+	if !explicitSSHEnabled {
+		cfg.SSH.Enabled = cfg.LaunchMode == "tunnel"
+	}
+
+	paths := ResolvePaths(cfg, homeDir, resolvedCfgFile, ov)
+	errs = append(errs, cfg.validateAll(paths, false)...)
+	if len(errs) == 0 {
+		return cfg, paths, nil
+	}
+	for i, e := range errs {
+		errs[i] = asValidationErr(e)
+	}
+	return cfg, paths, errs
+}
+
+func loadRawConfig(configPath string, explicitConfig bool, ov Overrides) (*Config, string, string, bool, error) {
 	homeDir := DefaultHomeDir()
 	if ov.HomeDir != "" {
 		homeDir = ExpandPath(ov.HomeDir, "")
@@ -768,7 +832,7 @@ func LoadStrict(configPath string, explicitConfig bool, ov Overrides, validate b
 		// Strip optional UTF-8 BOM (common when edited with Windows Notepad or PowerShell 5.1).
 		data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
 		if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
-			return nil, nil, asValidationErr(fmt.Errorf("config root in %s must be a JSON object", cfgFile))
+			return nil, "", "", false, asValidationErr(fmt.Errorf("config root in %s must be a JSON object", cfgFile))
 		}
 		decCfg := configDecode{
 			LaunchMode: cfg.LaunchMode,
@@ -796,8 +860,6 @@ func LoadStrict(configPath string, explicitConfig bool, ov Overrides, validate b
 			},
 			NetworkProbe: cfg.NetworkProbe,
 			SSH: sshDecode{
-				Backend:           cfg.SSH.Backend,
-				Executable:        cfg.SSH.Executable,
 				Host:              cfg.SSH.Host,
 				Port:              cfg.SSH.Port,
 				User:              cfg.SSH.User,
@@ -814,11 +876,20 @@ func LoadStrict(configPath string, explicitConfig bool, ov Overrides, validate b
 		dec := json.NewDecoder(bytes.NewReader(data))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&decCfg); err != nil {
-			return nil, nil, asValidationErr(fmt.Errorf("failed to parse config %s: %w", cfgFile, err))
+			return nil, "", "", false, asValidationErr(fmt.Errorf("failed to parse config %s: %w", cfgFile, err))
 		}
 		var trailing any
 		if err := dec.Decode(&trailing); err != io.EOF {
-			return nil, nil, asValidationErr(fmt.Errorf("unexpected trailing JSON content in %s", cfgFile))
+			return nil, "", "", false, asValidationErr(fmt.Errorf("unexpected trailing JSON content in %s", cfgFile))
+		}
+		var rawAny any
+		rawDec := json.NewDecoder(bytes.NewReader(data))
+		rawDec.UseNumber()
+		if err := rawDec.Decode(&rawAny); err != nil {
+			return nil, "", "", false, asValidationErr(fmt.Errorf("failed to inspect config %s: %w", cfgFile, err))
+		}
+		if err := rejectUnexpectedNulls(rawAny, "", false); err != nil {
+			return nil, "", "", false, asValidationErr(err)
 		}
 
 		cfg.LaunchMode = decCfg.LaunchMode
@@ -846,8 +917,6 @@ func LoadStrict(configPath string, explicitConfig bool, ov Overrides, validate b
 		}
 		cfg.NetworkProbe = decCfg.NetworkProbe
 		cfg.SSH = SSHConfig{
-			Backend:           decCfg.SSH.Backend,
-			Executable:        decCfg.SSH.Executable,
 			Host:              decCfg.SSH.Host,
 			Port:              decCfg.SSH.Port,
 			User:              decCfg.SSH.User,
@@ -900,33 +969,49 @@ func LoadStrict(configPath string, explicitConfig bool, ov Overrides, validate b
 			cfg.Sync.Enabled = false
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, nil, asValidationErr(fmt.Errorf("failed to read config %s: %w", cfgFile, err))
+		return nil, "", "", false, asValidationErr(fmt.Errorf("failed to read config %s: %w", cfgFile, err))
 	} else if explicitConfig {
-		return nil, nil, asValidationErr(fmt.Errorf("config file not found: %s", cfgFile))
+		return nil, "", "", false, asValidationErr(fmt.Errorf("config file not found: %s", cfgFile))
 	}
 
-	applyEnvOverrides(cfg, &ov)
+	if err := applyEnvOverrides(cfg, &ov); err != nil {
+		return nil, "", "", false, err
+	}
 	applyCLIOverrides(cfg, ov)
-	if validate {
-		if err := checkRawControlChars(cfg); err != nil {
-			return nil, nil, asValidationErr(err)
+	return cfg, homeDir, cfgFile, explicitSSHEnabled, nil
+}
+
+func rejectUnexpectedNulls(v any, path string, inHubEnv bool) error {
+	if v == nil {
+		if inHubEnv {
+			return nil
+		}
+		if path == "" {
+			path = "<root>"
+		}
+		return fmt.Errorf("%s cannot be null", path)
+	}
+	switch typed := v.(type) {
+	case map[string]any:
+		for k, child := range typed {
+			childPath := k
+			if path != "" {
+				childPath = path + "." + k
+			}
+			// Allow null only for direct map values inside hub.env (unset inherited env var).
+			if err := rejectUnexpectedNulls(child, childPath, strings.EqualFold(path, "hub.env")); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for i, elem := range typed {
+			elemPath := fmt.Sprintf("%s[%d]", path, i)
+			if err := rejectUnexpectedNulls(elem, elemPath, false); err != nil {
+				return err
+			}
 		}
 	}
-	normalizeConfig(cfg)
-	// When ssh.enabled is omitted from config.json, derive it cleanly from launch_mode so
-	// setting launch_mode="tunnel" does not silently fail due to a redundant boolean toggle.
-	if !explicitSSHEnabled {
-		cfg.SSH.Enabled = cfg.LaunchMode == "tunnel"
-	}
-
-	paths := ResolvePaths(cfg, homeDir, cfgFile, ov)
-
-	if validate {
-		if err := cfg.Validate(paths); err != nil {
-			return nil, nil, asValidationErr(err)
-		}
-	}
-	return cfg, paths, nil
+	return nil
 }
 
 func expandPathAbsFromCWD(raw string) string {
@@ -940,7 +1025,7 @@ func expandPathAbsFromCWD(raw string) string {
 	return p
 }
 
-func applyEnvOverrides(cfg *Config, ov *Overrides) {
+func applyEnvOverrides(cfg *Config, ov *Overrides) error {
 	if v := strings.TrimSpace(os.Getenv("AGY_HUB_LAUNCH_MODE")); v != "" && ov.LaunchMode == "" {
 		cfg.LaunchMode = v
 	}
@@ -959,25 +1044,24 @@ func applyEnvOverrides(cfg *Config, ov *Overrides) {
 	if v := strings.TrimSpace(os.Getenv("AGY_HUB_CACHE_DIR")); v != "" && ov.CacheDir == "" {
 		cfg.Paths.CacheDir = expandPathAbsFromCWD(v)
 	}
-	if v := strings.TrimSpace(os.Getenv("AGY_HUB_SSH_BACKEND")); v != "" && ov.SSHBackend == "" {
-		cfg.SSH.Backend = v
-	}
-	if v := strings.TrimSpace(os.Getenv("AGY_HUB_SSH_BIN")); v != "" && cfg.SSH.Executable == "" {
-		cfg.SSH.Executable = expandPathAbsFromCWD(v)
-	}
 	if v := strings.TrimSpace(os.Getenv("AGY_HUB_PORT")); v != "" && ov.HubPort == 0 {
-		if p, err := strconv.Atoi(v); err == nil {
-			cfg.HubPort = p
+		p, err := strconv.Atoi(v)
+		if err != nil || p < 1 || p > 65535 {
+			return asValidationErr(fmt.Errorf("AGY_HUB_PORT must be an integer between 1 and 65535: %q", v))
 		}
+		cfg.HubPort = p
 	}
 	if v := strings.TrimSpace(os.Getenv("AGY_HUB_PROXY_PORT")); v != "" && ov.ProxyPort == 0 {
-		if p, err := strconv.Atoi(v); err == nil {
-			cfg.ProxyPort = p
+		p, err := strconv.Atoi(v)
+		if err != nil || p < 1 || p > 65535 {
+			return asValidationErr(fmt.Errorf("AGY_HUB_PROXY_PORT must be an integer between 1 and 65535: %q", v))
 		}
+		cfg.ProxyPort = p
 	}
 	if v := strings.TrimSpace(os.Getenv("AGY_HUB_PROXY_HOST")); v != "" && ov.ProxyHost == "" {
 		cfg.ProxyHost = v
 	}
+	return nil
 }
 
 func applyCLIOverrides(cfg *Config, ov Overrides) {
@@ -1008,8 +1092,8 @@ func applyCLIOverrides(cfg *Config, ov Overrides) {
 	if ov.ProxyHost != "" {
 		cfg.ProxyHost = ov.ProxyHost
 	}
-	if ov.SSHBackend != "" {
-		cfg.SSH.Backend = ov.SSHBackend
+	if ov.NoProbe {
+		cfg.NetworkProbe.Enabled = false
 	}
 }
 
@@ -1026,7 +1110,6 @@ func normalizeConfig(cfg *Config) {
 	cfg.Hub.Effort = strings.ToLower(strings.TrimSpace(cfg.Hub.Effort))
 	cfg.NetworkProbe.Method = strings.ToUpper(strings.TrimSpace(cfg.NetworkProbe.Method))
 	cfg.NetworkProbe.OnTimeout = strings.ToLower(strings.TrimSpace(cfg.NetworkProbe.OnTimeout))
-	cfg.SSH.Backend = strings.ToLower(strings.TrimSpace(cfg.SSH.Backend))
 	cfg.SSH.Host = strings.TrimSpace(cfg.SSH.Host)
 	cfg.SSH.User = strings.TrimSpace(cfg.SSH.User)
 	cfg.SSH.HostKey = strings.TrimSpace(cfg.SSH.HostKey)
@@ -1188,17 +1271,30 @@ func samePath(a, b string) bool {
 }
 
 func checkRawControlChars(c *Config) error {
+	return errors.Join(checkRawControlCharsAll(c)...)
+}
+
+func checkRawControlCharsAll(c *Config) []error {
+	var errs []error
 	for _, item := range []struct {
 		name string
 		val  string
 	}{
+		{"launch_mode", c.LaunchMode},
 		{"public_url", c.PublicURL},
 		{"agy_bin", c.AgyBin},
+		{"hub_host", c.HubHost},
+		{"proxy_host", c.ProxyHost},
+		{"logging.level", c.Logging.Level},
 		{"hub.mode", c.Hub.Mode},
+		{"hub.permission_mode", c.Hub.PermissionMode},
+		{"hub.server_mode", c.Hub.ServerMode},
 		{"hub.model", c.Hub.Model},
 		{"hub.effort", c.Hub.Effort},
 		{"hub.cwd", c.Hub.Cwd},
 		{"network_probe.url", c.NetworkProbe.URL},
+		{"network_probe.method", c.NetworkProbe.Method},
+		{"network_probe.on_timeout", c.NetworkProbe.OnTimeout},
 		{"sync.db_path", c.Sync.DBPath},
 		{"sync.conversations_dir", c.Sync.ConversationsDir},
 		{"paths.run_dir", c.Paths.RunDir},
@@ -1209,96 +1305,120 @@ func checkRawControlChars(c *Config) error {
 		{"paths.presence_dir", c.Paths.PresenceDir},
 		{"paths.projects_dir", c.Paths.ProjectsDir},
 		{"paths.privacy_guard_file", c.Paths.PrivacyGuardFile},
-		{"ssh.executable", c.SSH.Executable},
+		{"ssh.host", c.SSH.Host},
+		{"ssh.user", c.SSH.User},
+		{"ssh.host_key", c.SSH.HostKey},
+		{"ssh.ciphers", c.SSH.Ciphers},
+		{"ssh.key_path", c.SSH.KeyPath},
+		{"ssh.known_hosts_path", c.SSH.KnownHostsPath},
 	} {
 		if hasBadCtrl(item.val) {
-			return fmt.Errorf("%s contains control characters: %q", item.name, RedactSecrets(item.val))
+			errs = append(errs, fmt.Errorf("%s contains control characters: %q", item.name, RedactSecrets(item.val)))
+		}
+	}
+	for _, qitem := range []struct {
+		name string
+		val  string
+	}{
+		{"ssh.key_path", c.SSH.KeyPath},
+		{"ssh.known_hosts_path", c.SSH.KnownHostsPath},
+	} {
+		if strings.ContainsRune(qitem.val, '"') {
+			errs = append(errs, fmt.Errorf("%s contains unsafe double-quote character: %q", qitem.name, RedactSecrets(qitem.val)))
 		}
 	}
 	for i, d := range c.Hub.AddDirs {
 		if hasBadCtrl(d) {
-			return fmt.Errorf("hub.add_dirs[%d] contains control characters: %q", i, RedactSecrets(d))
+			errs = append(errs, fmt.Errorf("hub.add_dirs[%d] contains control characters: %q", i, RedactSecrets(d)))
 		}
 	}
 	if strings.ContainsRune(c.Hub.Settings, 0) {
-		return errors.New("hub.settings contains NUL byte")
+		errs = append(errs, errors.New("hub.settings contains NUL byte"))
 	}
-	return nil
+	return errs
 }
 
 // Validate checks every config section strictly.
 func (c *Config) Validate(paths *ResolvedPaths) error {
-	if err := c.validateInner(paths); err != nil {
-		return asValidationErr(err)
+	errs := c.ValidateAll(paths)
+	if len(errs) == 0 {
+		return nil
 	}
-	return nil
+	if len(errs) == 1 {
+		return asValidationErr(errs[0])
+	}
+	return asValidationErr(errors.Join(errs...))
 }
 
-func (c *Config) validateInner(paths *ResolvedPaths) error {
-	if err := checkRawControlChars(c); err != nil {
-		return err
+// ValidateAll checks every config section strictly and returns all collected validation errors.
+func (c *Config) ValidateAll(paths *ResolvedPaths) []error {
+	return c.validateAll(paths, true)
+}
+
+func (c *Config) validateAll(paths *ResolvedPaths, checkRaw bool) []error {
+	var errs []error
+	if checkRaw {
+		errs = append(errs, checkRawControlCharsAll(c)...)
 	}
 	if !ValidLaunchModes[c.LaunchMode] {
-		return fmt.Errorf("invalid launch_mode %q (allowed: local, tunnel, direct)", c.LaunchMode)
+		errs = append(errs, fmt.Errorf("invalid launch_mode %q (allowed: local, tunnel, direct)", c.LaunchMode))
 	}
 	if err := validateBindHost(c.HubHost, "hub_host", false); err != nil {
-		return err
+		errs = append(errs, err)
 	}
 	if err := validateBindHost(c.ProxyHost, "proxy_host", true); err != nil {
-		return err
+		errs = append(errs, err)
 	}
 	if c.PublicURL != "" {
 		u, err := url.Parse(c.PublicURL)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
-			return fmt.Errorf("public_url must be a valid http/https URL: %q", c.PublicURL)
+			errs = append(errs, fmt.Errorf("public_url must be a valid http/https URL: %q", RedactSecrets(c.PublicURL)))
 		}
+	} else if c.TunnelEnabled() {
+		errs = append(errs, errors.New("public_url is required when tunnel mode is enabled"))
 	}
 	if c.HubPort < 1 || c.HubPort > 65535 {
-		return fmt.Errorf("hub_port out of range (1-65535): %d", c.HubPort)
+		errs = append(errs, fmt.Errorf("hub_port out of range (1-65535): %d", c.HubPort))
 	}
 	if c.ProxyPort < 1 || c.ProxyPort > 65535 {
-		return fmt.Errorf("proxy_port out of range (1-65535): %d", c.ProxyPort)
+		errs = append(errs, fmt.Errorf("proxy_port out of range (1-65535): %d", c.ProxyPort))
 	}
 	if c.ProxyEnabled() && c.HubPort == c.ProxyPort && hostsCollide(c.HubHost, c.ProxyHost) {
-		return fmt.Errorf("hub_port and proxy_port collide on %s:%d vs %s:%d", c.HubHost, c.HubPort, c.ProxyHost, c.ProxyPort)
+		errs = append(errs, fmt.Errorf("hub_port and proxy_port collide on %s:%d vs %s:%d", c.HubHost, c.HubPort, c.ProxyHost, c.ProxyPort))
 	}
 	if !ValidLogLevels[c.Logging.Level] {
-		return fmt.Errorf("invalid logging.level %q (allowed: debug, info, warn, error)", c.Logging.Level)
+		errs = append(errs, fmt.Errorf("invalid logging.level %q (allowed: debug, info, warn, error)", c.Logging.Level))
 	}
 	if c.Logging.MaxSizeMB <= 0 {
-		return fmt.Errorf("logging.max_size_mb must be > 0: %d", c.Logging.MaxSizeMB)
+		errs = append(errs, fmt.Errorf("logging.max_size_mb must be > 0: %d", c.Logging.MaxSizeMB))
 	}
 	if c.Logging.MaxBackups < 0 {
-		return fmt.Errorf("logging.max_backups must be >= 0: %d", c.Logging.MaxBackups)
+		errs = append(errs, fmt.Errorf("logging.max_backups must be >= 0: %d", c.Logging.MaxBackups))
 	}
-	if err := c.validateHub(paths); err != nil {
-		return err
+	errs = append(errs, c.validateHub(paths)...)
+	errs = append(errs, validateProbeConfigAll(c.NetworkProbe, false)...)
+	errs = append(errs, c.validateSync()...)
+	errs = append(errs, c.validateSSH(paths)...)
+	for i, e := range errs {
+		errs[i] = asValidationErr(e)
 	}
-	if err := ValidateProbeConfig(c.NetworkProbe, false); err != nil {
-		return err
-	}
-	if err := c.validateSync(); err != nil {
-		return err
-	}
-	if err := c.validateSSH(paths); err != nil {
-		return err
-	}
-	return nil
+	return errs
 }
 
-func (c *Config) validateHub(paths *ResolvedPaths) error {
+func (c *Config) validateHub(paths *ResolvedPaths) []error {
+	var errs []error
 	h := &c.Hub
 	if !ValidHubModes[h.Mode] {
-		return fmt.Errorf("invalid hub.mode %q", h.Mode)
+		errs = append(errs, fmt.Errorf("invalid hub.mode %q", h.Mode))
 	}
 	if !ValidPermissionModes[h.PermissionMode] {
-		return fmt.Errorf("invalid hub.permission_mode %q", h.PermissionMode)
+		errs = append(errs, fmt.Errorf("invalid hub.permission_mode %q", h.PermissionMode))
 	}
 	if !ValidServerModes[h.ServerMode] {
-		return fmt.Errorf("invalid hub.server_mode %q", h.ServerMode)
+		errs = append(errs, fmt.Errorf("invalid hub.server_mode %q", h.ServerMode))
 	}
 	if !ValidEfforts[h.Effort] {
-		return fmt.Errorf("invalid hub.effort %q", h.Effort)
+		errs = append(errs, fmt.Errorf("invalid hub.effort %q", h.Effort))
 	}
 	if h.Cwd != "" {
 		base := ""
@@ -1307,138 +1427,163 @@ func (c *Config) validateHub(paths *ResolvedPaths) error {
 		}
 		dir := ExpandPath(h.Cwd, base)
 		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
-			return fmt.Errorf("hub.cwd directory does not exist: %s", dir)
+			errs = append(errs, fmt.Errorf("hub.cwd directory does not exist: %s", dir))
 		}
 	}
 	for _, a := range h.ExtraArgs {
 		low := strings.ToLower(strings.TrimSpace(a))
 		if low == "--hub-port" || low == "-hub-port" || strings.HasPrefix(low, "--hub-port=") || strings.HasPrefix(low, "-hub-port=") {
-			return errors.New("hub.extra_args must not override --hub-port; set top-level hub_port instead")
+			errs = append(errs, errors.New("hub.extra_args must not override --hub-port; set top-level hub_port instead"))
+			continue
 		}
 		if hasBadCtrl(a) {
-			return fmt.Errorf("hub.extra_args contains control characters: %q", a)
+			errs = append(errs, fmt.Errorf("hub.extra_args contains control characters: %q", RedactSecrets(a)))
 		}
 	}
 	for k, vp := range h.Env {
 		if strings.TrimSpace(k) == "" || strings.Contains(k, "=") || hasWhitespaceOrCtrl(k) {
-			return fmt.Errorf("invalid hub.env key %q", k)
+			errs = append(errs, fmt.Errorf("invalid hub.env key %q", k))
 		}
 		if vp != nil && strings.ContainsRune(*vp, 0) {
-			return fmt.Errorf("hub.env[%q] contains NUL byte", k)
+			errs = append(errs, fmt.Errorf("hub.env[%q] contains NUL byte", k))
 		}
 	}
-	return nil
+	return errs
 }
 
 // ValidateProbeConfig strictly validates NetworkProbeConfig.
 // When checkURLWhenDisabled is true, URL validity is enforced even if Enabled is false.
 func ValidateProbeConfig(p NetworkProbeConfig, checkURLWhenDisabled bool) error {
+	errs := validateProbeConfigAll(p, checkURLWhenDisabled)
+	if len(errs) == 0 {
+		return nil
+	}
+	if len(errs) == 1 {
+		return asValidationErr(errs[0])
+	}
+	return asValidationErr(errors.Join(errs...))
+}
+
+func validateProbeConfigAll(p NetworkProbeConfig, checkURLWhenDisabled bool) []error {
+	var errs []error
 	if hasBadCtrl(p.URL) {
-		return asValidationErr(fmt.Errorf("network_probe.url contains control characters: %q", p.URL))
+		errs = append(errs, fmt.Errorf("network_probe.url contains control characters: %q", RedactSecrets(p.URL)))
 	}
 	if p.Enabled || checkURLWhenDisabled || p.URL != "" {
 		u, err := url.Parse(p.URL)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			if p.Enabled || checkURLWhenDisabled {
-				return asValidationErr(fmt.Errorf("network_probe.url must be a valid http/https URL: %q", p.URL))
+				errs = append(errs, fmt.Errorf("network_probe.url must be a valid http/https URL: %q", RedactSecrets(p.URL)))
 			}
 		}
 	}
 	if !ValidProbeMethods[p.Method] {
-		return asValidationErr(fmt.Errorf("invalid network_probe.method %q (allowed: HEAD, GET)", p.Method))
+		errs = append(errs, fmt.Errorf("invalid network_probe.method %q (allowed: HEAD, GET)", p.Method))
 	}
 	if math.IsNaN(p.TimeoutSecs) || math.IsInf(p.TimeoutSecs, 0) || p.TimeoutSecs <= 0 {
-		return asValidationErr(errors.New("network_probe.timeout_secs must be > 0"))
+		errs = append(errs, errors.New("network_probe.timeout_secs must be > 0"))
 	}
 	if p.ConsecutiveSuccesses < 1 {
-		return asValidationErr(errors.New("network_probe.consecutive_successes must be >= 1"))
+		errs = append(errs, errors.New("network_probe.consecutive_successes must be >= 1"))
 	}
 	if math.IsNaN(p.SuccessIntervalSecs) || math.IsInf(p.SuccessIntervalSecs, 0) || p.SuccessIntervalSecs < 0 {
-		return asValidationErr(errors.New("network_probe.success_interval_secs must be >= 0"))
+		errs = append(errs, errors.New("network_probe.success_interval_secs must be >= 0"))
 	}
 	if math.IsNaN(p.FailIntervalSecs) || math.IsInf(p.FailIntervalSecs, 0) || p.FailIntervalSecs < 0 {
-		return asValidationErr(errors.New("network_probe.fail_interval_secs must be >= 0"))
+		errs = append(errs, errors.New("network_probe.fail_interval_secs must be >= 0"))
 	}
 	if math.IsNaN(p.MaxWaitSecs) || math.IsInf(p.MaxWaitSecs, 0) || p.MaxWaitSecs < 0 {
-		return asValidationErr(errors.New("network_probe.max_wait_secs must be >= 0"))
+		errs = append(errs, errors.New("network_probe.max_wait_secs must be >= 0"))
 	}
 	if !ValidProbeOnTimeout[p.OnTimeout] {
-		return asValidationErr(fmt.Errorf("invalid network_probe.on_timeout %q (allowed: proceed, abort)", p.OnTimeout))
+		errs = append(errs, fmt.Errorf("invalid network_probe.on_timeout %q (allowed: proceed, abort)", p.OnTimeout))
 	}
-	return nil
+	return errs
 }
 
-func (c *Config) validateSync() error {
+func (c *Config) validateSync() []error {
+	var errs []error
 	if math.IsNaN(c.Sync.IntervalSecs) || math.IsInf(c.Sync.IntervalSecs, 0) || c.Sync.IntervalSecs < 0 {
-		return errors.New("sync.interval_secs must be >= 0")
+		errs = append(errs, errors.New("sync.interval_secs must be >= 0"))
 	}
 	if c.Sync.LookbackDays < 0 {
-		return errors.New("sync.lookback_days must be >= 0")
+		errs = append(errs, errors.New("sync.lookback_days must be >= 0"))
 	}
-	return nil
+	return errs
 }
 
-func (c *Config) validateSSH(paths *ResolvedPaths) error {
+func (c *Config) validateSSH(paths *ResolvedPaths) []error {
+	var errs []error
 	s := &c.SSH
-	if !ValidSSHBackends[s.Backend] {
-		return fmt.Errorf("invalid ssh.backend %q (allowed: auto, openssh, gossh)", s.Backend)
-	}
 	if s.Port < 1 || s.Port > 65535 {
-		return fmt.Errorf("ssh.port out of range (1-65535): %d", s.Port)
+		errs = append(errs, fmt.Errorf("ssh.port out of range (1-65535): %d", s.Port))
 	}
 	if s.RemotePort < 1 || s.RemotePort > 65535 {
-		return fmt.Errorf("ssh.remote_port out of range (1-65535): %d", s.RemotePort)
+		errs = append(errs, fmt.Errorf("ssh.remote_port out of range (1-65535): %d", s.RemotePort))
 	}
 	if s.KeepaliveInterval < 1 || s.KeepaliveCountMax < 1 {
-		return errors.New("ssh.keepalive_interval and ssh.keepalive_count_max must be >= 1")
+		errs = append(errs, errors.New("ssh.keepalive_interval and ssh.keepalive_count_max must be >= 1"))
 	}
 	if s.ConnectTimeout < 1 {
-		return errors.New("ssh.connect_timeout must be >= 1")
+		errs = append(errs, errors.New("ssh.connect_timeout must be >= 1"))
 	}
 	if c.TunnelEnabled() {
 		if s.Host == "" || s.User == "" {
-			return errors.New("ssh.host and ssh.user are required when tunnel mode is enabled")
+			errs = append(errs, errors.New("ssh.host and ssh.user are required when tunnel mode is enabled"))
 		}
 		if s.HostKey == "" {
-			return errors.New("ssh.host_key is required when tunnel mode is enabled (for strict host key verification)")
+			errs = append(errs, errors.New("ssh.host_key is required when tunnel mode is enabled (for strict host key verification)"))
 		}
 	}
-	for name, val := range map[string]string{"ssh.host": s.Host, "ssh.user": s.User} {
-		if val == "" {
+	for _, item := range []struct {
+		name string
+		val  string
+	}{
+		{"ssh.host", s.Host},
+		{"ssh.user", s.User},
+	} {
+		if item.val == "" {
 			continue
 		}
-		if strings.HasPrefix(val, "-") || strings.ContainsAny(val, "@\"'/\\%,*?!") || hasWhitespaceOrCtrl(val) {
-			return fmt.Errorf("%s contains forbidden characters or starts with '-': %q", name, val)
+		if strings.HasPrefix(item.val, "-") || strings.ContainsAny(item.val, "@\"'/\\%,*?!") || hasWhitespaceOrCtrl(item.val) {
+			errs = append(errs, fmt.Errorf("%s contains forbidden characters or starts with '-': %q", item.name, item.val))
 		}
 	}
 	if paths != nil {
-		for name, pval := range map[string]string{"ssh.key_path": paths.SSHKeyPath, "ssh.known_hosts_path": paths.SSHKnownHostsPath} {
-			if strings.ContainsAny(pval, "\r\n\x00\"") || strings.HasPrefix(strings.TrimSpace(pval), "-") || strings.Contains(pval, "%") {
-				return fmt.Errorf("%s contains unsafe OpenSSH characters: %q", name, pval)
+		for _, item := range []struct {
+			name string
+			pval string
+		}{
+			{"ssh.key_path", paths.SSHKeyPath},
+			{"ssh.known_hosts_path", paths.SSHKnownHostsPath},
+		} {
+			if strings.ContainsAny(item.pval, "\r\n\x00\"") || strings.HasPrefix(strings.TrimSpace(item.pval), "-") || strings.Contains(item.pval, "%") {
+				errs = append(errs, fmt.Errorf("%s contains unsafe characters: %q", item.name, item.pval))
 			}
 		}
 	}
 	if s.KnownHostsPath != "" {
 		norm := strings.TrimLeft(strings.ToLower(strings.ReplaceAll(strings.TrimSpace(s.KnownHostsPath), "\\", "/")), "./")
 		if norm == "none" || norm == "dev/null" || norm == "nul" || norm == "nul:" || norm == "?/nul" {
-			return fmt.Errorf("ssh.known_hosts_path cannot disable verification: %q", s.KnownHostsPath)
+			errs = append(errs, fmt.Errorf("ssh.known_hosts_path cannot disable verification: %q", s.KnownHostsPath))
 		}
 	}
 	if s.HostKey != "" {
 		if strings.ContainsAny(s.HostKey, "\r\n\x00\x7f") {
-			return errors.New("ssh.host_key must be a single line without control characters")
-		}
-		parts := strings.Fields(s.HostKey)
-		if len(parts) < 2 || !sshKeyTypeRe.MatchString(parts[0]) || !sshKeyB64Re.MatchString(parts[1]) {
-			return fmt.Errorf("invalid ssh.host_key format: %q", s.HostKey)
+			errs = append(errs, errors.New("ssh.host_key must be a single line without control characters"))
+		} else {
+			parts := strings.Fields(s.HostKey)
+			if len(parts) < 2 || !sshKeyTypeRe.MatchString(parts[0]) || !sshKeyB64Re.MatchString(parts[1]) {
+				errs = append(errs, fmt.Errorf("invalid ssh.host_key format: %q", s.HostKey))
+			}
 		}
 	}
 	if s.Ciphers != "" {
 		if strings.HasPrefix(s.Ciphers, "-") || strings.ContainsAny(s.Ciphers, "\"'") || hasWhitespaceOrCtrl(s.Ciphers) {
-			return fmt.Errorf("ssh.ciphers contains invalid characters: %q", s.Ciphers)
+			errs = append(errs, fmt.Errorf("ssh.ciphers contains invalid characters: %q", s.Ciphers))
 		}
 	}
-	return nil
+	return errs
 }
 
 func validateBindHost(host, field string, allowWildcard bool) error {
@@ -1555,8 +1700,7 @@ func (c *Config) RedactedClone() *Config {
 	return &cp
 }
 
-// Save atomically writes config JSON to path with restricted permissions.
-func (c *Config) Save(path string) error {
+func writeJSONAtomic(path string, v any) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -1564,7 +1708,7 @@ func (c *Config) Save(path string) error {
 	if runtime.GOOS != "windows" {
 		_ = os.Chmod(dir, 0o700)
 	}
-	data, err := json.MarshalIndent(c, "", "  ")
+	data, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -1596,24 +1740,88 @@ func (c *Config) Save(path string) error {
 	return nil
 }
 
-// SaveStarter atomically writes a clean, well-structured default config.json:
-// omits empty placeholder fields (such as empty paths.* and blank optional strings)
-// while keeping all active sections and an explicit default ssh.key_path visible.
-func SaveStarter(path string) error {
-	cfg := Default()
-	cfg.SSH.KeyPath = "tunnel.key"
-	return cfg.Save(path)
+// Save atomically writes config JSON to path with restricted permissions.
+func (c *Config) Save(path string) error {
+	return writeJSONAtomic(path, c)
 }
 
-// EnsureFile ensures a config file exists at path (writes a clean starter config if absent).
+type starterSSHConfig struct {
+	Host              string `json:"host,omitempty"`
+	Port              int    `json:"port"`
+	User              string `json:"user,omitempty"`
+	KeyPath           string `json:"key_path,omitempty"`
+	KnownHostsPath    string `json:"known_hosts_path,omitempty"`
+	HostKey           string `json:"host_key,omitempty"`
+	RemotePort        int    `json:"remote_port,omitempty"`
+	KeepaliveInterval int    `json:"keepalive_interval"`
+	KeepaliveCountMax int    `json:"keepalive_count_max"`
+	ConnectTimeout    int    `json:"connect_timeout"`
+	Ciphers           string `json:"ciphers,omitempty"`
+}
+
+type starterConfig struct {
+	LaunchMode   string             `json:"launch_mode"`
+	PublicURL    string             `json:"public_url,omitempty"`
+	AgyBin       string             `json:"agy_bin,omitempty"`
+	HubHost      string             `json:"hub_host"`
+	HubPort      int                `json:"hub_port"`
+	ProxyHost    string             `json:"proxy_host"`
+	ProxyPort    int                `json:"proxy_port"`
+	Paths        PathsConfig        `json:"paths,omitzero"`
+	Logging      LoggingConfig      `json:"logging"`
+	Hub          HubConfig          `json:"hub"`
+	NetworkProbe NetworkProbeConfig `json:"network_probe"`
+	Sync         SyncConfig         `json:"sync"`
+	SSH          starterSSHConfig   `json:"ssh"`
+}
+
+// SaveStarter atomically writes a clean, well-structured default config.json:
+// omits empty placeholder fields (such as empty paths.* and blank optional strings)
+// and omits ssh.enabled so switching launch_mode to "tunnel" automatically enables SSH.
+func SaveStarter(path string) error {
+	cfg := Default()
+	starter := starterConfig{
+		LaunchMode:   cfg.LaunchMode,
+		PublicURL:    cfg.PublicURL,
+		AgyBin:       cfg.AgyBin,
+		HubHost:      cfg.HubHost,
+		HubPort:      cfg.HubPort,
+		ProxyHost:    cfg.ProxyHost,
+		ProxyPort:    cfg.ProxyPort,
+		Paths:        cfg.Paths,
+		Logging:      cfg.Logging,
+		Hub:          cfg.Hub,
+		NetworkProbe: cfg.NetworkProbe,
+		Sync:         cfg.Sync,
+		SSH: starterSSHConfig{
+			Host:              cfg.SSH.Host,
+			Port:              cfg.SSH.Port,
+			User:              cfg.SSH.User,
+			KeyPath:           "tunnel.key",
+			KnownHostsPath:    cfg.SSH.KnownHostsPath,
+			HostKey:           cfg.SSH.HostKey,
+			RemotePort:        cfg.SSH.RemotePort,
+			KeepaliveInterval: cfg.SSH.KeepaliveInterval,
+			KeepaliveCountMax: cfg.SSH.KeepaliveCountMax,
+			ConnectTimeout:    cfg.SSH.ConnectTimeout,
+			Ciphers:           cfg.SSH.Ciphers,
+		},
+	}
+	return writeJSONAtomic(path, starter)
+}
+
+// EnsureFile ensures a config file exists at path (writes a clean starter config if absent)
+// and validates the resulting configuration.
 func EnsureFile(path string) (*Config, bool, error) {
 	if _, err := os.Stat(path); err == nil {
-		cfg, _, err := Load(Overrides{ConfigFile: path}, false)
+		cfg, _, err := Load(Overrides{ConfigFile: path}, true)
 		return cfg, false, err
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, false, asValidationErr(err)
 	}
 	if err := SaveStarter(path); err != nil {
 		return nil, false, err
 	}
-	cfg, _, err := Load(Overrides{ConfigFile: path}, false)
+	cfg, _, err := Load(Overrides{ConfigFile: path}, true)
 	return cfg, true, err
 }

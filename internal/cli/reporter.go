@@ -65,9 +65,6 @@ func (r *Reporter) OnProgress(ev service.ProgressEvent) {
 		if hp, ok := d["hub_pid"].(int); ok && hp > 0 {
 			extra += fmt.Sprintf(", hub=%d", hp)
 		}
-		if sp, ok := d["ssh_pid"].(int); ok && sp > 0 {
-			extra += fmt.Sprintf(", ssh=%d", sp)
-		}
 		fmt.Fprintf(r.out, "%s %s stopping agy-hub (PID %v%s)...\n", ts, r.c("36", "→"), d["pid"], extra)
 	case "stop_force_kill":
 		fmt.Fprintf(r.out, "%s %s graceful stop timed out; force-killing PID %v...\n", ts, r.c("33", "!"), d["pid"])
@@ -92,19 +89,25 @@ func (r *Reporter) OnProgress(ev service.ProgressEvent) {
 		fmt.Fprintf(r.out, "%s %s network probe skipped\n", ts, r.c("2", "•"))
 	case "probe_progress":
 		errStr, _ := d["last_error"].(string)
+		meta := formatProbeMeta(d)
 		if errStr != "" {
-			fmt.Fprintf(r.out, "%s %s network probe %v/%v (retrying: %s)\n", ts, r.c("33", "…"), d["streak"], d["required"], errStr)
+			fmt.Fprintf(r.out, "%s %s network probe %v/%v%s (retrying: %s)\n", ts, r.c("33", "…"), d["streak"], d["required"], meta, errStr)
 		} else {
-			fmt.Fprintf(r.out, "%s %s network probe %v/%v\n", ts, r.c("36", "…"), d["streak"], d["required"])
+			fmt.Fprintf(r.out, "%s %s network probe %v/%v%s\n", ts, r.c("36", "…"), d["streak"], d["required"], meta)
 		}
 	case "probe_passed":
+		meta := formatProbeMeta(d)
 		if pt, _ := d["proceed_on_timeout"].(bool); pt {
-			fmt.Fprintf(r.out, "%s %s network probe timed out; proceeding per on_timeout=proceed (%v/%v)\n", ts, r.c("33", "!"), d["streak"], d["required"])
+			fmt.Fprintf(r.out, "%s %s network probe timed out; proceeding per on_timeout=proceed (%v/%v%s)\n", ts, r.c("33", "!"), d["streak"], d["required"], meta)
 		} else {
-			fmt.Fprintf(r.out, "%s %s network stable (%v/%v)\n", ts, r.c("32", "✓"), d["streak"], d["required"])
+			fmt.Fprintf(r.out, "%s %s network stable (%v/%v%s)\n", ts, r.c("32", "✓"), d["streak"], d["required"], meta)
 		}
 	case "hub_starting":
-		fmt.Fprintf(r.out, "%s %s starting agy --hub (PID %v)...\n", ts, r.c("36", "→"), d["agy_pid"])
+		if pid, ok := d["agy_pid"].(int); ok && pid > 0 {
+			fmt.Fprintf(r.out, "%s %s starting agy --hub (PID %d)...\n", ts, r.c("36", "→"), pid)
+		} else {
+			fmt.Fprintf(r.out, "%s %s starting agy --hub...\n", ts, r.c("36", "→"))
+		}
 	case "hub_ready":
 		ver, _ := d["version"].(string)
 		if ver != "" {
@@ -115,9 +118,9 @@ func (r *Reporter) OnProgress(ev service.ProgressEvent) {
 	case "proxy_ready":
 		fmt.Fprintf(r.out, "%s %s reverse proxy ready (http://%v:%v/)\n", ts, r.c("32", "✓"), d["host"], d["port"])
 	case "tunnel_ready":
-		fmt.Fprintf(r.out, "%s %s SSH tunnel connected (%v -> %v:%v)\n", ts, r.c("32", "✓"), d["backend"], d["host"], d["remote_port"])
+		fmt.Fprintf(r.out, "%s %s SSH tunnel ready (%v:%v)\n", ts, r.c("32", "✓"), d["host"], d["remote_port"])
 	case "tunnel_pending":
-		fmt.Fprintf(r.out, "%s %s SSH tunnel still connecting (%v, state=%v)\n", ts, r.c("33", "…"), d["backend"], d["state"])
+		fmt.Fprintf(r.out, "%s %s SSH tunnel still connecting (state=%v)\n", ts, r.c("33", "…"), d["state"])
 	}
 }
 
@@ -136,7 +139,7 @@ func (r *Reporter) buildStartPayload(cfg *config.Config, paths *config.ResolvedP
 	if cfg.ProxyEnabled() {
 		payload["proxy_url"] = fmt.Sprintf("http://%s/", config.FormatHostPort(cfg.ProxyHost, cfg.ProxyPort))
 	}
-	if cfg.PublicURL != "" {
+	if cfg.TunnelEnabled() && cfg.PublicURL != "" {
 		payload["public_url"] = config.RedactSecrets(cfg.PublicURL)
 	}
 	if res.State != nil {
@@ -183,7 +186,7 @@ func (r *Reporter) RenderStartSummary(cfg *config.Config, paths *config.Resolved
 	fmt.Fprintf(r.out, "\n%s %s\n", r.c("1;32", "●"), r.c("1", header))
 
 	var urls []string
-	if cfg.PublicURL != "" {
+	if cfg.TunnelEnabled() && cfg.PublicURL != "" {
 		urls = append(urls, config.RedactSecrets(cfg.PublicURL))
 	}
 	if cfg.ProxyEnabled() {
@@ -203,11 +206,7 @@ func (r *Reporter) RenderStartSummary(cfg *config.Config, paths *config.Resolved
 			procs = append(procs, fmt.Sprintf("hub=%d%s", res.State.AgyPID, ver))
 		}
 		if cfg.TunnelEnabled() {
-			if res.State.SSHPID > 0 {
-				procs = append(procs, fmt.Sprintf("ssh=%d(%s/%s)", res.State.SSHPID, res.State.SSHBackend, res.State.SSHState))
-			} else {
-				procs = append(procs, fmt.Sprintf("ssh=%s(%s)", res.State.SSHBackend, res.State.SSHState))
-			}
+			procs = append(procs, fmt.Sprintf("ssh=gossh(%s)", res.State.SSHState))
 		}
 	}
 	fmt.Fprintf(r.out, "  %-10s %s\n", "Process:", strings.Join(procs, ", "))
@@ -289,6 +288,25 @@ func (r *Reporter) RenderStopSummary(res *service.StopResult) {
 	}
 }
 
+func (r *Reporter) PrintDiagnosticLogs(paths *config.ResolvedPaths) {
+	if paths == nil {
+		return
+	}
+	logs, errLogs := service.ReadDiagnosticLogs(paths)
+	if len(logs) > 0 {
+		fmt.Fprintf(r.errW, "\nRecent log (%s):\n", paths.LogFile)
+		for _, ln := range logs {
+			fmt.Fprintf(r.errW, "  %s\n", ln)
+		}
+	}
+	if len(errLogs) > 0 {
+		fmt.Fprintf(r.errW, "\nRecent stderr (%s):\n", paths.ErrLogFile)
+		for _, ln := range errLogs {
+			fmt.Fprintf(r.errW, "  %s\n", ln)
+		}
+	}
+}
+
 func (r *Reporter) RenderFailure(msg string, paths *config.ResolvedPaths) {
 	if r.asJS {
 		logs, errLogs := service.ReadDiagnosticLogs(paths)
@@ -303,19 +321,57 @@ func (r *Reporter) RenderFailure(msg string, paths *config.ResolvedPaths) {
 		return
 	}
 	fmt.Fprintf(r.errW, "%s %s\n", r.c("1;31", "✗"), msg)
-	logs, errLogs := service.ReadDiagnosticLogs(paths)
-	if len(logs) > 0 {
-		fmt.Fprintf(r.errW, "\nRecent log (%s):\n", paths.LogFile)
-		for _, ln := range logs {
-			fmt.Fprintf(r.errW, "  %s\n", ln)
-		}
+	r.PrintDiagnosticLogs(paths)
+}
+
+func toIntMeta(v any) (int, bool) {
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case int64:
+		return int(n), true
+	case float64:
+		return int(n), true
+	default:
+		return 0, false
 	}
-	if len(errLogs) > 0 {
-		fmt.Fprintf(r.errW, "\nRecent stderr (%s):\n", paths.ErrLogFile)
-		for _, ln := range errLogs {
-			fmt.Fprintf(r.errW, "  %s\n", ln)
+}
+
+func toFloatMeta(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case *float64:
+		if n == nil {
+			return 0, false
 		}
+		return *n, true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	default:
+		return 0, false
 	}
+}
+
+func formatProbeMeta(d map[string]any) string {
+	var parts []string
+	if att, ok := toIntMeta(d["attempts"]); ok && att > 0 {
+		parts = append(parts, fmt.Sprintf("attempts=%d", att))
+	}
+	if el, ok := toFloatMeta(d["elapsed_secs"]); ok && el > 0 {
+		parts = append(parts, fmt.Sprintf("elapsed=%.1fs", el))
+	} else if el, ok := toFloatMeta(d["elapsed"]); ok && el > 0 {
+		parts = append(parts, fmt.Sprintf("elapsed=%.1fs", el))
+	}
+	if lat, ok := toFloatMeta(d["latency_ms"]); ok && lat > 0 {
+		parts = append(parts, fmt.Sprintf("latency=%.0fms", lat))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return " (" + strings.Join(parts, ", ") + ")"
 }
 
 func round1(v float64) float64 {

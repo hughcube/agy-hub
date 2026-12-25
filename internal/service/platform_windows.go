@@ -19,10 +19,53 @@ import (
 
 const runKeyPath = `Software\Microsoft\Windows\CurrentVersion\Run`
 
+var (
+	modKernel32     = windows.NewLazySystemDLL("kernel32.dll")
+	procFreeConsole = modKernel32.NewProc("FreeConsole")
+)
+
+// DetachConsoleForDaemon detaches the daemon from any attached Windows console window.
+func DetachConsoleForDaemon() {
+	_, _, _ = procFreeConsole.Call()
+}
+
 // InstanceLock holds a non-blocking exclusive OS file lock on lockPath.
 type InstanceLock struct {
 	path string
 	f    *os.File
+}
+
+func openNoReparse(path string, access uint32, share uint32, createmode uint32) (*os.File, error) {
+	p16, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	h, err := windows.CreateFile(
+		p16,
+		access,
+		share,
+		nil,
+		createmode,
+		windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		_ = windows.CloseHandle(h)
+		return nil, err
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		_ = windows.CloseHandle(h)
+		return nil, fmt.Errorf("refusing to open symlink/reparse point: %s", path)
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+		_ = windows.CloseHandle(h)
+		return nil, fmt.Errorf("refusing to open directory: %s", path)
+	}
+	return os.NewFile(uintptr(h), path), nil
 }
 
 func AcquireInstanceLock(lockPath string) (*InstanceLock, error) {
@@ -36,7 +79,12 @@ func AcquireInstanceLock(lockPath string) (*InstanceLock, error) {
 	if fi, err := os.Lstat(lockPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
 		return nil, fmt.Errorf("refusing to lock symlink: %s", lockPath)
 	}
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := openNoReparse(
+		lockPath,
+		windows.GENERIC_READ|windows.GENERIC_WRITE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		windows.OPEN_ALWAYS,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -83,6 +131,13 @@ func IsLockHeld(lockPath string) bool {
 		return errors.Is(err, windows.ERROR_SHARING_VIOLATION)
 	}
 	defer windows.CloseHandle(h)
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		return false
+	}
+	if info.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) != 0 {
+		return false
+	}
 	// Shared non-blocking lock probe: succeeds when no exclusive daemon lock is held and never contends with other readers.
 	var ov windows.Overlapped
 	if err := windows.LockFileEx(h, windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov); err != nil {
@@ -93,7 +148,23 @@ func IsLockHeld(lockPath string) bool {
 }
 
 func openAppendNoFollow(path string) (*os.File, error) {
-	return os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	return openNoReparse(
+		path,
+		windows.FILE_APPEND_DATA|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		windows.OPEN_ALWAYS,
+	)
+}
+
+// OpenReadOnlyShareDelete opens a regular non-reparse file for reading with FILE_SHARE_DELETE
+// so `agy-hub log -f` never blocks lumberjack rename-based log rotation on Windows.
+func OpenReadOnlyShareDelete(path string) (*os.File, error) {
+	return openNoReparse(
+		path,
+		windows.GENERIC_READ,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		windows.OPEN_EXISTING,
+	)
 }
 
 func startDetachedProcess(exe string, args []string, errLogFile string) (int, error) {

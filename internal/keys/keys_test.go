@@ -1,8 +1,11 @@
 package keys
 
 import (
+	"bytes"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -90,5 +93,142 @@ func TestEnsureKnownHostsRejectsSymlinkParent(t *testing.T) {
 	paths.SSHKnownHostsPath = symFile
 	if _, err := EnsureKnownHosts(cfg, paths); err == nil {
 		t.Fatal("expected EnsureKnownHosts to reject symlink known_hosts file")
+	}
+}
+
+func TestLockKeyACLAndDirPermissions(t *testing.T) {
+	tmp := t.TempDir()
+	keyDir := filepath.Join(tmp, "ssh")
+	if err := os.MkdirAll(keyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(keyDir, 0o755)
+
+	keyPath := filepath.Join(keyDir, "tunnel.key")
+	if err := os.WriteFile(keyPath, []byte("dummy-key"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if runtime.GOOS != "windows" {
+		if err := LockKeyACL(keyPath, false); err != nil {
+			t.Fatalf("LockKeyACL failed: %v", err)
+		}
+		dirInfo, err := os.Stat(keyDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dirInfo.Mode().Perm() != 0o700 {
+			t.Fatalf("expected parent dir mode 0700, got %o", dirInfo.Mode().Perm())
+		}
+		fileInfo, err := os.Stat(keyPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fileInfo.Mode().Perm() != 0o600 {
+			t.Fatalf("expected key file mode 0600, got %o", fileInfo.Mode().Perm())
+		}
+
+		// LockKeyACL must return error when parent dir or key does not exist.
+		if err := LockKeyACL(filepath.Join(tmp, "missing-dir", "tunnel.key"), false); err == nil {
+			t.Fatal("expected LockKeyACL to fail when parent dir chmod fails")
+		}
+
+		// InitKeys & EnsureKnownHosts must tighten loose existing directories to 0700.
+		looseDir := filepath.Join(tmp, "loose")
+		if err := os.MkdirAll(looseDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chmod(looseDir, 0o755)
+		cfg := config.Default()
+		cfg.SSH.Host = "tunnel.example.com"
+		cfg.SSH.Port = 50101
+		cfg.SSH.HostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+		cfg.SSH.KeyPath = filepath.Join(looseDir, "tunnel.key")
+		cfg.SSH.KnownHostsPath = filepath.Join(looseDir, "known_hosts")
+		paths := config.ResolvePaths(cfg, tmp, filepath.Join(tmp, "config.json"), config.Overrides{})
+		if _, _, err := InitKeys(cfg, paths, false); err != nil {
+			t.Fatalf("InitKeys failed: %v", err)
+		}
+		if fi, err := os.Stat(looseDir); err != nil || fi.Mode().Perm() != 0o700 {
+			t.Fatalf("expected InitKeys to tighten dir to 0700, got %v (err=%v)", fi.Mode().Perm(), err)
+		}
+		return
+	}
+
+	// Windows: verify icacls failure logs slog.Warn before falling back to PowerShell.
+	var logBuf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	defer slog.SetDefault(prev)
+
+	emptyDir := filepath.Join(tmp, "empty-win")
+	if err := os.MkdirAll(emptyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SystemRoot", emptyDir)
+	t.Setenv("WINDIR", emptyDir)
+	t.Setenv("PATH", emptyDir)
+
+	_ = LockKeyACL(keyPath, true)
+	if !strings.Contains(logBuf.String(), "icacls") {
+		t.Fatalf("expected slog warning about icacls fallback, got: %q", logBuf.String())
+	}
+}
+
+func TestReadPrivateKeySafeGuards(t *testing.T) {
+	tmp := t.TempDir()
+	keyPath := filepath.Join(tmp, "tunnel.key")
+	want := []byte("mock-private-key-material")
+	if err := os.WriteFile(keyPath, want, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadPrivateKeySafe(keyPath)
+	if err != nil {
+		t.Fatalf("ReadPrivateKeySafe failed on regular file: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("ReadPrivateKeySafe content mismatch: got %q, want %q", string(got), string(want))
+	}
+
+	// Hardlink must be rejected.
+	hardPath := filepath.Join(tmp, "hard.key")
+	if err := os.Link(keyPath, hardPath); err == nil {
+		if _, err := ReadPrivateKeySafe(hardPath); err == nil {
+			t.Fatal("expected ReadPrivateKeySafe to reject hardlinked private key")
+		}
+		_ = os.Remove(hardPath)
+	}
+
+	// Oversized file (>64 KiB) must be rejected.
+	bigPath := filepath.Join(tmp, "big.key")
+	if err := os.WriteFile(bigPath, bytes.Repeat([]byte("A"), 70*1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadPrivateKeySafe(bigPath); err == nil {
+		t.Fatal("expected ReadPrivateKeySafe to reject oversized private key")
+	}
+
+	// Directory must be rejected.
+	dirPath := filepath.Join(tmp, "keydir")
+	if err := os.MkdirAll(dirPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadPrivateKeySafe(dirPath); err == nil {
+		t.Fatal("expected ReadPrivateKeySafe to reject directory")
+	}
+
+	// Overly permissive POSIX mode (0644) must be rejected at runtime.
+	if runtime.GOOS != "windows" {
+		openPath := filepath.Join(tmp, "open.key")
+		if err := os.WriteFile(openPath, want, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chmod(openPath, 0o644)
+		if err := CheckPrivateKeySafe(openPath); err == nil {
+			t.Fatal("expected CheckPrivateKeySafe to reject 0644 private key")
+		}
+		if _, err := ReadPrivateKeySafe(openPath); err == nil {
+			t.Fatal("expected ReadPrivateKeySafe to reject 0644 private key")
+		}
 	}
 }

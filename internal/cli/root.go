@@ -2,8 +2,10 @@ package cli
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -22,7 +24,6 @@ import (
 	"github.com/hughcube/agy-hub/internal/procutil"
 	"github.com/hughcube/agy-hub/internal/ptyproc"
 	"github.com/hughcube/agy-hub/internal/service"
-	"github.com/hughcube/agy-hub/internal/tunnel"
 	"github.com/hughcube/agy-hub/internal/updater"
 )
 
@@ -101,51 +102,8 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 		return fallbackCfg, config.ResolvePaths(fallbackCfg, homeDir, cfgFile, ov), cfgErr.Error()
 	}
 
-	buildRunArgs := func(paths *config.ResolvedPaths, launchMode, sshBackend string, noProbe bool, hubPort, proxyPort int, proxyHost string) []string {
-		args := []string{"run", "--daemon", "--config", paths.ConfigFile}
-		if ov.HomeDir != "" {
-			args = append(args, "--home", paths.HomeDir)
-		}
-		if ov.LogFile != "" {
-			args = append(args, "--log-file", paths.LogFile)
-		}
-		if ov.LogLevel != "" {
-			args = append(args, "--log-level", ov.LogLevel)
-		} else if debugFlag {
-			args = append(args, "--debug")
-		}
-		if ov.RunDir != "" {
-			args = append(args, "--run-dir", paths.RunDir)
-		}
-		if ov.CacheDir != "" {
-			args = append(args, "--cache-dir", paths.CacheDir)
-		}
-		if ov.AgyBin != "" {
-			p := config.ExpandPath(ov.AgyBin, "")
-			if abs, err := filepath.Abs(p); err == nil {
-				p = abs
-			}
-			args = append(args, "--agy-bin", p)
-		}
-		if launchMode != "" {
-			args = append(args, "--launch-mode", launchMode)
-		}
-		if sshBackend != "" {
-			args = append(args, "--ssh-backend", sshBackend)
-		}
-		if noProbe {
-			args = append(args, "--no-probe")
-		}
-		if hubPort > 0 {
-			args = append(args, "--hub-port", fmt.Sprintf("%d", hubPort))
-		}
-		if proxyPort > 0 {
-			args = append(args, "--proxy-port", fmt.Sprintf("%d", proxyPort))
-		}
-		if proxyHost != "" {
-			args = append(args, "--proxy-host", proxyHost)
-		}
-		return args
+	buildRunArgs := func(paths *config.ResolvedPaths, launchMode string, noProbe bool, hubPort, proxyPort int, proxyHost string) []string {
+		return buildDaemonRunArgs(ov, debugFlag, paths, launchMode, noProbe, hubPort, proxyPort, proxyHost)
 	}
 
 	// Best-effort cleanup of any leftover .old executable from a prior Windows self-upgrade.
@@ -249,22 +207,50 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 	// ---- validate ----
 	cmdValidate := &cobra.Command{
 		Use:   "validate",
-		Short: "Validate configuration file, executables, SSH backend, and resolved paths",
+		Short: "Validate configuration file, executables, SSH key, and resolved paths",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, paths, err := loadCfg(true)
-			if err != nil {
-				return err
+			curOv := ov
+			if debugFlag && curOv.LogLevel == "" {
+				curOv.LogLevel = "debug"
 			}
-			exe, err := ptyproc.ResolveAgyExecutable(cfg.AgyBin, paths.ConfigDir)
-			if err != nil {
-				return err
+			explicit := strings.TrimSpace(curOv.ConfigFile) != "" || strings.TrimSpace(os.Getenv("AGY_HUB_CONFIG")) != ""
+			cfg, paths, errs := config.LoadForValidate(curOv.ConfigFile, explicit, curOv)
+			hasCfgErr := len(errs) > 0
+			var exe string
+			if cfg != nil && paths != nil {
+				var exeErr error
+				exe, exeErr = ptyproc.ResolveAgyExecutable(cfg.AgyBin, paths.ConfigDir)
+				if exeErr != nil {
+					errs = append(errs, exeErr)
+				}
+				if cfg.TunnelEnabled() {
+					if kErr := keys.CheckPrivateKeySafe(paths.SSHKeyPath); kErr != nil {
+						errs = append(errs, fmt.Errorf("SSH private key check failed (%s): %w (run `agy-hub init` first)", paths.SSHKeyPath, kErr))
+					}
+				}
 			}
+			if len(errs) > 0 {
+				var msgs []string
+				for _, e := range errs {
+					msgs = append(msgs, e.Error())
+				}
+				combined := errors.New(strings.Join(msgs, "; "))
+				if hasCfgErr {
+					return &config.ValidationError{Err: combined}
+				}
+				return combined
+			}
+
 			cliArgs := cfg.Hub.BuildCLIArgs(exe, cfg.HubPort, paths.ConfigDir)
 			envDiff := config.RedactEnvMap(cfg.Hub.Env)
 			envDiffBytes, _ := json.Marshal(envDiff)
 
-			fmt.Printf("Config valid:  %s\n", paths.ConfigFile)
-			fmt.Printf("Profile:       %s (mode=%s, log=%s)\n", paths.ProfileID, cfg.LaunchMode, paths.LogFile)
+			if st, err := os.Stat(paths.ConfigFile); err == nil && !st.IsDir() {
+				fmt.Printf("Config valid:  %s\n", paths.ConfigFile)
+			} else {
+				fmt.Printf("Config valid:  %s (using defaults; file not created yet)\n", paths.ConfigFile)
+			}
+			fmt.Printf("Profile:       %s (mode=%s, proxy=%v, tunnel=%v, log=%s)\n", paths.ProfileID, cfg.LaunchMode, cfg.ProxyEnabled(), cfg.TunnelEnabled(), paths.LogFile)
 			fmt.Printf("Hub Command:   %s\n", strings.Join(config.RedactCLIArgs(cliArgs), " "))
 			fmt.Printf("Hub Env Diff:  %s\n", string(envDiffBytes))
 			fmt.Printf("Net Probe:     enabled=%v, url=%s, method=%s, required=%d, timeout=%.1fs\n",
@@ -275,13 +261,6 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 				cfg.NetworkProbe.TimeoutSecs,
 			)
 			if cfg.TunnelEnabled() {
-				backend, err := tunnel.SelectBackend(cfg.SSH.Backend, cfg.SSH.Executable)
-				if err != nil {
-					return err
-				}
-				if err := keys.CheckPrivateKeySafe(paths.SSHKeyPath); err != nil {
-					return fmt.Errorf("SSH private key check failed (%s): %w (run `agy-hub init` first)", paths.SSHKeyPath, err)
-				}
 				keyOrigin := "default"
 				if paths.SSHKeyExplicit {
 					keyOrigin = "explicit"
@@ -290,8 +269,8 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 				if paths.SSHKnownHostsExplicit {
 					khOrigin = "explicit"
 				}
-				fmt.Printf("SSH Tunnel:    backend=%s, target=%s@%s:%d, remote_port=%d\n",
-					backend, cfg.SSH.User, cfg.SSH.Host, cfg.SSH.Port, cfg.SSH.RemotePort)
+				fmt.Printf("SSH:           gossh -> %s@%s:%d (R %d->%d)\n",
+					cfg.SSH.User, cfg.SSH.Host, cfg.SSH.Port, cfg.SSH.RemotePort, cfg.ProxyPort)
 				fmt.Printf("SSH Key:       %s (%s)\n", paths.SSHKeyPath, keyOrigin)
 				fmt.Printf("Known Hosts:   %s (%s)\n", paths.SSHKnownHostsPath, khOrigin)
 			}
@@ -328,7 +307,7 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 					fmt.Printf("OK (HTTP %d, %.0fms) -> %s\n", code, lat, config.RedactSecrets(probeCfg.URL))
 					return nil
 				}
-				return fmt.Errorf("probe failed: %s", errMsg)
+				return fmt.Errorf("probe failed (status=%d, latency_ms=%.0f): %s", code, lat, errMsg)
 			}
 			p := probe.NewProber(probeCfg)
 			ok := p.WaitUntilStable(ctx, envMap, func(st probe.Status) {
@@ -356,14 +335,14 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 
 	// ---- run ----
 	var runDaemon, runNoProbe bool
-	var runMode, runSSHBackend, runProxyHost string
+	var runMode, runProxyHost string
 	var runHubPort, runProxyPort int
 	cmdRun := &cobra.Command{
 		Use:   "run",
 		Short: "Run the supervisor loop in foreground (or --daemon)",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ov.LaunchMode = runMode
-			ov.SSHBackend = runSSHBackend
+			ov.NoProbe = runNoProbe
 			ov.HubPort = runHubPort
 			ov.ProxyPort = runProxyPort
 			ov.ProxyHost = runProxyHost
@@ -371,7 +350,7 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			rc := RunDaemon(cfg, paths, runDaemon, runNoProbe, buildRunArgs(paths, runMode, runSSHBackend, runNoProbe, runHubPort, runProxyPort, runProxyHost))
+			rc := RunDaemon(cfg, paths, runDaemon, runNoProbe, buildRunArgs(paths, runMode, runNoProbe, runHubPort, runProxyPort, runProxyHost))
 			if rc != 0 {
 				os.Exit(rc)
 			}
@@ -380,14 +359,13 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 	}
 	cmdRun.Flags().BoolVar(&runDaemon, "daemon", false, "Run in quiet background daemon mode")
 	cmdRun.Flags().StringVar(&runMode, "launch-mode", "", "Override launch_mode: local|tunnel|direct")
-	cmdRun.Flags().StringVar(&runSSHBackend, "ssh-backend", "", "Override ssh.backend: auto|openssh|gossh")
 	cmdRun.Flags().BoolVar(&runNoProbe, "no-probe", false, "Skip network stability probe")
 	cmdRun.Flags().IntVar(&runHubPort, "hub-port", 0, "Override hub_port")
 	cmdRun.Flags().IntVar(&runProxyPort, "proxy-port", 0, "Override proxy_port")
 	cmdRun.Flags().StringVar(&runProxyHost, "proxy-host", "", "Override proxy_host")
 
 	// ---- start ----
-	var startMode, startSSHBackend, startProxyHost string
+	var startMode, startProxyHost string
 	var startHubPort, startProxyPort int
 	var startNoProbe, startQuiet, startJSON bool
 	cmdStart := &cobra.Command{
@@ -395,26 +373,36 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 		Short: "Start the detached background daemon and wait until Hub is ready",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ov.LaunchMode = startMode
-			ov.SSHBackend = startSSHBackend
+			ov.NoProbe = startNoProbe
 			ov.HubPort = startHubPort
 			ov.ProxyPort = startProxyPort
 			ov.ProxyHost = startProxyHost
 			rep := NewReporter(startQuiet, startJSON)
 			cfg, paths, err := loadCfg(true)
 			if err != nil {
+				if startJSON {
+					emitActionJSONError("start", err)
+					var valErr *config.ValidationError
+					if errors.As(err, &valErr) {
+						return &ExitCodeError{Code: 2}
+					}
+					return &ExitCodeError{Code: 1}
+				}
 				return err
 			}
-			rArgs := buildRunArgs(paths, startMode, startSSHBackend, startNoProbe, startHubPort, startProxyPort, startProxyHost)
+			if startNoProbe {
+				cfg.NetworkProbe.Enabled = false
+			}
+			rArgs := buildRunArgs(paths, startMode, startNoProbe, startHubPort, startProxyPort, startProxyHost)
 			res := service.StartDaemon(cfg, paths, rArgs, true, rep.OnProgress)
 			rep.RenderStartSummary(cfg, paths, res)
 			if !res.OK {
-				os.Exit(1)
+				return &ExitCodeError{Code: 1}
 			}
 			return nil
 		},
 	}
 	cmdStart.Flags().StringVar(&startMode, "launch-mode", "", "Override launch_mode: local|tunnel|direct")
-	cmdStart.Flags().StringVar(&startSSHBackend, "ssh-backend", "", "Override ssh.backend: auto|openssh|gossh")
 	cmdStart.Flags().BoolVar(&startNoProbe, "no-probe", false, "Skip network stability probe")
 	cmdStart.Flags().IntVar(&startHubPort, "hub-port", 0, "Override hub_port")
 	cmdStart.Flags().IntVar(&startProxyPort, "proxy-port", 0, "Override proxy_port")
@@ -433,6 +421,9 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 			res := service.StopDaemon(paths, 12*time.Second, rep.OnProgress)
 			rep.RenderStopSummary(res)
 			if !res.OK {
+				if !stopQuiet && !stopJSON {
+					rep.PrintDiagnosticLogs(paths)
+				}
 				return &ExitCodeError{Code: 1}
 			}
 			return nil
@@ -442,7 +433,7 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 	cmdStop.Flags().BoolVar(&stopJSON, "json", false, "JSON output")
 
 	// ---- restart ----
-	var rsMode, rsSSHBackend, rsProxyHost string
+	var rsMode, rsProxyHost string
 	var rsHubPort, rsProxyPort int
 	var rsNoProbe, rsQuiet, rsJSON bool
 	cmdRestart := &cobra.Command{
@@ -450,19 +441,29 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 		Short: "Restart the background daemon (safe self-handoff when invoked inside Hub subtree)",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ov.LaunchMode = rsMode
-			ov.SSHBackend = rsSSHBackend
+			ov.NoProbe = rsNoProbe
 			ov.HubPort = rsHubPort
 			ov.ProxyPort = rsProxyPort
 			ov.ProxyHost = rsProxyHost
 			rep := NewReporter(rsQuiet, rsJSON)
 			cfg, paths, err := loadCfg(true)
 			if err != nil {
+				if rsJSON {
+					emitActionJSONError("restart", err)
+					var valErr *config.ValidationError
+					if errors.As(err, &valErr) {
+						return &ExitCodeError{Code: 2}
+					}
+					return &ExitCodeError{Code: 1}
+				}
 				return err
+			}
+			if rsNoProbe {
+				cfg.NetworkProbe.Enabled = false
 			}
 			if service.IsInsideDaemonTree(paths) {
 				req := service.RestartRequest{
 					LaunchMode: rsMode,
-					SSHBackend: rsSSHBackend,
 					HubPort:    rsHubPort,
 					ProxyPort:  rsProxyPort,
 					ProxyHost:  rsProxyHost,
@@ -484,7 +485,6 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 				}
 				if st != nil {
 					detail["hub_pid"] = st.AgyPID
-					detail["ssh_pid"] = st.SSHPID
 				}
 				rep.OnProgress(service.ProgressEvent{Stage: "self_restart_queued", Data: detail})
 				if rsJSON {
@@ -508,7 +508,7 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 				rep.RenderRestartSummary(cfg, paths, stopRes, nil)
 				return &ExitCodeError{Code: 1}
 			}
-			rArgs := buildRunArgs(paths, rsMode, rsSSHBackend, rsNoProbe, rsHubPort, rsProxyPort, rsProxyHost)
+			rArgs := buildRunArgs(paths, rsMode, rsNoProbe, rsHubPort, rsProxyPort, rsProxyHost)
 			startRes := service.StartDaemon(cfg, paths, rArgs, true, rep.OnProgress)
 			rep.RenderRestartSummary(cfg, paths, stopRes, startRes)
 			if !startRes.OK {
@@ -518,7 +518,6 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 		},
 	}
 	cmdRestart.Flags().StringVar(&rsMode, "launch-mode", "", "Override launch_mode: local|tunnel|direct")
-	cmdRestart.Flags().StringVar(&rsSSHBackend, "ssh-backend", "", "Override ssh.backend: auto|openssh|gossh")
 	cmdRestart.Flags().BoolVar(&rsNoProbe, "no-probe", false, "Skip network stability probe")
 	cmdRestart.Flags().IntVar(&rsHubPort, "hub-port", 0, "Override hub_port")
 	cmdRestart.Flags().IntVar(&rsProxyPort, "proxy-port", 0, "Override proxy_port")
@@ -541,13 +540,9 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 			stateStale := st != nil && (!running || st.DaemonPID != pid)
 
 			agyPIDAlive := false
-			sshPIDAlive := false
 			if st != nil {
 				if st.AgyPID > 0 {
 					agyPIDAlive = procutil.PIDStillRunningForStop(st.AgyPID, st.AgyPIDCTime)
-				}
-				if st.SSHPID > 0 {
-					sshPIDAlive = procutil.PIDStillRunningForStop(st.SSHPID, st.SSHPIDCTime)
 				}
 			}
 
@@ -559,6 +554,12 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 			proxyPortUp := cfg.ProxyEnabled() && service.IsPortOpen(cfg.ProxyHost, cfg.ProxyPort)
 			recentLogs, recentErrLogs := service.ReadDiagnosticLogs(paths)
 
+			if recentLogs == nil {
+				recentLogs = []string{}
+			}
+			if recentErrLogs == nil {
+				recentErrLogs = []string{}
+			}
 			info := map[string]any{
 				"running":           running,
 				"daemon_pid":        pid,
@@ -578,7 +579,6 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 				"state":             st,
 				"state_stale":       stateStale,
 				"agy_pid_alive":     agyPIDAlive,
-				"ssh_pid_alive":     sshPIDAlive,
 				"recent_logs":       recentLogs,
 				"recent_err_logs":   recentErrLogs,
 			}
@@ -600,23 +600,40 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 				stateLabel = "stopped (WARN: instance lock still held)"
 			}
 			fmt.Printf("Daemon:    %s\n", stateLabel)
-			fmt.Printf("Mode:      %s (profile=%s, platform=%s/%s)\n", cfg.LaunchMode, paths.ProfileID, runtime.GOOS, runtime.GOARCH)
+			hubMode := cfg.Hub.Mode
+			if hubMode == "" {
+				hubMode = "default"
+			}
+			sandbox := cfg.Hub.Sandbox || cfg.Hub.PermissionMode == "sandbox"
+			fmt.Printf("Mode:      %s (profile=%s, platform=%s/%s, hub_mode=%s, perm=%s, sandbox=%v)\n",
+				cfg.LaunchMode, paths.ProfileID, runtime.GOOS, runtime.GOARCH, hubMode, cfg.Hub.PermissionMode, sandbox)
 			fmt.Printf("Hub:       http://%s/ (port_open=%v", config.FormatHostPort(cfg.HubHost, cfg.HubPort), hubPortUp)
 			if st != nil && running {
-				fmt.Printf(", pid=%d, state=%s, session_ready=%v", st.AgyPID, st.AgyState, st.SessionReady)
+				fmt.Printf(", pid=%d, state=%s, restarts=%d, bootstrap_ready=%v, session_ready=%v",
+					st.AgyPID, st.AgyState, st.AgyRestarts, st.BootstrapReady, st.SessionReady)
 				if st.AgyServerVersion != "" {
 					fmt.Printf(", v%s", st.AgyServerVersion)
 				}
 			}
 			fmt.Println(")")
-			if stateStale && (agyPIDAlive || sshPIDAlive) {
-				fmt.Printf("Orphan Warn: stale state detected with live child process(es): agy_pid=%d(alive=%v), ssh_pid=%d(alive=%v)\n",
-					st.AgyPID, agyPIDAlive, st.SSHPID, sshPIDAlive)
+			if st != nil && running {
+				probeErr := ""
+				if st.Probe.LastError != "" {
+					probeErr = fmt.Sprintf(", last_error=%q", config.RedactSecrets(st.Probe.LastError))
+				}
+				fmt.Printf("Net Probe: state=%s, streak=%d/%d, attempts=%d%s\n",
+					st.Probe.State, st.Probe.Streak, st.Probe.Required, st.Probe.Attempts, probeErr)
+			} else {
+				fmt.Printf("Net Probe: enabled=%v, required=%d\n", cfg.NetworkProbe.Enabled, cfg.NetworkProbe.ConsecutiveSuccesses)
+			}
+			if stateStale && agyPIDAlive {
+				fmt.Printf("Orphan Warn: stale state detected with live child process: agy_pid=%d(alive=%v)\n",
+					st.AgyPID, agyPIDAlive)
 			}
 			if cfg.ProxyEnabled() {
 				fmt.Printf("Proxy:     http://%s/ (port_open=%v)\n", config.FormatHostPort(cfg.ProxyHost, cfg.ProxyPort), proxyPortUp)
 			}
-			if cfg.PublicURL != "" {
+			if cfg.TunnelEnabled() && cfg.PublicURL != "" {
 				fmt.Printf("Public:    %s\n", config.RedactSecrets(cfg.PublicURL))
 			}
 			if cfg.TunnelEnabled() {
@@ -625,12 +642,18 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 					keyOrigin = "explicit"
 				}
 				if st != nil && running {
-					fmt.Printf("Tunnel:    %s -> %s:%d (state=%s, reconnects=%d)\n", st.SSHBackend, cfg.SSH.Host, cfg.SSH.RemotePort, st.SSHState, st.SSHReconnects)
+					fmt.Printf("Tunnel:    gossh -> %s:%d (state=%s, reconnects=%d)\n", cfg.SSH.Host, cfg.SSH.RemotePort, st.SSHState, st.SSHReconnects)
+				} else {
+					fmt.Printf("Tunnel:    gossh -> %s:%d (state=stopped, reconnects=0)\n", cfg.SSH.Host, cfg.SSH.RemotePort)
 				}
 				fmt.Printf("SSH Key:   %s (%s, ready=%v)\n", paths.SSHKeyPath, keyOrigin, keyReady)
 			}
+			syncEnabled := cfg.Sync.Enabled && cfg.Sync.IntervalSecs > 0
 			if st != nil && running {
-				fmt.Printf("Sync:      loaded=%d, stale=%d, err=%q\n", st.SyncLoaded, st.SyncStaleCount, st.SyncLastError)
+				fmt.Printf("Sync:      enabled=%v, interval=%.1fs, loaded=%d, stale=%d, err=%q\n",
+					syncEnabled, cfg.Sync.IntervalSecs, st.SyncLoaded, st.SyncStaleCount, st.SyncLastError)
+			} else {
+				fmt.Printf("Sync:      enabled=%v, interval=%.1fs\n", syncEnabled, cfg.Sync.IntervalSecs)
 			}
 			fmt.Printf("Autostart: %v", autoEnabled)
 			if autoTarget != "" {
@@ -639,6 +662,12 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 			fmt.Println()
 			fmt.Printf("Config:    %s (exists=%v, key_ready=%v)\n", paths.ConfigFile, configExists, keyReady)
 			fmt.Printf("Log:       %s\n", paths.LogFile)
+			if len(recentLogs) > 0 {
+				fmt.Println("Recent Log:")
+				for _, ln := range recentLogs {
+					fmt.Printf("  %s\n", ln)
+				}
+			}
 			if !running && len(recentErrLogs) > 0 {
 				fmt.Println("Recent Err:")
 				for _, ln := range recentErrLogs {
@@ -665,14 +694,14 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 	cmdLog.Flags().BoolVarP(&logFollow, "follow", "f", false, "Follow log output in real time")
 
 	// ---- register / unregister ----
-	var regMode, regSSHBackend string
+	var regMode string
 	var regNoProbe bool
 	cmdRegister := &cobra.Command{
 		Use:   "register",
 		Short: "Register OS autostart (Windows HKCU Run / macOS LaunchAgent / Linux systemd user)",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ov.LaunchMode = regMode
-			ov.SSHBackend = regSSHBackend
+			ov.NoProbe = regNoProbe
 			_, paths, err := loadCfg(true)
 			if err != nil {
 				return err
@@ -681,7 +710,7 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			rArgs := buildRunArgs(paths, regMode, regSSHBackend, regNoProbe, 0, 0, "")
+			rArgs := buildRunArgs(paths, regMode, regNoProbe, 0, 0, "")
 			target, err := service.RegisterAutostart(paths, exe, rArgs)
 			if err != nil {
 				return err
@@ -691,7 +720,6 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 		},
 	}
 	cmdRegister.Flags().StringVar(&regMode, "launch-mode", "", "Override launch_mode: local|tunnel|direct")
-	cmdRegister.Flags().StringVar(&regSSHBackend, "ssh-backend", "", "Override ssh.backend: auto|openssh|gossh")
 	cmdRegister.Flags().BoolVar(&regNoProbe, "no-probe", false, "Skip network stability probe")
 
 	cmdUnregister := &cobra.Command{
@@ -753,7 +781,7 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 					} else {
 						rep := NewReporter(upJSON, upJSON)
 						_ = service.StopDaemon(paths, 12*time.Second, rep.OnProgress)
-						rArgs := buildRunArgs(paths, "", "", false, 0, 0, "")
+						rArgs := buildRunArgs(paths, "", false, 0, 0, "")
 						sres := service.StartDaemon(cfg, paths, rArgs, true, rep.OnProgress)
 						if sres.OK {
 							restarted = true
@@ -782,8 +810,12 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 				if restartErr != "" {
 					out["restart_error"] = restartErr
 				}
-				b, _ := json.MarshalIndent(out, "", "  ")
-				fmt.Println(string(b))
+				var jsBuf bytes.Buffer
+				enc := json.NewEncoder(&jsBuf)
+				enc.SetEscapeHTML(false)
+				enc.SetIndent("", "  ")
+				_ = enc.Encode(out)
+				fmt.Print(jsBuf.String())
 				if restartErr != "" {
 					return fmt.Errorf("%s", restartErr)
 				}
@@ -845,51 +877,171 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 	return root
 }
 
+func buildDaemonRunArgs(ov config.Overrides, debugFlag bool, paths *config.ResolvedPaths, launchMode string, noProbe bool, hubPort, proxyPort int, proxyHost string) []string {
+	args := []string{"run", "--daemon"}
+	// Only pass --config when explicitly requested or the config file already exists on disk;
+	// otherwise starting/registering before `agy-hub init` would trigger strict missing-explicit-config failure.
+	explicitCfg := strings.TrimSpace(ov.ConfigFile) != "" || strings.TrimSpace(os.Getenv("AGY_HUB_CONFIG")) != ""
+	if explicitCfg {
+		args = append(args, "--config", paths.ConfigFile)
+	} else if st, err := os.Stat(paths.ConfigFile); err == nil && !st.IsDir() {
+		args = append(args, "--config", paths.ConfigFile)
+	}
+	if strings.TrimSpace(ov.HomeDir) != "" || strings.TrimSpace(os.Getenv("AGY_HUB_HOME")) != "" {
+		args = append(args, "--home", paths.HomeDir)
+	}
+	if strings.TrimSpace(ov.LogFile) != "" || strings.TrimSpace(os.Getenv("AGY_HUB_LOG_FILE")) != "" {
+		args = append(args, "--log-file", paths.LogFile)
+	}
+	if effLogLevel := strings.TrimSpace(ov.LogLevel); effLogLevel != "" {
+		args = append(args, "--log-level", effLogLevel)
+	} else if envLogLevel := strings.TrimSpace(os.Getenv("AGY_HUB_LOG_LEVEL")); envLogLevel != "" {
+		args = append(args, "--log-level", envLogLevel)
+	} else if debugFlag {
+		args = append(args, "--debug")
+	}
+	if strings.TrimSpace(ov.RunDir) != "" || strings.TrimSpace(os.Getenv("AGY_HUB_RUN_DIR")) != "" {
+		args = append(args, "--run-dir", paths.RunDir)
+	}
+	if strings.TrimSpace(ov.CacheDir) != "" || strings.TrimSpace(os.Getenv("AGY_HUB_CACHE_DIR")) != "" {
+		args = append(args, "--cache-dir", paths.CacheDir)
+	}
+	effAgyBin := strings.TrimSpace(ov.AgyBin)
+	if effAgyBin == "" {
+		effAgyBin = strings.TrimSpace(os.Getenv("AGY_HUB_BIN"))
+	}
+	if effAgyBin != "" {
+		p := config.ExpandPath(effAgyBin, "")
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+		args = append(args, "--agy-bin", p)
+	}
+	if launchMode != "" {
+		args = append(args, "--launch-mode", launchMode)
+	}
+	if noProbe {
+		args = append(args, "--no-probe")
+	}
+	if hubPort > 0 {
+		args = append(args, "--hub-port", fmt.Sprintf("%d", hubPort))
+	}
+	if proxyPort > 0 {
+		args = append(args, "--proxy-port", fmt.Sprintf("%d", proxyPort))
+	}
+	if proxyHost != "" {
+		args = append(args, "--proxy-host", proxyHost)
+	}
+	return args
+}
+
 func tailLogFile(path string, lines int, follow bool) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return tailLogFileTo(ctx, path, lines, follow, os.Stdout)
+}
+
+func tailLogFileTo(ctx context.Context, path string, lines int, follow bool, out io.Writer) error {
 	if lines <= 0 {
 		lines = 50
 	}
-	if _, err := os.Stat(path); err != nil {
+	lfi, err := os.Lstat(path)
+	if err != nil {
 		return fmt.Errorf("log file not found: %s", path)
+	}
+	if lfi.Mode()&os.ModeSymlink != 0 || !lfi.Mode().IsRegular() {
+		return fmt.Errorf("refusing to follow symlink or non-regular log file: %s", path)
 	}
 	tail := service.ReadTailLines(path, lines, 256*1024)
 	for _, ln := range tail {
-		fmt.Println(ln)
+		fmt.Fprintln(out, ln)
 	}
 	if !follow {
 		return nil
 	}
-	f, err := os.Open(path)
+	f, err := service.OpenReadOnlyShareDelete(path)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() {
+		if f != nil {
+			_ = f.Close()
+		}
+	}()
+	curFI, _ := f.Stat()
 	offset, _ := f.Seek(0, io.SeekEnd)
 	reader := bufio.NewReader(f)
+	var partial strings.Builder
+	const maxPartialBytes = 64 * 1024
+	flushPartial := func() {
+		if partial.Len() > 0 {
+			fmt.Fprint(out, config.RedactSecrets(partial.String()))
+			partial.Reset()
+		}
+	}
 	for {
-		line, err := reader.ReadString('\n')
+		line, rerr := reader.ReadString('\n')
 		if len(line) > 0 {
 			offset += int64(len(line))
-			fmt.Print(config.RedactSecrets(line))
-			continue
-		}
-		if err != nil && err != io.EOF {
-			return err
-		}
-		// Handle log rotation / truncation
-		if st, serr := os.Stat(path); serr == nil && st.Size() < offset {
-			_ = f.Close()
-			f, err = os.Open(path)
-			if err != nil {
-				time.Sleep(250 * time.Millisecond)
+			partial.WriteString(line)
+			if strings.HasSuffix(line, "\n") || partial.Len() >= maxPartialBytes {
+				flushPartial()
 				continue
 			}
-			offset = 0
-			reader = bufio.NewReader(f)
-			continue
 		}
-		time.Sleep(200 * time.Millisecond)
+		if rerr != nil && rerr != io.EOF {
+			return rerr
+		}
+		select {
+		case <-ctx.Done():
+			flushPartial()
+			return nil
+		default:
+		}
+		// Detect rotation via os.SameFile (rename-based rotation like lumberjack) OR truncation (size < offset).
+		if st, serr := os.Lstat(path); serr == nil && st.Mode()&os.ModeSymlink == 0 && st.Mode().IsRegular() {
+			rotated := (curFI != nil && !os.SameFile(curFI, st)) || st.Size() < offset
+			if rotated {
+				if nf, oerr := service.OpenReadOnlyShareDelete(path); oerr == nil {
+					// Drain any final lines appended to the rotated old file before switching handles.
+					for {
+						tailLine, terr := reader.ReadString('\n')
+						if len(tailLine) > 0 {
+							partial.WriteString(tailLine)
+							if strings.HasSuffix(tailLine, "\n") || partial.Len() >= maxPartialBytes {
+								flushPartial()
+							}
+						}
+						if terr != nil {
+							break
+						}
+					}
+					flushPartial()
+					_ = f.Close()
+					f = nf
+					curFI, _ = f.Stat()
+					offset = 0
+					reader = bufio.NewReader(f)
+					continue
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			flushPartial()
+			return nil
+		case <-time.After(200 * time.Millisecond):
+		}
 	}
+}
+
+func emitActionJSONError(action string, err error) {
+	b, _ := json.MarshalIndent(map[string]any{
+		"action": action,
+		"ok":     false,
+		"error":  err.Error(),
+	}, "", "  ")
+	fmt.Println(string(b))
 }
 
 // Keep strings imported cleanly if needed

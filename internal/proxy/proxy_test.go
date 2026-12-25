@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -821,8 +823,13 @@ func TestUpstreamStaticCacheDiskEvictionAndUnpackBackfill(t *testing.T) {
 	if upHits.Load() != 0 {
 		t.Fatalf("expected 0 upstream hits when disk cache hit, got %d", upHits.Load())
 	}
-	if ent := srv.jsCache.Get("/main.js?v=disk1"); ent == nil || string(ent.raw) != string(jsRaw) {
-		t.Fatalf("expected disk hit to backfill in-memory jsCache LRU")
+	if ent := srv.jsCache.Get("v9.9|/main.js?v=disk1"); ent == nil || string(ent.raw) != string(jsRaw) {
+		t.Fatalf("expected disk hit to backfill version-scoped in-memory jsCache LRU")
+	}
+	// Changing HubVersionProvider must NOT collide with old version's in-memory jsCache entry.
+	srv.hooks.HubVersionProvider = func() string { return "v10.0" }
+	if ent := srv.jsCache.Get("v10.0|/main.js?v=disk1"); ent != nil {
+		t.Fatalf("expected different hub version to isolate in-memory jsCache key")
 	}
 }
 
@@ -1349,5 +1356,740 @@ func TestBranchESVGForcesNoSniffAndWaitingPageStaticAssetReturnsJSON(t *testing.
 	pr, _ := wp["probe"].(map[string]any)
 	if pr["elapsed_secs"] != 4.2 {
 		t.Fatalf("expected probe.elapsed_secs=4.2, got %#v", pr)
+	}
+}
+
+func TestBuiltinEndpointsReferrerPolicyAndGzip(t *testing.T) {
+	srv, _, _ := newTestProxyServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+	})
+	// Large SyncStatus response (>= 512 bytes) to trigger gzip compression.
+	bigCIDs := map[string]int{}
+	for i := 0; i < 40; i++ {
+		bigCIDs[fmt.Sprintf("conv-%02d-11111111-2222-3333-4444-555555555555", i)] = i + 1
+	}
+	srv.hooks.SyncStatusProvider = func(cid string) map[string]any {
+		return map[string]any{
+			"stale_count": 40,
+			"stale_cids":  bigCIDs,
+		}
+	}
+	// Large ReadinessProvider LastError/State or probe to ensure health > 512B when needed,
+	// plus standard health check for Referrer-Policy.
+	bigMsg := strings.Repeat("probe-detail-", 60)
+	srv.hooks.ReadinessProvider = func() (string, probe.Status) {
+		return "waiting_network", probe.Status{State: "probing_" + bigMsg, Streak: 1, Required: 3}
+	}
+
+	// 1. writePlain sets Referrer-Policy: no-referrer (e.g. 403 Forbidden Host).
+	reqPlain := httptest.NewRequest(http.MethodGet, "/__agy_health", nil)
+	reqPlain.Host = "evil.attacker.com"
+	recPlain := httptest.NewRecorder()
+	srv.ServeHTTP(recPlain, reqPlain)
+	if recPlain.Code != 403 || recPlain.Header().Get("Referrer-Policy") != "no-referrer" {
+		t.Fatalf("expected 403 + Referrer-Policy: no-referrer on writePlain, got %d rp=%q", recPlain.Code, recPlain.Header().Get("Referrer-Policy"))
+	}
+
+	// 2. handleHealth GET + HEAD with Accept-Encoding: gzip (when >= GzipMinBytes).
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		req := httptest.NewRequest(method, "http://127.0.0.1:4401/__agy_health", nil)
+		req.Host = "127.0.0.1:4401"
+		req.Header.Set("Accept-Encoding", "gzip")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != 503 {
+			t.Fatalf("%s /__agy_health code=%d", method, rec.Code)
+		}
+		if rec.Header().Get("Referrer-Policy") != "no-referrer" {
+			t.Fatalf("%s /__agy_health missing Referrer-Policy: no-referrer", method)
+		}
+		if rec.Header().Get("Content-Encoding") != "gzip" || !strings.Contains(strings.ToLower(rec.Header().Get("Vary")), "accept-encoding") {
+			t.Fatalf("%s /__agy_health expected gzip + Vary, got ce=%q vary=%q", method, rec.Header().Get("Content-Encoding"), rec.Header().Get("Vary"))
+		}
+		if method == http.MethodHead {
+			if rec.Body.Len() != 0 {
+				t.Fatalf("HEAD /__agy_health must not emit body")
+			}
+		} else {
+			plain := gunzipBytes(t, rec.Body.Bytes())
+			if !strings.Contains(string(plain), "hub_state") {
+				t.Fatalf("unexpected gunzipped health JSON: %s", string(plain))
+			}
+		}
+	}
+
+	// 3. handleSyncStatus GET + HEAD with Accept-Encoding: gzip + Referrer-Policy.
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		req := httptest.NewRequest(method, "http://127.0.0.1:4401/__agy_sync_status", nil)
+		req.Host = "127.0.0.1:4401"
+		req.Header.Set("x-codeium-csrf-token", "test-session-token-123456")
+		req.Header.Set("Accept-Encoding", "gzip")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("%s /__agy_sync_status code=%d", method, rec.Code)
+		}
+		if rec.Header().Get("Referrer-Policy") != "no-referrer" {
+			t.Fatalf("%s /__agy_sync_status missing Referrer-Policy", method)
+		}
+		if rec.Header().Get("Content-Encoding") != "gzip" || !strings.Contains(strings.ToLower(rec.Header().Get("Vary")), "accept-encoding") {
+			t.Fatalf("%s /__agy_sync_status expected gzip + Vary, got ce=%q vary=%q", method, rec.Header().Get("Content-Encoding"), rec.Header().Get("Vary"))
+		}
+		if method == http.MethodHead {
+			if rec.Body.Len() != 0 {
+				t.Fatalf("HEAD /__agy_sync_status must not emit body")
+			}
+		} else {
+			plain := gunzipBytes(t, rec.Body.Bytes())
+			if !strings.Contains(string(plain), "stale_cids") {
+				t.Fatalf("unexpected gunzipped sync_status JSON: %s", string(plain))
+			}
+		}
+	}
+
+	// 4. handleProjects Referrer-Policy + gzip.
+	projDir := t.TempDir()
+	srv.paths.ProjectsDir = projDir
+	for i := 0; i < 15; i++ {
+		p := fmt.Sprintf(`{"id":"p-%02d","name":"proj-%02d","uri":"file:///opt/work/proj-%02d-long-name"}`, i, i, i)
+		_ = os.WriteFile(filepath.Join(projDir, fmt.Sprintf("p-%02d.json", i)), []byte(p), 0o600)
+	}
+	reqP := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4401/__agy_projects", nil)
+	reqP.Host = "127.0.0.1:4401"
+	reqP.Header.Set("x-codeium-csrf-token", "test-session-token-123456")
+	reqP.Header.Set("Accept-Encoding", "gzip")
+	recP := httptest.NewRecorder()
+	srv.ServeHTTP(recP, reqP)
+	if recP.Code != 200 || recP.Header().Get("Referrer-Policy") != "no-referrer" || recP.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("unexpected /__agy_projects headers: code=%d rp=%q ce=%q", recP.Code, recP.Header().Get("Referrer-Policy"), recP.Header().Get("Content-Encoding"))
+	}
+	_ = gunzipBytes(t, recP.Body.Bytes())
+}
+
+func TestCaseInsensitiveViewportFitCover(t *testing.T) {
+	rawHTML := `<!doctype html><html><head><META NAME="VIEWPORT" CONTENT="width=device-width, VIEWPORT-FIT = COVER"><script>var s="viewport-fit=cover";window.__APP_CONFIG__={"csrfToken":null};</script></head><body>ok</body></html>`
+	out := string(PatchIndexHTML([]byte(rawHTML), "sess-1", "deadbeef1234"))
+	if strings.Contains(strings.ToLower(out), "viewport-fit=cover") && !strings.Contains(out, `var s="viewport-fit=cover"`) {
+		t.Fatalf("unexpected viewport-fit=cover outside script: %s", out)
+	}
+	if strings.Contains(out, "VIEWPORT-FIT") || !strings.Contains(out, "viewport-fit=auto") {
+		t.Fatalf("expected case-insensitive viewport-fit=cover replacement to viewport-fit=auto, got: %s", out)
+	}
+	if !strings.Contains(out, `var s="viewport-fit=cover"`) {
+		t.Fatalf("script literal must not be altered: %s", out)
+	}
+}
+
+func TestAbsoluteFormRequestURIHostCrossCheck(t *testing.T) {
+	srv, _, _ := newTestProxyServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+	})
+
+	cases := []struct {
+		name     string
+		target   string
+		host     string
+		wantCode int
+	}{
+		{"mismatched host", "http://evil.attacker.com/__agy_health", "127.0.0.1:4401", 403},
+		{"mismatched port", "http://127.0.0.1:9999/__agy_health", "127.0.0.1:4401", 403},
+		{"implicit 80 vs explicit 4401", "http://127.0.0.1/__agy_health", "127.0.0.1:4401", 403},
+		{"explicit non-default vs empty reqPort", "http://127.0.0.1:9999/__agy_health", "127.0.0.1", 403},
+		{"exact match", "http://127.0.0.1:4401/__agy_health", "127.0.0.1:4401", 200},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tc.target, nil)
+			req.Host = tc.host
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != tc.wantCode {
+				t.Fatalf("%s: got %d, want %d (body=%q)", tc.name, rec.Code, tc.wantCode, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestExternalProxyDiskMimeRevalidationAndUpstreamGzipDecompression(t *testing.T) {
+	cacheDir := t.TempDir()
+	ext := NewExternalAssetProxy(cacheDir, nil)
+
+	var upHits atomic.Int32
+	ext.httpClientFn = func(remoteURL string) (*http.Client, error) {
+		return &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				upHits.Add(1)
+				switch req.URL.Path {
+				case "/poison.png":
+					return &http.Response{
+						StatusCode: 200,
+						Header:     http.Header{"Content-Type": []string{"image/png"}},
+						Body:       io.NopCloser(bytes.NewReader([]byte("FRESH_PNG"))),
+					}, nil
+				case "/gzipped.css":
+					css := []byte(`body { background: url("https://www.gstatic.com/antigravity/a.png"); }`)
+					return &http.Response{
+						StatusCode: 200,
+						Header: http.Header{
+							"Content-Type":     []string{"text/css"},
+							"Content-Encoding": []string{"gzip"},
+						},
+						Body: io.NopCloser(bytes.NewReader(gzipBytes(css))),
+					}, nil
+				case "/gzipbomb.css":
+					bomb := gzipBytes(bytes.Repeat([]byte("A"), MaxExternalAssetBytes+1024))
+					return &http.Response{
+						StatusCode: 200,
+						Header: http.Header{
+							"Content-Type":     []string{"text/css"},
+							"Content-Encoding": []string{"gzip"},
+						},
+						Body: io.NopCloser(bytes.NewReader(bomb)),
+					}, nil
+				}
+				return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader(""))}, nil
+			}),
+		}, nil
+	}
+
+	// 1. Poisoned disk cache meta.json ("ct": "text/html") must be rejected as invalid MIME and re-fetched.
+	poisonURL := "https://www.gstatic.com/poison.png"
+	key := ext.cacheKey(poisonURL)
+	ext.putDisk(key, "text/html", []byte("<script>alert(1)</script>"))
+	it, err := ext.Fetch("www.gstatic.com", poisonURL)
+	if err != nil {
+		t.Fatalf("Fetch after poisoned disk cache failed: %v", err)
+	}
+	if upHits.Load() != 1 || it.ct != "image/png" || string(it.body) != "FRESH_PNG" {
+		t.Fatalf("expected poisoned disk cache to be ignored and re-fetched; hits=%d ct=%q body=%q", upHits.Load(), it.ct, string(it.body))
+	}
+
+	// 2. Upstream response with Content-Encoding: gzip must be decompressed before sub-asset rewrite & caching.
+	gzURL := "https://www.gstatic.com/gzipped.css"
+	itGZ, err := ext.Fetch("www.gstatic.com", gzURL)
+	if err != nil {
+		t.Fatalf("Fetch gzipped external CSS failed: %v", err)
+	}
+	if bytes.HasPrefix(itGZ.body, []byte{0x1f, 0x8b}) {
+		t.Fatalf("external asset body must be stored decompressed, not raw gzip")
+	}
+	if !strings.Contains(string(itGZ.body), "/__agy_ext_raw/www.gstatic.com/antigravity/a.png") {
+		t.Fatalf("sub-asset URL rewrite did not run on decompressed CSS: %s", string(itGZ.body))
+	}
+
+	// 3. Decompressed gzip bomb exceeding MaxExternalAssetBytes returns ErrExtTooLarge.
+	if _, err := ext.Fetch("www.gstatic.com", "https://www.gstatic.com/gzipbomb.css"); !errors.Is(err, ErrExtTooLarge) {
+		t.Fatalf("expected ErrExtTooLarge for external gzip bomb, got %v", err)
+	}
+}
+
+func TestUpstreamDiskPathQueryVFallbackAndMainJSZeroPatchWarnOnce(t *testing.T) {
+	baseDir := t.TempDir()
+	cache := NewUpstreamStaticCache(4, 32*1024*1024, baseDir)
+
+	// When ver == "", ?v=<val> yields v_<val> directory; no ?v= yields default.
+	p1 := cache.DiskPath("", "/main.js?v=1.2.3")
+	if !strings.Contains(p1, filepath.Join("upstream", "v_1.2.3", PatchRev+"__")) {
+		t.Fatalf("expected v_1.2.3 bucket when ver is empty, got %s", p1)
+	}
+	pDef := cache.DiskPath("", "/main.js")
+	if !strings.Contains(pDef, filepath.Join("upstream", "default", PatchRev+"__")) {
+		t.Fatalf("expected default bucket when both ver and ?v= are empty, got %s", pDef)
+	}
+
+	// Saving v_2 removes obsolete v_1 directory automatically.
+	cache.SaveDiskGZ("", "/main.js?v=1", gzipBytes([]byte("console.log(1)")))
+	cache.SaveDiskGZ("", "/main.js?v=2", gzipBytes([]byte("console.log(2)")))
+	if _, err := os.Stat(filepath.Join(baseDir, "upstream", "v_1")); !os.IsNotExist(err) {
+		t.Fatalf("expected obsolete v_1 directory to be removed on v_2 save")
+	}
+	if _, err := os.Stat(filepath.Join(baseDir, "upstream", "v_2")); err != nil {
+		t.Fatalf("expected v_2 directory to exist: %v", err)
+	}
+
+	// 0-patch warning on /main.js logged once per key.
+	srv, _, _ := newTestProxyServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+		_, _ = w.Write([]byte(`console.log("no google patterns here");`))
+	})
+	var logBuf bytes.Buffer
+	oldLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { slog.SetDefault(oldLogger) })
+
+	for i := 0; i < 2; i++ {
+		srv.jsCache = NewUpstreamStaticCache(4, 32*1024*1024, "") // clear cache to force re-patch on 2nd call
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4401/main.js?v=nopatch", nil)
+		req.Host = "127.0.0.1:4401"
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("expected 200 on /main.js, got %d", rec.Code)
+		}
+	}
+	warnCount := strings.Count(logBuf.String(), "main.js matched 0 patch patterns")
+	if warnCount != 1 {
+		t.Fatalf("expected exactly 1 warning for same key, got %d; logs=%s", warnCount, logBuf.String())
+	}
+}
+
+func TestExternalProxyContentEncodingAndDiskValidation(t *testing.T) {
+	cacheDir := t.TempDir()
+	ext := NewExternalAssetProxy(cacheDir, nil)
+
+	var hits atomic.Int32
+	ext.httpClientFn = func(remoteURL string) (*http.Client, error) {
+		return &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				hits.Add(1)
+				switch req.URL.Path {
+				case "/xgzip.css":
+					css := []byte(`body { background: url("https://www.gstatic.com/antigravity/b.png"); }`)
+					return &http.Response{
+						StatusCode: 200,
+						Header: http.Header{
+							"Content-Type":     []string{"text/css"},
+							"Content-Encoding": []string{"X-Gzip"},
+						},
+						Body: io.NopCloser(bytes.NewReader(gzipBytes(css))),
+					}, nil
+				case "/brotli.css":
+					return &http.Response{
+						StatusCode: 200,
+						Header: http.Header{
+							"Content-Type":     []string{"text/css"},
+							"Content-Encoding": []string{"br"},
+						},
+						Body: io.NopCloser(bytes.NewReader([]byte{0x0b, 0x00, 0x80, 0x61})),
+					}, nil
+				case "/oversized.png":
+					return &http.Response{
+						StatusCode: 200,
+						Header:     http.Header{"Content-Type": []string{"image/png"}},
+						Body:       io.NopCloser(bytes.NewReader([]byte("FRESH_AFTER_OVERSIZE"))),
+					}, nil
+				case "/dir.png":
+					return &http.Response{
+						StatusCode: 200,
+						Header:     http.Header{"Content-Type": []string{"image/png"}},
+						Body:       io.NopCloser(bytes.NewReader([]byte("FRESH_AFTER_DIR"))),
+					}, nil
+				case "/symlink.png":
+					return &http.Response{
+						StatusCode: 200,
+						Header:     http.Header{"Content-Type": []string{"image/png"}},
+						Body:       io.NopCloser(bytes.NewReader([]byte("FRESH_AFTER_SYMLINK"))),
+					}, nil
+				}
+				return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader(""))}, nil
+			}),
+		}, nil
+	}
+
+	// 1. Content-Encoding: X-Gzip is decompressed and rewritten before caching.
+	itXGZ, err := ext.Fetch("www.gstatic.com", "https://www.gstatic.com/xgzip.css")
+	if err != nil {
+		t.Fatalf("Fetch x-gzip external CSS failed: %v", err)
+	}
+	if !strings.Contains(string(itXGZ.body), "/__agy_ext_raw/www.gstatic.com/antigravity/b.png") {
+		t.Fatalf("expected decompressed and rewritten CSS for x-gzip, got: %s", string(itXGZ.body))
+	}
+
+	// 2. Content-Encoding: br is rejected and never cached.
+	brURL := "https://www.gstatic.com/brotli.css"
+	if _, err := ext.Fetch("www.gstatic.com", brURL); err == nil {
+		t.Fatal("expected error for unsupported Content-Encoding: br")
+	}
+	brKey := ext.cacheKey(brURL)
+	if ext.getMem(brKey) != nil {
+		t.Fatal("rejected br asset must not be stored in memory cache")
+	}
+	if _, err := os.Stat(filepath.Join(ext.diskDir, brKey+".bin")); !os.IsNotExist(err) {
+		t.Fatal("rejected br asset must not be stored in disk cache")
+	}
+
+	// 3. Oversized corrupt .bin file on disk is rejected by getDisk and re-fetched.
+	overURL := "https://www.gstatic.com/oversized.png"
+	overKey := ext.cacheKey(overURL)
+	ext.putDisk(overKey, "image/png", []byte("seed"))
+	overBin := filepath.Join(ext.diskDir, overKey+".bin")
+	if err := os.Truncate(overBin, MaxExternalAssetBytes+1); err != nil {
+		t.Fatalf("truncate oversized bin failed: %v", err)
+	}
+	itOver, err := ext.Fetch("www.gstatic.com", overURL)
+	if err != nil {
+		t.Fatalf("Fetch after oversized disk cache failed: %v", err)
+	}
+	if string(itOver.body) != "FRESH_AFTER_OVERSIZE" {
+		t.Fatalf("expected re-fetch after oversized disk bin, got %q", string(itOver.body))
+	}
+
+	// 4. Non-regular directory at .bin path is rejected by getDisk.
+	dirURL := "https://www.gstatic.com/dir.png"
+	dirKey := ext.cacheKey(dirURL)
+	ext.putDisk(dirKey, "image/png", []byte("seed"))
+	dirBin := filepath.Join(ext.diskDir, dirKey+".bin")
+	_ = os.Remove(dirBin)
+	if err := os.Mkdir(dirBin, 0o700); err != nil {
+		t.Fatalf("mkdir dirBin failed: %v", err)
+	}
+	// getDisk returns nil and Fetch re-fetches (note putDisk rename over dir may fail on Windows, Fetch still returns fresh item).
+	itDir, err := ext.Fetch("www.gstatic.com", dirURL)
+	if err != nil {
+		t.Fatalf("Fetch after dir .bin failed: %v", err)
+	}
+	if string(itDir.body) != "FRESH_AFTER_DIR" {
+		t.Fatalf("expected re-fetch when .bin is directory, got %q", string(itDir.body))
+	}
+
+	// 5. Symlink at .bin path is rejected by getDisk.
+	t.Run("SymlinkBinRejected", func(t *testing.T) {
+		symTarget := filepath.Join(t.TempDir(), "secret.txt")
+		if err := os.WriteFile(symTarget, []byte("SECRET_DATA"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		symURL := "https://www.gstatic.com/symlink.png"
+		symKey := ext.cacheKey(symURL)
+		ext.putDisk(symKey, "image/png", []byte("seed"))
+		symBin := filepath.Join(ext.diskDir, symKey+".bin")
+		_ = os.Remove(symBin)
+		if err := os.Symlink(symTarget, symBin); err != nil {
+			t.Skipf("symlinks unavailable in this environment: %v", err)
+		}
+		itSym, err := ext.Fetch("www.gstatic.com", symURL)
+		if err != nil {
+			t.Fatalf("Fetch after symlink .bin failed: %v", err)
+		}
+		if string(itSym.body) != "FRESH_AFTER_SYMLINK" {
+			t.Fatalf("expected symlink .bin to be rejected and re-fetched, got %q", string(itSym.body))
+		}
+	})
+}
+
+func TestNoopAndBlockedTelemetryReferrerPolicy(t *testing.T) {
+	srv, _, _ := newTestProxyServer(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("unexpected upstream call for %s", r.URL.Path)
+	})
+
+	for _, tc := range []struct {
+		name     string
+		method   string
+		path     string
+		wantCode int
+	}{
+		{"noop", http.MethodGet, "/__agy_assets/noop", http.StatusNoContent},
+		{"noop_sub", http.MethodGet, "/__agy_assets/noop/sub.js", http.StatusNoContent},
+		{"blocked_record_error", http.MethodPost, "/exa.seat_management_pb.SeatManagementService/RecordError", http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, "http://127.0.0.1:4401"+tc.path, nil)
+			req.Host = "127.0.0.1:4401"
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != tc.wantCode {
+				t.Fatalf("%s: got status %d, want %d", tc.name, rec.Code, tc.wantCode)
+			}
+			if got := rec.Header().Get("Referrer-Policy"); got != "no-referrer" {
+				t.Fatalf("%s: expected Referrer-Policy: no-referrer, got %q", tc.name, got)
+			}
+		})
+	}
+}
+
+func TestProxyRealTCPKeepAliveSSEDisconnectAndFastStop(t *testing.T) {
+	sseCanceled := make(chan struct{}, 2)
+	sseStarted := make(chan struct{}, 2)
+	wsStarted := make(chan struct{}, 1)
+
+	upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ping":
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("pong"))
+		case "/sse":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("data: hello\n\n"))
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			select {
+			case sseStarted <- struct{}{}:
+			default:
+			}
+			<-r.Context().Done()
+			select {
+			case sseCanceled <- struct{}{}:
+			default:
+			}
+		case "/ws":
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				return
+			}
+			conn, rw, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: dummy\r\n\r\n")
+			_ = rw.Flush()
+			select {
+			case wsStarted <- struct{}{}:
+			default:
+			}
+			buf := make([]byte, 64)
+			_, _ = conn.Read(buf)
+		}
+	}))
+	defer upSrv.Close()
+
+	u, _ := url.Parse(upSrv.URL)
+	upPort, _ := strconv.Atoi(u.Port())
+
+	cfg := config.Default()
+	cfg.HubHost = "127.0.0.1"
+	cfg.HubPort = upPort
+	cfg.ProxyHost = "127.0.0.1"
+	cfg.ProxyPort = 0 // ephemeral port
+	paths := &config.ResolvedPaths{AssetsCacheDir: t.TempDir()}
+	auth := NewAuthStore(cfg.HubHost, cfg.HubPort)
+	auth.SetSessionForTest("sess-real-tcp")
+
+	srv := NewServer(cfg, paths, auth, Hooks{})
+	if err := srv.Start(); err != nil {
+		t.Fatalf("proxy Start failed: %v", err)
+	}
+	proxyAddr := srv.ln.Addr().String()
+
+	// 1. Single TCP connection Keep-Alive across multiple requests (built-in + upstream).
+	conn, err := net.DialTimeout("tcp", proxyAddr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy failed: %v", err)
+	}
+	br := bufio.NewReader(conn)
+	for i, path := range []string{"/__agy_assets/empty.css", "/ping", "/__agy_assets/noop"} {
+		_, err := fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: keep-alive\r\n\r\n", path, proxyAddr)
+		if err != nil {
+			t.Fatalf("req %d write failed: %v", i, err)
+		}
+		resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+		if err != nil {
+			t.Fatalf("req %d read failed: %v", i, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != 200 && resp.StatusCode != 204 {
+			t.Fatalf("req %d (%s) unexpected status %d", i, path, resp.StatusCode)
+		}
+	}
+	_ = conn.Close()
+
+	// 2. SSE client disconnect promptly cancels upstream stream (<2s).
+	sseConn, err := net.DialTimeout("tcp", proxyAddr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fmt.Fprintf(sseConn, "GET /sse HTTP/1.1\r\nHost: %s\r\n\r\n", proxyAddr)
+	select {
+	case <-sseStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SSE upstream did not start")
+	}
+	_ = sseConn.Close()
+	select {
+	case <-sseCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("closing SSE client did not cancel upstream stream promptly")
+	}
+
+	// 3. Active SSE + active hijacked WebSocket must NOT stall Server.Stop(ctx).
+	sseConn2, err := net.DialTimeout("tcp", proxyAddr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sseConn2.Close()
+	_, _ = fmt.Fprintf(sseConn2, "GET /sse HTTP/1.1\r\nHost: %s\r\n\r\n", proxyAddr)
+	select {
+	case <-sseStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second SSE upstream did not start")
+	}
+
+	wsConn, err := net.DialTimeout("tcp", proxyAddr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wsConn.Close()
+	_, _ = fmt.Fprintf(wsConn, "GET /ws HTTP/1.1\r\nHost: %s\r\nOrigin: http://%s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", proxyAddr, proxyAddr)
+	wsBR := bufio.NewReader(wsConn)
+	wsResp, err := http.ReadResponse(wsBR, &http.Request{Method: http.MethodGet})
+	if err != nil || wsResp.StatusCode != 101 {
+		t.Fatalf("WS handshake failed: err=%v resp=%v", err, wsResp)
+	}
+	select {
+	case <-wsStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("WS upstream did not start")
+	}
+
+	t0 := time.Now()
+	stopCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	srv.Stop(stopCtx)
+	if elapsed := time.Since(t0); elapsed > 1500*time.Millisecond {
+		t.Fatalf("Server.Stop blocked too long with active SSE + WS (%v)", elapsed)
+	}
+	// Verify hijacked WS client observes closure immediately.
+	_ = wsConn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	buf := make([]byte, 16)
+	if n, rerr := wsConn.Read(buf); rerr == nil || n > 0 {
+		t.Fatalf("expected hijacked WS connection to be closed by Server.Stop, got n=%d err=%v", n, rerr)
+	}
+}
+
+func TestProxyProtocolHardeningDoubleSlash405AllowWSNon101AndDeflate(t *testing.T) {
+	// 1. Double-slash path rejected 400 + 405 responses carry Allow: POST.
+	srv, _, auth := newTestProxyServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/deflate-html":
+			var zbuf bytes.Buffer
+			zw := zlib.NewWriter(&zbuf)
+			_, _ = zw.Write([]byte(`<!doctype html><html><head></head><body><script>window.__APP_CONFIG__={"csrfToken":"old"};</script></body></html>`))
+			_ = zw.Close()
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Content-Encoding", "deflate")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(zbuf.Bytes())
+		case "/ws-204":
+			w.WriteHeader(http.StatusNoContent)
+		case "/delayed-html":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<!doctype html><html><head></head><body><script>window.__APP_CONFIG__={"csrfToken":"old"};</script></body></html>`))
+		}
+	})
+
+	reqDS := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4401//evil.com/path", nil)
+	reqDS.Host = "127.0.0.1:4401"
+	recDS := httptest.NewRecorder()
+	srv.ServeHTTP(recDS, reqDS)
+	if recDS.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for // path, got %d", recDS.Code)
+	}
+
+	for _, ep := range []string{"/__agy_health/refresh", "/__agy_hub/refresh", "/__agy_takeover/inspect", "/__agy_takeover/execute"} {
+		req405 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4401"+ep, nil)
+		req405.Host = "127.0.0.1:4401"
+		rec405 := httptest.NewRecorder()
+		srv.ServeHTTP(rec405, req405)
+		if rec405.Code != http.StatusMethodNotAllowed || rec405.Header().Get("Allow") != "POST" {
+			t.Fatalf("%s: expected 405 with Allow: POST, got code=%d Allow=%q", ep, rec405.Code, rec405.Header().Get("Allow"))
+		}
+	}
+
+	// 2. Upstream deflate HTML is decoded and patched with CSRF + strict CSP.
+	reqDef := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4401/deflate-html", nil)
+	reqDef.Host = "127.0.0.1:4401"
+	recDef := httptest.NewRecorder()
+	srv.ServeHTTP(recDef, reqDef)
+	if recDef.Code != 200 || !strings.Contains(recDef.Body.String(), "test-session-token") {
+		t.Fatalf("expected deflate HTML to be decoded and patched with session token, got code=%d body=%q", recDef.Code, recDef.Body.String())
+	}
+
+	// 3. rewriteUpstreamLocation preserves non-#t= fragments and percent-encoded paths while blocking tab/backslash open redirects.
+	if got := rewriteUpstreamLocation("http://127.0.0.1:4400/c/123?x=1#section-2", 4400); got != "/c/123?x=1#section-2" {
+		t.Fatalf("expected non-#t= fragment to be preserved, got %q", got)
+	}
+	if got := rewriteUpstreamLocation("http://127.0.0.1:4400/files/a%2Fb%3Fc%23d?x=1", 4400); got != "/files/a%2Fb%3Fc%23d?x=1" {
+		t.Fatalf("expected percent-encoded path chars to be preserved, got %q", got)
+	}
+	if got := rewriteUpstreamLocation("/\t/evil.com/phish", 4400); got != "/evil.com/phish" {
+		t.Fatalf("expected tab-obfuscated protocol-relative redirect to be collapsed, got %q", got)
+	}
+	if got := rewriteUpstreamLocation("http://127.0.0.1:4400/c/123#t=secret", 4400); got != "/c/123" {
+		t.Fatalf("expected #t= fragment to be stripped, got %q", got)
+	}
+
+	// 4. HTML without <head> stops before <body> so head scripts are never injected inside <body>.
+	noHeadHTML := []byte(`<!doctype html><html><body><meta charset="utf-8"><div id="app">ok</div></body></html>`)
+	patchedNoHead := string(PatchIndexHTML(noHeadHTML, "tok", "abc123456789", "2.43.0"))
+	bodyIdx := strings.Index(patchedNoHead, "<body>")
+	guardIdx := strings.Index(patchedNoHead, "/__agy_assets/privacy_guard.js")
+	if bodyIdx < 0 || guardIdx < 0 || guardIdx > bodyIdx {
+		t.Fatalf("expected guard script to be injected before <body> when <head> is missing, got: %s", patchedNoHead)
+	}
+
+	// 5. 503 waiting page includes viewport-fit=auto and sanitized X-Agy-Hub-State.
+	_, waitBody := BuildWaitingResponse(true, "waiting_network", probe.Status{Streak: 1, Required: 3}, "127.0.0.1", "4401")
+	if !strings.Contains(string(waitBody), "viewport-fit=auto") || !strings.Contains(string(waitBody), "1/3") {
+		t.Fatalf("expected waiting page to include viewport-fit=auto and 1/3 checks, got: %s", string(waitBody))
+	}
+	if got := SanitizeHubStateHeader("soft_restarting\r\nX-Inject: 1"); got != "soft_restartingX-Inject1" {
+		t.Fatalf("unexpected sanitized hub state: %q", got)
+	}
+
+	// 6. Branch C 1.0s short wait catches async sessionToken arrival even when state is already "running".
+	auth.Clear()
+	srv.hooks.ReadinessProvider = func() (string, probe.Status) {
+		return "running", probe.Status{State: "ready", Streak: 3, Required: 3}
+	}
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		auth.SetSessionForTest("late-arrived-sess")
+	}()
+	reqWait := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4401/delayed-html", nil)
+	reqWait.Host = "127.0.0.1:4401"
+	recWait := httptest.NewRecorder()
+	srv.ServeHTTP(recWait, reqWait)
+	if recWait.Code != 200 || !strings.Contains(recWait.Body.String(), "late-arrived-sess") {
+		t.Fatalf("expected 1s short wait to succeed when session arrives during running state, got code=%d body=%q", recWait.Code, recWait.Body.String())
+	}
+
+	// 7. WS non-101 204 response must NOT include Content-Length header.
+	srv.cfg.ProxyPort = 0
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		c, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		srv.Stop(c)
+	}()
+	addr := srv.ln.Addr().String()
+	wsC, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wsC.Close()
+	_, _ = fmt.Fprintf(wsC, "GET /ws-204 HTTP/1.1\r\nHost: %s\r\nOrigin: http://%s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", addr, addr)
+	rawResp, err := io.ReadAll(io.LimitReader(wsC, 4096))
+	if err != nil {
+		t.Fatal(err)
+	}
+	respStr := string(rawResp)
+	if !strings.HasPrefix(respStr, "HTTP/1.1 204") {
+		t.Fatalf("expected 204 from non-101 WS response, got:\n%s", respStr)
+	}
+	if strings.Contains(strings.ToLower(respStr), "content-length:") {
+		t.Fatalf("204 non-101 WS response must NOT contain Content-Length header:\n%s", respStr)
+	}
+}
+
+func TestExternalProxyLegacyMimeFieldFallback(t *testing.T) {
+	dir := t.TempDir()
+	ext := NewExternalAssetProxy(dir, nil)
+	_ = os.MkdirAll(ext.diskDir, 0o700)
+	remoteURL := "https://www.gstatic.com/legacy/icon.png"
+	key := ext.cacheKey(remoteURL)
+	if err := os.WriteFile(filepath.Join(ext.diskDir, key+".json"), []byte(`{"url":"`+remoteURL+`","mime":"image/png"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ext.diskDir, key+".bin"), []byte("PNGDATA"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	it := ext.getDisk(key, "www.gstatic.com", remoteURL)
+	if it == nil || it.ct != "image/png" || string(it.body) != "PNGDATA" {
+		t.Fatalf("expected getDisk to accept legacy Python meta.json with 'mime' field, got %+v", it)
 	}
 }

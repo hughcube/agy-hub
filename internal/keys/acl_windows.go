@@ -4,6 +4,8 @@ package keys
 
 import (
 	"fmt"
+	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"strings"
@@ -37,6 +39,55 @@ func isUnsafeLink(path string, rejectHardlink bool) bool {
 	return false
 }
 
+const maxPrivateKeyBytes = 64 * 1024
+
+func readRegularPrivateKeyNoFollow(keyPath string) ([]byte, error) {
+	p16, err := windows.UTF16PtrFromString(keyPath)
+	if err != nil {
+		return nil, err
+	}
+	h, err := windows.CreateFile(
+		p16,
+		windows.GENERIC_READ,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		_ = windows.CloseHandle(h)
+		return nil, err
+	}
+	if info.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) != 0 {
+		_ = windows.CloseHandle(h)
+		return nil, fmt.Errorf("refusing to read symlink/reparse/directory private key: %s", keyPath)
+	}
+	if info.NumberOfLinks > 1 {
+		_ = windows.CloseHandle(h)
+		return nil, fmt.Errorf("refusing to read hardlinked private key: %s", keyPath)
+	}
+	size := (uint64(info.FileSizeHigh) << 32) | uint64(info.FileSizeLow)
+	if size > maxPrivateKeyBytes {
+		_ = windows.CloseHandle(h)
+		return nil, fmt.Errorf("private key file too large (%d bytes): %s", size, keyPath)
+	}
+	f := os.NewFile(uintptr(h), keyPath)
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxPrivateKeyBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxPrivateKeyBytes {
+		return nil, fmt.Errorf("private key file exceeds max size: %s", keyPath)
+	}
+	return data, nil
+}
+
 func currentWindowsSID() string {
 	tok := windows.GetCurrentProcessToken()
 	u, err := tok.GetTokenUser()
@@ -68,10 +119,18 @@ func lockKeyACLWindows(keyPath string, allowReset bool) error {
 		icacls := resolveWinSystemExe(`System32\icacls.exe`, "icacls")
 		r1 := exec.Command(icacls, keyPath, "/L", "/reset")
 		r1.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
-		r2 := exec.Command(icacls, keyPath, "/L", "/inheritance:r", "/grant:r", principal+":(R,W,D)")
-		r2.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
-		if r1.Run() == nil && r2.Run() == nil {
-			return nil
+		if out1, err1 := r1.CombinedOutput(); err1 != nil {
+			slog.Warn("icacls /reset failed; falling back to PowerShell SetAccessControl",
+				"path", keyPath, "error", err1, "output", strings.TrimSpace(string(out1)))
+		} else {
+			r2 := exec.Command(icacls, keyPath, "/L", "/inheritance:r", "/grant:r", principal+":(R,W,D)")
+			r2.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
+			if out2, err2 := r2.CombinedOutput(); err2 != nil {
+				slog.Warn("icacls /grant failed; falling back to PowerShell SetAccessControl",
+					"path", keyPath, "error", err2, "output", strings.TrimSpace(string(out2)))
+			} else {
+				return nil
+			}
 		}
 	}
 

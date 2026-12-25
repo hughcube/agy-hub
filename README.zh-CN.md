@@ -10,7 +10,7 @@
 
 ## 核心特性
 
-- **零依赖单二进制（`CGO_ENABLED=0`）**：开箱即用的跨平台静态可执行文件（Linux / macOS / Windows，`amd64` / `arm64`），内置纯 Go SQLite（`modernc.org/sqlite`）、成熟开源静态压缩器（`tdewolff/minify/v2`）、纯 Go ED25519 密钥生成与内置 SSH 后端（`golang.org/x/crypto/ssh`）及内嵌前端资源。
+- **零依赖单二进制（`CGO_ENABLED=0`）**：开箱即用的跨平台静态可执行文件（Linux / macOS / Windows，`amd64` / `arm64`），内置纯 Go SQLite（`modernc.org/sqlite`）、成熟开源静态压缩器（`tdewolff/minify/v2`）、纯 Go ED25519 密钥生成与内置纯 Go SSH 反向隧道（`golang.org/x/crypto/ssh`，无需外部 OpenSSH 依赖）及内嵌前端资源。
 - **零 Google 直连三层防线**：严格 CSP、遥测响应头剥离、遥测 RPC 静默拦截、`/main.js` & `/prism_bundle.js` 补丁、防 SSRF 的 `/__agy_ext_raw/` 本地资源代理与分域名精确 MIME 白名单。
 - **低延迟双向压缩**：`TCP_NODELAY`、HTTP/1.1 Keep-Alive 连接池、`gzip-9` 静态预压缩缓存、分块响应有界探测与无损流式回退、WebSocket `permessage-deflate` 透传、防 Gzip Bomb 上行请求透明解压。
 - **外部 CLI 会话同步与 Fail-Closed 网页接管**：只读 SQLite 增量预热外部 CLI 对话，以及基于 OS 锁属主校验 + 进程血缘过滤 + 两阶段一次性令牌 + PID 创建时间指纹的网页端安全接管。

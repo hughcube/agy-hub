@@ -20,7 +20,10 @@ import (
 func runPS(args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "ps", args...).Output()
+	cmd := exec.CommandContext(ctx, "ps", args...)
+	// Force UTF-8 locale so Darwin BSD ps does not escape non-ASCII UTF-8 bytes via strvis.
+	cmd.Env = append(os.Environ(), "LC_ALL=en_US.UTF-8", "LC_CTYPE=UTF-8")
+	out, err := cmd.Output()
 	if err != nil {
 		return "", err
 	}
@@ -92,7 +95,7 @@ func GetPIDCreateTime(pid int) string {
 		return ""
 	}
 	if runtime.GOOS == "darwin" {
-		out, err := runPS("-o", "lstart=", "-p", strconv.Itoa(pid))
+		out, err := runPS("-ww", "-o", "lstart=", "-p", strconv.Itoa(pid))
 		if err != nil {
 			return ""
 		}
@@ -132,11 +135,12 @@ func GetProcessIdentity(pid int) *ProcessIdentity {
 			CreateTime: ctime,
 		}
 	}
-	commOut, err := runPS("-p", strconv.Itoa(pid), "-o", "comm=")
+	// Pass -ww so BSD/Darwin ps does not truncate args=/comm= at 79 columns when stdout is not a TTY.
+	commOut, err := runPS("-ww", "-p", strconv.Itoa(pid), "-o", "comm=")
 	if err != nil {
 		return nil
 	}
-	argsOut, err := runPS("-p", strconv.Itoa(pid), "-o", "args=")
+	argsOut, err := runPS("-ww", "-p", strconv.Itoa(pid), "-o", "args=")
 	if err != nil {
 		return nil
 	}

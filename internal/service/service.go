@@ -49,9 +49,6 @@ type DaemonState struct {
 	AuthUpdatedAt    float64      `json:"auth_updated_at"`
 	Probe            probe.Status `json:"probe"`
 	SSHEnabled       bool         `json:"ssh_enabled"`
-	SSHBackend       string       `json:"ssh_backend"`
-	SSHPID           int          `json:"ssh_pid"`
-	SSHPIDCTime      string       `json:"ssh_pid_ctime"`
 	SSHState         string       `json:"ssh_state"`
 	SSHReconnects    int          `json:"ssh_reconnects"`
 	SyncLoaded       int          `json:"sync_loaded"`
@@ -64,7 +61,6 @@ type DaemonState struct {
 type RestartRequest struct {
 	RequestedAt float64 `json:"requested_at"`
 	LaunchMode  string  `json:"launch_mode,omitempty"`
-	SSHBackend  string  `json:"ssh_backend,omitempty"`
 	NoProbe     *bool   `json:"no_probe,omitempty"`
 	HubPort     int     `json:"hub_port,omitempty"`
 	ProxyPort   int     `json:"proxy_port,omitempty"`
@@ -122,7 +118,27 @@ func (w *redactingWriter) Write(p []byte) (int, error) {
 	return len(p), err
 }
 
+var (
+	checkPIDAlive     = procutil.IsPIDAlive
+	readPIDCreateTime = procutil.GetPIDCreateTime
+)
+
+func isDarwinSystemRootLink(path string) bool {
+	if runtime.GOOS != "darwin" {
+		return false
+	}
+	clean := filepath.Clean(path)
+	if clean != "/tmp" && clean != "/var" {
+		return false
+	}
+	resolved, err := filepath.EvalSymlinks(clean)
+	return err == nil && resolved == "/private"+clean
+}
+
 func isSymlink(path string) bool {
+	if isDarwinSystemRootLink(path) {
+		return false
+	}
 	fi, err := os.Lstat(path)
 	return err == nil && fi.Mode()&os.ModeSymlink != 0
 }
@@ -148,6 +164,20 @@ func openAppendNoSymlink(path string) (*os.File, error) {
 	return openAppendNoFollow(path)
 }
 
+// AppendErrLogLine safely appends a redacted line to errLogFile without following symlinks or reparse points.
+func AppendErrLogLine(errLogFile, line string) {
+	if strings.TrimSpace(errLogFile) == "" {
+		return
+	}
+	f, err := openAppendNoSymlink(errLogFile)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	msg := config.RedactSecrets(strings.TrimRight(line, "\r\n")) + "\n"
+	_, _ = io.WriteString(f, msg)
+}
+
 func rotateErrFileIfNeeded(path string) {
 	const maxSize = 5 * 1024 * 1024
 	const keepBytes = 256 * 1024
@@ -155,7 +185,7 @@ func rotateErrFileIfNeeded(path string) {
 	if err != nil || fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() || fi.Size() <= maxSize {
 		return
 	}
-	f, err := os.Open(path)
+	f, err := OpenReadOnlyShareDelete(path)
 	if err != nil {
 		return
 	}
@@ -165,7 +195,7 @@ func rotateErrFileIfNeeded(path string) {
 	if err != nil {
 		return
 	}
-	if idx := bytes.IndexByte(tail, '\n'); idx >= 0 && idx+1 < len(tail) {
+	if idx := bytes.IndexByte(tail, '\n'); idx >= 0 {
 		tail = tail[idx+1:]
 	}
 	for len(tail) > 0 && !utf8.RuneStart(tail[0]) {
@@ -180,6 +210,9 @@ func WritePIDFile(paths *config.ResolvedPaths, pid int) error {
 	}
 	if err := os.MkdirAll(paths.RunDir, 0o700); err != nil {
 		return err
+	}
+	if runtime.GOOS != "windows" && !isSymlink(paths.RunDir) {
+		_ = os.Chmod(paths.RunDir, 0o700)
 	}
 	ctime := procutil.GetPIDCreateTime(pid)
 	content := fmt.Sprintf("%d\n%s\n", pid, ctime)
@@ -214,7 +247,12 @@ func GetRunningPID(paths *config.ResolvedPaths) (int, string) {
 	if pid <= 0 {
 		return 0, ""
 	}
-	if !procutil.PIDMatchesCreateTime(pid, ctime) {
+	if !checkPIDAlive(pid) {
+		removeIfNotSymlink(paths.PIDFile)
+		return 0, ""
+	}
+	actualCtime := readPIDCreateTime(pid)
+	if actualCtime != "" && ctime != "" && actualCtime != ctime {
 		removeIfNotSymlink(paths.PIDFile)
 		return 0, ""
 	}
@@ -226,13 +264,20 @@ func WriteState(paths *config.ResolvedPaths, st *DaemonState) {
 		return
 	}
 	if err := os.MkdirAll(paths.RunDir, 0o700); err != nil {
+		slog.Warn("failed to create state dir", "error", err)
 		return
+	}
+	if runtime.GOOS != "windows" && !isSymlink(paths.RunDir) {
+		_ = os.Chmod(paths.RunDir, 0o700)
 	}
 	b, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
+		slog.Warn("failed to marshal daemon state", "error", err)
 		return
 	}
-	_ = atomicWrite(paths.StateFile, append(b, '\n'), 0o600)
+	if err := atomicWrite(paths.StateFile, append(b, '\n'), 0o600); err != nil {
+		slog.Warn("failed to write daemon state", "error", err)
+	}
 }
 
 func ReadState(paths *config.ResolvedPaths) *DaemonState {
@@ -278,22 +323,34 @@ func atomicWrite(path string, data []byte, mode os.FileMode) error {
 	if runtime.GOOS != "windows" {
 		_ = os.Chmod(tmpName, mode)
 	}
-	if err := os.Rename(tmpName, path); err != nil {
-		_ = os.Remove(tmpName)
-		return err
+	maxAttempts := 1
+	if runtime.GOOS == "windows" {
+		// Retry transient sharing violations from concurrent state/log readers on Windows.
+		maxAttempts = 6
 	}
-	return nil
+	var renameErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if renameErr = os.Rename(tmpName, path); renameErr == nil {
+			return nil
+		}
+		if attempt+1 < maxAttempts {
+			time.Sleep(40 * time.Millisecond)
+		}
+	}
+	_ = os.Remove(tmpName)
+	return renameErr
 }
 
 // IsInsideDaemonTree detects if the current CLI command is executing inside the managed daemon or `agy --hub` subtree.
 func IsInsideDaemonTree(paths *config.ResolvedPaths) bool {
 	var targets []int
-	if dpid, _ := GetRunningPID(paths); dpid > 0 {
+	dpid, _ := GetRunningPID(paths)
+	if dpid > 0 {
 		targets = append(targets, dpid)
-	}
-	if st := ReadState(paths); st != nil && st.AgyPID > 0 {
-		if procutil.PIDMatchesCreateTime(st.AgyPID, st.AgyPIDCTime) {
-			targets = append(targets, st.AgyPID)
+		if st := ReadState(paths); st != nil && st.DaemonPID == dpid && st.AgyPID > 0 {
+			if procutil.PIDMatchesCreateTime(st.AgyPID, st.AgyPIDCTime) {
+				targets = append(targets, st.AgyPID)
+			}
 		}
 	}
 	if len(targets) == 0 {
@@ -369,6 +426,9 @@ func StartDaemon(cfg *config.Config, paths *config.ResolvedPaths, runArgs []stri
 	if err := os.MkdirAll(paths.RunDir, 0o700); err != nil {
 		return &StartResult{OK: false, Error: err.Error(), Elapsed: time.Since(t0).Seconds()}
 	}
+	if runtime.GOOS != "windows" && !isSymlink(paths.RunDir) {
+		_ = os.Chmod(paths.RunDir, 0o700)
+	}
 
 	// Serialize concurrent start attempts via .start.lock
 	startLockPath := filepath.Join(paths.RunDir, ".start.lock")
@@ -420,7 +480,7 @@ func StartDaemon(cfg *config.Config, paths *config.ResolvedPaths, runArgs []stri
 	confirmedPID := 0
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if rpid, _ := GetRunningPID(paths); rpid > 0 && IsLockHeld(paths.LockFile) {
+		if rpid, _ := GetRunningPID(paths); rpid == pid || (rpid > 0 && IsLockHeld(paths.LockFile)) {
 			confirmedPID = rpid
 			break
 		}
@@ -439,6 +499,16 @@ func StartDaemon(cfg *config.Config, paths *config.ResolvedPaths, runArgs []stri
 	}
 
 	return waitHubReady(cfg, paths, confirmedPID, t0, emit)
+}
+
+// WaitHubReady polls daemon state and local ports until Hub/proxy/tunnel are ready, emitting progress events.
+func WaitHubReady(cfg *config.Config, paths *config.ResolvedPaths, daemonPID int, onProgress ProgressCallback) *StartResult {
+	emit := func(stage string, data map[string]any) {
+		if onProgress != nil {
+			onProgress(ProgressEvent{Stage: stage, Data: data})
+		}
+	}
+	return waitHubReady(cfg, paths, daemonPID, time.Now(), emit)
 }
 
 func waitHubReady(cfg *config.Config, paths *config.ResolvedPaths, daemonPID int, t0 time.Time, emit func(string, map[string]any)) *StartResult {
@@ -463,27 +533,39 @@ func waitHubReady(cfg *config.Config, paths *config.ResolvedPaths, daemonPID int
 		if st != nil && st.DaemonPID == daemonPID {
 			if cfg.NetworkProbe.Enabled && !probeDoneEmitted {
 				if st.Probe.State == "ready" || st.Probe.State == "disabled" {
-					emit("probe_passed", map[string]any{
+					data := map[string]any{
 						"streak":             st.Probe.Streak,
 						"required":           st.Probe.Required,
-						"latency_ms":         st.Probe.LastLatencyMs,
+						"attempts":           st.Probe.Attempts,
+						"elapsed_secs":       st.Probe.ElapsedSecs,
 						"proceed_on_timeout": false,
-					})
+					}
+					if st.Probe.LastLatencyMs != nil {
+						data["latency_ms"] = *st.Probe.LastLatencyMs
+					}
+					emit("probe_passed", data)
 					probeDoneEmitted = true
 				} else if st.Probe.State == "timeout" && cfg.NetworkProbe.OnTimeout == "proceed" {
-					emit("probe_passed", map[string]any{
+					data := map[string]any{
 						"streak":             st.Probe.Streak,
 						"required":           st.Probe.Required,
+						"attempts":           st.Probe.Attempts,
+						"elapsed_secs":       st.Probe.ElapsedSecs,
 						"proceed_on_timeout": true,
-					})
+					}
+					if st.Probe.LastLatencyMs != nil {
+						data["latency_ms"] = *st.Probe.LastLatencyMs
+					}
+					emit("probe_passed", data)
 					probeDoneEmitted = true
 				} else if st.Probe.Attempts > lastProbeAttempts {
 					lastProbeAttempts = st.Probe.Attempts
 					emit("probe_progress", map[string]any{
-						"streak":     st.Probe.Streak,
-						"required":   st.Probe.Required,
-						"attempts":   st.Probe.Attempts,
-						"last_error": st.Probe.LastError,
+						"streak":       st.Probe.Streak,
+						"required":     st.Probe.Required,
+						"attempts":     st.Probe.Attempts,
+						"elapsed_secs": st.Probe.ElapsedSecs,
+						"last_error":   st.Probe.LastError,
 					})
 				}
 			}
@@ -513,9 +595,9 @@ func waitHubReady(cfg *config.Config, paths *config.ResolvedPaths, daemonPID int
 						time.Sleep(150 * time.Millisecond)
 					}
 					if st.SSHState == "connected" {
-						emit("tunnel_ready", map[string]any{"backend": st.SSHBackend, "host": cfg.SSH.Host, "remote_port": cfg.SSH.RemotePort})
+						emit("tunnel_ready", map[string]any{"host": cfg.SSH.Host, "remote_port": cfg.SSH.RemotePort})
 					} else {
-						emit("tunnel_pending", map[string]any{"backend": st.SSHBackend, "state": st.SSHState})
+						emit("tunnel_pending", map[string]any{"state": st.SSHState})
 					}
 				}
 				return &StartResult{OK: true, DaemonPID: daemonPID, State: st, Elapsed: time.Since(t0).Seconds()}
@@ -572,18 +654,12 @@ func StopDaemon(paths *config.ResolvedPaths, timeout time.Duration, onProgress P
 		ctime string
 	}
 	var children []childProc
-	var knownHubPID, knownSSHPID int
+	var knownHubPID int
 	if st := ReadState(paths); st != nil && st.DaemonPID == pid {
 		if st.AgyPID > 0 {
 			knownHubPID = st.AgyPID
 			if st.AgyPIDCTime != "" {
 				children = append(children, childProc{pid: st.AgyPID, ctime: st.AgyPIDCTime})
-			}
-		}
-		if st.SSHPID > 0 {
-			knownSSHPID = st.SSHPID
-			if st.SSHPIDCTime != "" {
-				children = append(children, childProc{pid: st.SSHPID, ctime: st.SSHPIDCTime})
 			}
 		}
 	}
@@ -598,7 +674,7 @@ func StopDaemon(paths *config.ResolvedPaths, timeout time.Duration, onProgress P
 			Error:      err.Error(),
 		}
 	}
-	emit("stop_signal_sent", map[string]any{"pid": pid, "hub_pid": knownHubPID, "ssh_pid": knownSSHPID})
+	emit("stop_signal_sent", map[string]any{"pid": pid, "hub_pid": knownHubPID})
 
 	if timeout <= 0 {
 		timeout = 12 * time.Second
@@ -673,10 +749,7 @@ func StopDaemon(paths *config.ResolvedPaths, timeout time.Duration, onProgress P
 
 // ReadTailLines reads the last maxLines lines from file (reading at most maxBytes from EOF) and redacts secrets.
 func ReadTailLines(path string, maxLines int, maxBytes int64) []string {
-	if isSymlink(path) {
-		return nil
-	}
-	f, err := os.Open(path)
+	f, err := OpenReadOnlyShareDelete(path)
 	if err != nil {
 		return nil
 	}

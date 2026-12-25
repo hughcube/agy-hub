@@ -10,7 +10,7 @@ A single-binary, cross-platform Go daemon that wraps `agy --hub` with a high-per
 
 ## Features
 
-- **Zero-Dependency Static Binary (`CGO_ENABLED=0`)**: Ships as a single self-contained executable for Linux, macOS, and Windows (`amd64` / `arm64`) with pure-Go SQLite (`modernc.org/sqlite`), mature static minification (`tdewolff/minify/v2`), built-in ED25519 keygen & pure-Go SSH fallback (`golang.org/x/crypto/ssh`), and embedded frontend assets.
+- **Zero-Dependency Static Binary (`CGO_ENABLED=0`)**: Ships as a single self-contained executable for Linux, macOS, and Windows (`amd64` / `arm64`) with pure-Go SQLite (`modernc.org/sqlite`), mature static minification (`tdewolff/minify/v2`), built-in ED25519 keygen & pure-Go SSH reverse tunnel (`golang.org/x/crypto/ssh`, zero external OpenSSH dependency), and embedded frontend assets.
 - **Zero-Google Direct Connection Defense**: Strict CSP, telemetry header stripping, telemetry RPC blocking, `/main.js` & `/prism_bundle.js` patching, and SSRF-safe `/__agy_ext_raw/` local asset caching with per-host MIME whitelists.
 - **Low-Latency Bidirectional Compression**: `TCP_NODELAY`, HTTP/1.1 Keep-Alive pooling, precompressed `gzip-9` static caches, bounded chunked compression with lossless spill-to-stream fallback, WebSocket `permessage-deflate` passthrough, and Gzip-Bomb-safe upstream request decompression.
 - **External CLI Session Sync & Fail-Closed Web Takeover**: Read-only SQLite incremental pre-warmer and 2-phase (`inspect` / `execute`) OS-lock-verified takeover of standalone CLI sessions with single-use confirmation tokens and PID creation-time pinning.

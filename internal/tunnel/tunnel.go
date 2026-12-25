@@ -1,18 +1,17 @@
 package tunnel
 
 import (
-	"bufio"
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha1"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"os"
-	"os/exec"
-	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,128 +22,34 @@ import (
 
 	"github.com/hughcube/agy-hub/internal/config"
 	"github.com/hughcube/agy-hub/internal/keys"
-	"github.com/hughcube/agy-hub/internal/procutil"
-	"github.com/hughcube/agy-hub/internal/ptyproc"
 )
 
-var (
-	sshConnectedHints = []string{
-		"remote forward success for:",
-		"allocated port",
-	}
-	sshFatalHints = []string{
-		"remote port forwarding failed",
-		"permission denied",
-		"connection refused",
-		"connection timed out",
-		"could not resolve hostname",
-		"host key verification failed",
-		"unprotected private key file",
-	}
-)
+const permanentFailureBackoff = 30 * time.Second
 
-// ResolveSSHExecutable locates the native OpenSSH client dynamically without hardcoded drive paths.
-func ResolveSSHExecutable(configured ...string) string {
-	if len(configured) > 0 && strings.TrimSpace(configured[0]) != "" {
-		p := config.ExpandPath(configured[0], "")
-		if info, err := os.Stat(p); err == nil && !info.IsDir() {
-			return p
-		}
-		if found, err := exec.LookPath(configured[0]); err == nil {
-			return found
-		}
-		return ""
-	}
-	if runtime.GOOS == "windows" {
-		// Prefer OS-native System32 OpenSSH (via SystemRoot/WINDIR env) to avoid MSYS/Git-Bash PTY quirks.
-		for _, envKey := range []string{"SystemRoot", "WINDIR"} {
-			if root := strings.TrimSpace(os.Getenv(envKey)); root != "" {
-				p := filepath.Join(root, "System32", "OpenSSH", "ssh.exe")
-				if info, err := os.Stat(p); err == nil && !info.IsDir() {
-					return p
-				}
-			}
-		}
-		if found, err := exec.LookPath("ssh.exe"); err == nil {
-			return found
-		}
-	}
-	if found, err := exec.LookPath("ssh"); err == nil {
-		return found
-	}
-	return ""
-}
-
-// SelectBackend resolves "auto" | "openssh" | "gossh".
-func SelectBackend(requested string, configuredExe ...string) (string, error) {
-	req := strings.ToLower(strings.TrimSpace(requested))
-	if req == "" || req == "auto" {
-		if ResolveSSHExecutable(configuredExe...) != "" {
-			return "openssh", nil
-		}
-		return "gossh", nil
-	}
-	switch req {
-	case "openssh":
-		if ResolveSSHExecutable(configuredExe...) == "" {
-			return "", errors.New("openssh backend requested but ssh executable was not found")
-		}
-		return "openssh", nil
-	case "gossh":
-		return "gossh", nil
-	default:
-		return "", fmt.Errorf("unsupported ssh backend %q (allowed: auto, openssh, gossh)", requested)
-	}
-}
-
-// Supervisor maintains a resilient single-port SSH reverse tunnel isolated from `agy --hub`.
+// Supervisor maintains a resilient single-port pure-Go SSH reverse tunnel isolated from `agy --hub`.
 type Supervisor struct {
 	cfg           *config.Config
 	paths         *config.ResolvedPaths
-	backend       string
 	onStateChange func()
+	sleepFn       func(context.Context, time.Duration)
 
-	mu            sync.Mutex
-	activeCmd     *exec.Cmd
-	activePID     int
-	pidCreateTime string
-	state         string
-	reconnects    int
+	mu         sync.Mutex
+	state      string
+	reconnects int
+	lastError  string
 
 	cancel context.CancelFunc
 	doneCh chan struct{}
 }
 
-func NewSupervisor(cfg *config.Config, paths *config.ResolvedPaths, backendOverride string, onStateChange func()) (*Supervisor, error) {
-	chosen := backendOverride
-	if chosen == "" {
-		chosen = cfg.SSH.Backend
-	}
-	backend, err := SelectBackend(chosen, cfg.SSH.Executable)
-	if err != nil {
-		return nil, err
-	}
+// NewSupervisor creates a pure-Go SSH reverse tunnel supervisor.
+func NewSupervisor(cfg *config.Config, paths *config.ResolvedPaths, onChange func()) *Supervisor {
 	return &Supervisor{
 		cfg:           cfg,
 		paths:         paths,
-		backend:       backend,
-		onStateChange: onStateChange,
+		onStateChange: onChange,
 		state:         "init",
-	}, nil
-}
-
-func (s *Supervisor) Backend() string { return s.backend }
-
-func (s *Supervisor) PID() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.activePID
-}
-
-func (s *Supervisor) PIDCreateTime() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.pidCreateTime
+	}
 }
 
 func (s *Supervisor) State() string {
@@ -159,6 +64,22 @@ func (s *Supervisor) Reconnects() int {
 	return s.reconnects
 }
 
+func (s *Supervisor) LastError() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastError
+}
+
+func (s *Supervisor) setLastError(msg string) {
+	redacted := ""
+	if msg != "" {
+		redacted = config.RedactSecrets(msg)
+	}
+	s.mu.Lock()
+	s.lastError = redacted
+	s.mu.Unlock()
+}
+
 func (s *Supervisor) setState(st string) {
 	s.mu.Lock()
 	changed := s.state != st
@@ -169,212 +90,26 @@ func (s *Supervisor) setState(st string) {
 	}
 }
 
-func (s *Supervisor) buildOpenSSHCmd(sshExe string) []string {
-	sc := &s.cfg.SSH
-	keyStr := filepath.ToSlash(s.paths.SSHKeyPath)
-	khStr := filepath.ToSlash(s.paths.SSHKnownHostsPath)
-	khOpt := khStr
-	if strings.ContainsAny(khStr, " \t") {
-		khOpt = `"` + khStr + `"`
+// matchHashedKnownHost checks an OpenSSH "|1|<b64-salt>|<b64-hmac>" hashed known_hosts entry.
+func matchHashedKnownHost(pattern, candidate string) bool {
+	if !strings.HasPrefix(pattern, "|1|") {
+		return false
 	}
-	nullCfg := "/dev/null"
-	if runtime.GOOS == "windows" {
-		nullCfg = "NUL"
+	parts := strings.Split(pattern[3:], "|")
+	if len(parts) != 2 {
+		return false
 	}
-	args := []string{
-		"-F", nullCfg,
-		"-N",
-		"-T",
-		"-i", keyStr,
-		"-o", "IdentitiesOnly=yes",
-		"-o", "BatchMode=yes",
-		"-o", "Compression=no",
-		"-o", "IPQoS=lowdelay",
-		"-o", "UserKnownHostsFile=" + khOpt,
-		"-o", "StrictHostKeyChecking=yes",
-		"-o", fmt.Sprintf("ServerAliveInterval=%d", sc.KeepaliveInterval),
-		"-o", fmt.Sprintf("ServerAliveCountMax=%d", sc.KeepaliveCountMax),
-		"-o", "ExitOnForwardFailure=yes",
-		"-o", "TCPKeepAlive=yes",
-		"-o", fmt.Sprintf("ConnectTimeout=%d", sc.ConnectTimeout),
-		// Windows OpenSSH only emits "remote forward success" at DEBUG1+; routine debug1 lines are downgraded to slog.Debug.
-		"-o", "LogLevel=DEBUG1",
+	salt, err := base64.StdEncoding.DecodeString(parts[0])
+	if err != nil || len(salt) == 0 {
+		return false
 	}
-	if sc.Ciphers != "" {
-		args = append(args, "-o", "Ciphers="+sc.Ciphers)
+	want, err := base64.StdEncoding.DecodeString(parts[1])
+	if err != nil || len(want) == 0 {
+		return false
 	}
-	localTarget := config.FormatHostPort(config.DialHost(s.cfg.ProxyHost), s.cfg.ProxyPort)
-	args = append(args,
-		"-R", fmt.Sprintf("127.0.0.1:%d:%s", sc.RemotePort, localTarget),
-		"-p", strconv.Itoa(sc.Port),
-		"--",
-		fmt.Sprintf("%s@%s", sc.User, sc.Host),
-	)
-	return append([]string{sshExe}, args...)
-}
-
-func (s *Supervisor) runOpenSSHOnce(ctx context.Context) (int, time.Duration) {
-	sshExe := ResolveSSHExecutable(s.cfg.SSH.Executable)
-	if sshExe == "" {
-		slog.Error("openssh executable disappeared")
-		return -1, 0
-	}
-	full := s.buildOpenSSHCmd(sshExe)
-	started := time.Now()
-	slog.Info("opening openssh reverse tunnel",
-		"target", fmt.Sprintf("%s@%s:%d", s.cfg.SSH.User, s.cfg.SSH.Host, s.cfg.SSH.Port),
-		"forward", fmt.Sprintf("R %d->%d", s.cfg.SSH.RemotePort, s.cfg.ProxyPort))
-
-	cmd := exec.Command(full[0], full[1:]...)
-	configureSSHProcAttr(cmd)
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return -1, time.Since(started)
-	}
-	if err := cmd.Start(); err != nil {
-		slog.Warn("failed to start ssh", "error", config.RedactSecrets(err.Error()))
-		return -1, time.Since(started)
-	}
-	pid := cmd.Process.Pid
-	ptyproc.AssignPIDToJob(pid)
-	ctime := procutil.GetPIDCreateTime(pid)
-
-	s.mu.Lock()
-	s.activeCmd = cmd
-	s.activePID = pid
-	s.pidCreateTime = ctime
-	s.mu.Unlock()
-	s.setState("connecting")
-
-	connectedCh := make(chan struct{}, 1)
-	fatalCh := make(chan struct{}, 1)
-	errDone := make(chan struct{})
-
-	go func() {
-		defer close(errDone)
-		sc := bufio.NewScanner(stderr)
-		sc.Buffer(make([]byte, 4096), 512*1024)
-		for sc.Scan() {
-			line := strings.TrimSpace(sc.Text())
-			if line == "" {
-				continue
-			}
-			low := strings.ToLower(line)
-			matchedConnected := false
-			for _, h := range sshConnectedHints {
-				if strings.Contains(low, h) {
-					matchedConnected = true
-					break
-				}
-			}
-			if matchedConnected {
-				select {
-				case connectedCh <- struct{}{}:
-				default:
-				}
-				slog.Info("[ssh] " + config.RedactSecrets(line))
-				continue
-			}
-			matchedFatal := false
-			for _, h := range sshFatalHints {
-				if strings.Contains(low, h) {
-					matchedFatal = true
-					break
-				}
-			}
-			if matchedFatal {
-				select {
-				case fatalCh <- struct{}{}:
-				default:
-				}
-				slog.Warn("[ssh] " + config.RedactSecrets(line))
-				continue
-			}
-			if strings.HasPrefix(low, "debug1:") || strings.HasPrefix(low, "debug2:") || strings.HasPrefix(low, "debug3:") ||
-				strings.HasPrefix(low, "authenticated to ") || strings.HasPrefix(low, "transferred: sent ") || strings.HasPrefix(low, "bytes per second:") {
-				slog.Debug("[ssh] " + config.RedactSecrets(line))
-			} else {
-				slog.Warn("[ssh] " + config.RedactSecrets(line))
-			}
-		}
-	}()
-
-	waitCh := make(chan error, 1)
-	go func() { waitCh <- cmd.Wait() }()
-
-	fallbackSecs := float64(s.cfg.SSH.ConnectTimeout) + float64(s.cfg.SSH.KeepaliveInterval*s.cfg.SSH.KeepaliveCountMax) + 2.0
-	if fallbackSecs < 20.0 {
-		fallbackSecs = 20.0
-	}
-	fallbackTimer := time.NewTimer(time.Duration(fallbackSecs * float64(time.Second)))
-	defer fallbackTimer.Stop()
-
-	confirmed := false
-	fatalSeen := false
-	rc := 0
-
-loop:
-	for {
-		select {
-		case <-ctx.Done():
-			cancelTimer := s.terminateCmd(cmd, ctime)
-			<-waitCh
-			if cancelTimer != nil {
-				cancelTimer()
-			}
-			break loop
-		case err := <-waitCh:
-			if err != nil {
-				if ee, ok := err.(*exec.ExitError); ok {
-					rc = ee.ExitCode()
-				} else {
-					rc = -1
-				}
-			}
-			break loop
-		case <-fatalCh:
-			fatalSeen = true
-		case <-connectedCh:
-			// Give fatalCh strict priority if both channels become ready simultaneously.
-			select {
-			case <-fatalCh:
-				fatalSeen = true
-			default:
-			}
-			if !confirmed && !fatalSeen {
-				confirmed = true
-				s.setState("connected")
-			}
-		case <-fallbackTimer.C:
-			select {
-			case <-fatalCh:
-				fatalSeen = true
-			default:
-			}
-			if !confirmed && !fatalSeen {
-				confirmed = true
-				s.setState("connected")
-			}
-		}
-	}
-
-	select {
-	case <-errDone:
-	case <-time.After(2 * time.Second):
-	}
-	s.mu.Lock()
-	s.activeCmd = nil
-	s.activePID = 0
-	s.pidCreateTime = ""
-	s.mu.Unlock()
-	return rc, time.Since(started)
-}
-
-func (s *Supervisor) terminateCmd(cmd *exec.Cmd, ctime string) func() {
-	if cmd == nil || cmd.Process == nil {
-		return func() {}
-	}
-	return terminateSSHProcess(cmd, ctime)
+	mac := hmac.New(sha1.New, salt)
+	_, _ = mac.Write([]byte(candidate))
+	return hmac.Equal(mac.Sum(nil), want)
 }
 
 // knownHostsAlgorithms extracts unique host key algorithms from known_hosts matching dialHost / [dialHost]:port.
@@ -389,6 +124,7 @@ func knownHostsAlgorithms(knownHostsPath, dialHost string, port int) []string {
 	}
 	bracketed := fmt.Sprintf("[%s]:%d", cleanHost, port)
 	normalized := knownhosts.Normalize(net.JoinHostPort(cleanHost, strconv.Itoa(port)))
+	candidates := []string{cleanHost, bracketed, normalized}
 
 	seen := make(map[string]bool)
 	var algos []string
@@ -413,13 +149,18 @@ func knownHostsAlgorithms(knownHostsPath, dialHost string, port int) []string {
 			break
 		}
 		rest = next
-		if marker == "@revoked" || pubKey == nil {
+		if marker == "revoked" || marker == "@revoked" || pubKey == nil {
 			continue
 		}
 		matched := false
 		for _, h := range hosts {
-			if strings.EqualFold(h, cleanHost) || strings.EqualFold(h, bracketed) || strings.EqualFold(h, normalized) {
-				matched = true
+			for _, cand := range candidates {
+				if strings.EqualFold(h, cand) || matchHashedKnownHost(h, cand) {
+					matched = true
+					break
+				}
+			}
+			if matched {
 				break
 			}
 		}
@@ -457,27 +198,46 @@ func filterSupportedGoSSHCiphers(raw string) []string {
 	return out
 }
 
-func (s *Supervisor) runGoSSHOnce(ctx context.Context) (int, time.Duration) {
+func isPermanentHandshakeError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var khErr *knownhosts.KeyError
+	if errors.As(err, &khErr) {
+		return true
+	}
+	var sae *ssh.ServerAuthError
+	if errors.As(err, &sae) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "unable to authenticate") || strings.Contains(low, "permission denied")
+}
+
+func (s *Supervisor) runGoSSHOnce(ctx context.Context) (int, time.Duration, bool) {
 	sc := &s.cfg.SSH
 	started := time.Now()
 	slog.Info("opening gossh reverse tunnel",
 		"target", fmt.Sprintf("%s@%s:%d", sc.User, sc.Host, sc.Port),
 		"forward", fmt.Sprintf("R %d->%d", sc.RemotePort, s.cfg.ProxyPort))
 
-	keyBytes, err := os.ReadFile(s.paths.SSHKeyPath)
+	keyBytes, err := keys.ReadPrivateKeySafe(s.paths.SSHKeyPath)
 	if err != nil {
-		slog.Warn("gossh read private key failed", "error", err)
-		return -1, time.Since(started)
+		s.setLastError("read private key failed: " + err.Error())
+		slog.Warn("gossh read private key failed", "error", config.RedactSecrets(err.Error()))
+		return -1, time.Since(started), true
 	}
 	signer, err := ssh.ParsePrivateKey(keyBytes)
 	if err != nil {
+		s.setLastError("parse private key failed: " + err.Error())
 		slog.Warn("gossh parse private key failed", "error", config.RedactSecrets(err.Error()))
-		return -1, time.Since(started)
+		return -1, time.Since(started), true
 	}
 	hostKeyCb, err := knownhosts.New(s.paths.SSHKnownHostsPath)
 	if err != nil {
-		slog.Warn("gossh load known_hosts failed", "error", err)
-		return -1, time.Since(started)
+		s.setLastError("load known_hosts failed: " + err.Error())
+		slog.Warn("gossh load known_hosts failed", "error", config.RedactSecrets(err.Error()))
+		return -1, time.Since(started), true
 	}
 
 	sshCfg := &ssh.ClientConfig{
@@ -501,14 +261,16 @@ func (s *Supervisor) runGoSSHOnce(ctx context.Context) (int, time.Duration) {
 	rawConn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		if ctx.Err() != nil {
-			return 0, time.Since(started)
+			return 0, time.Since(started), false
 		}
+		s.setLastError("dial failed: " + err.Error())
 		slog.Warn("gossh dial failed", "error", config.RedactSecrets(err.Error()))
-		return -1, time.Since(started)
+		return -1, time.Since(started), false
 	}
 	if tc, ok := rawConn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
+	setLowDelayQoS(rawConn)
 
 	// Abort the SSH handshake/listen immediately when ctx is canceled instead of blocking on ConnectTimeout.
 	preConnDone := make(chan struct{})
@@ -525,10 +287,12 @@ func (s *Supervisor) runGoSSHOnce(ctx context.Context) (int, time.Duration) {
 		close(preConnDone)
 		_ = rawConn.Close()
 		if ctx.Err() != nil {
-			return 0, time.Since(started)
+			return 0, time.Since(started), false
 		}
-		slog.Warn("gossh handshake failed", "error", config.RedactSecrets(err.Error()))
-		return -1, time.Since(started)
+		perm := isPermanentHandshakeError(err)
+		s.setLastError("handshake failed: " + err.Error())
+		slog.Warn("gossh handshake failed", "permanent", perm, "error", config.RedactSecrets(err.Error()))
+		return -1, time.Since(started), perm
 	}
 	client := ssh.NewClient(cconn, chans, reqs)
 	defer client.Close()
@@ -537,20 +301,26 @@ func (s *Supervisor) runGoSSHOnce(ctx context.Context) (int, time.Duration) {
 	close(preConnDone)
 	if err != nil {
 		if ctx.Err() != nil {
-			return 0, time.Since(started)
+			return 0, time.Since(started), false
 		}
-		slog.Warn("gossh remote port forward failed", "remote_port", sc.RemotePort, "error", err)
-		return -1, time.Since(started)
+		s.setLastError(fmt.Sprintf("remote port forward failed (port %d): %v", sc.RemotePort, err))
+		slog.Warn("gossh remote port forward failed", "remote_port", sc.RemotePort, "error", config.RedactSecrets(err.Error()))
+		return -1, time.Since(started), false
 	}
-	defer ln.Close()
+	defer func() {
+		// Close client before ln so ln.Close never blocks waiting for a cancel-tcpip-forward reply on a dead peer.
+		_ = client.Close()
+		_ = ln.Close()
+	}()
 
+	s.setLastError("")
 	s.setState("connected")
 	localTarget := config.FormatHostPort(config.DialHost(s.cfg.ProxyHost), s.cfg.ProxyPort)
 
 	connCtx, connCancel := context.WithCancel(ctx)
 	defer connCancel()
 
-	// Keepalive loop mirroring OpenSSH ServerAliveInterval * ServerAliveCountMax.
+	// Keepalive loop mirroring OpenSSH ServerAliveInterval * ServerAliveCountMax, reusing a single timer.
 	go func() {
 		interval := time.Duration(sc.KeepaliveInterval) * time.Second
 		if interval < time.Second {
@@ -563,6 +333,16 @@ func (s *Supervisor) runGoSSHOnce(ctx context.Context) (int, time.Duration) {
 		misses := 0
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
+
+		respTimer := time.NewTimer(interval)
+		if !respTimer.Stop() {
+			select {
+			case <-respTimer.C:
+			default:
+			}
+		}
+		defer respTimer.Stop()
+
 		for {
 			select {
 			case <-connCtx.Done():
@@ -573,16 +353,29 @@ func (s *Supervisor) runGoSSHOnce(ctx context.Context) (int, time.Duration) {
 					_, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
 					done <- err
 				}()
+				respTimer.Reset(interval)
 				select {
 				case err := <-done:
+					if !respTimer.Stop() {
+						select {
+						case <-respTimer.C:
+						default:
+						}
+					}
 					if err != nil {
 						misses++
 					} else {
 						misses = 0
 					}
-				case <-time.After(interval):
+				case <-respTimer.C:
 					misses++
 				case <-connCtx.Done():
+					if !respTimer.Stop() {
+						select {
+						case <-respTimer.C:
+						default:
+						}
+					}
 					return
 				}
 				if misses >= maxMiss {
@@ -594,13 +387,15 @@ func (s *Supervisor) runGoSSHOnce(ctx context.Context) (int, time.Duration) {
 		}
 	}()
 
-	// Close client/listener when parent ctx cancels (exits cleanly when connCtx ends to avoid goroutine leak).
+	// Close client/listener deterministically when parent ctx cancels (doneWatch is independent of ctx to avoid select race).
+	doneWatch := make(chan struct{})
+	defer close(doneWatch)
 	go func() {
 		select {
 		case <-ctx.Done():
-			_ = ln.Close()
 			_ = client.Close()
-		case <-connCtx.Done():
+			_ = ln.Close()
+		case <-doneWatch:
 		}
 	}()
 
@@ -608,10 +403,11 @@ func (s *Supervisor) runGoSSHOnce(ctx context.Context) (int, time.Duration) {
 		remConn, err := ln.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
-				return 0, time.Since(started)
+				return 0, time.Since(started), false
 			}
-			slog.Warn("gossh listener closed", "error", err)
-			return 1, time.Since(started)
+			s.setLastError("listener closed: " + err.Error())
+			slog.Warn("gossh listener closed", "error", config.RedactSecrets(err.Error()))
+			return 1, time.Since(started), false
 		}
 		go func(rc net.Conn) {
 			defer rc.Close()
@@ -644,10 +440,15 @@ func (s *Supervisor) runGoSSHOnce(ctx context.Context) (int, time.Duration) {
 	}
 }
 
-func (s *Supervisor) runLoop(ctx context.Context) {
-	defer close(s.doneCh)
+func (s *Supervisor) runLoop(ctx context.Context, doneCh chan struct{}) {
+	defer close(doneCh)
 	backoffIdx := 0
 	keyMissingLogged := false
+
+	sleep := s.sleepFn
+	if sleep == nil {
+		sleep = sleepCtx
+	}
 
 	for ctx.Err() == nil {
 		if _, err := keys.EnsureKnownHosts(s.cfg, s.paths); err != nil {
@@ -658,20 +459,15 @@ func (s *Supervisor) runLoop(ctx context.Context) {
 				slog.Error("tunnel private key unavailable or unsafe; run `agy-hub init`", "path", s.paths.SSHKeyPath, "error", err)
 				keyMissingLogged = true
 			}
+			s.setLastError(err.Error())
 			s.setState("error_no_key")
-			sleepCtx(ctx, 15*time.Second)
+			sleep(ctx, 15*time.Second)
 			continue
 		}
 		keyMissingLogged = false
 
 		s.setState("connecting")
-		var rc int
-		var uptime time.Duration
-		if s.backend == "openssh" {
-			rc, uptime = s.runOpenSSHOnce(ctx)
-		} else {
-			rc, uptime = s.runGoSSHOnce(ctx)
-		}
+		rc, uptime, permanent := s.runGoSSHOnce(ctx)
 		if ctx.Err() != nil {
 			break
 		}
@@ -683,12 +479,19 @@ func (s *Supervisor) runLoop(ctx context.Context) {
 		if uptime.Seconds() >= config.HealthyUptime {
 			backoffIdx = 0
 		}
-		delay := config.BackoffSteps[min(backoffIdx, len(config.BackoffSteps)-1)]
-		backoffIdx++
+
+		var delay time.Duration
+		if permanent {
+			delay = permanentFailureBackoff
+		} else {
+			secs := config.BackoffSteps[min(backoffIdx, len(config.BackoffSteps)-1)]
+			delay = time.Duration(secs) * time.Second
+			backoffIdx++
+		}
 		slog.Warn("tunnel disconnected; retrying",
-			"backend", s.backend, "rc", rc, "uptime", uptime.Round(time.Millisecond), "retry_in_secs", delay)
+			"rc", rc, "permanent", permanent, "uptime", uptime.Round(time.Millisecond), "retry_in", delay)
 		s.setState("reconnecting")
-		sleepCtx(ctx, time.Duration(delay)*time.Second)
+		sleep(ctx, delay)
 	}
 
 	s.setState("stopped")
@@ -710,7 +513,7 @@ func (s *Supervisor) Start(parent context.Context) {
 	s.cancel = cancel
 	s.doneCh = doneCh
 	s.mu.Unlock()
-	go s.runLoop(ctx)
+	go s.runLoop(ctx, doneCh)
 }
 
 func (s *Supervisor) Stop() {
@@ -725,17 +528,6 @@ func (s *Supervisor) Stop() {
 		select {
 		case <-doneCh:
 		case <-time.After(5 * time.Second):
-			s.mu.Lock()
-			pid := s.activePID
-			ctime := s.pidCreateTime
-			s.mu.Unlock()
-			if pid > 0 && (ctime == "" || procutil.PIDMatchesCreateTime(pid, ctime)) {
-				procutil.KillProcessTree(pid)
-			}
-			select {
-			case <-doneCh:
-			case <-time.After(2 * time.Second):
-			}
 		}
 	}
 }

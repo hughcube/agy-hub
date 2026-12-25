@@ -157,48 +157,73 @@ func IsBypassedByNoProxy(rawURL string, env map[string]string) bool {
 	return false
 }
 
+var explicitProxyEnvKeys = []string{
+	"http_proxy",
+	"https_proxy",
+	"all_proxy",
+	"socks_proxy",
+	"socks5h_proxy",
+	"socks5_proxy",
+	"socks4a_proxy",
+	"socks4_proxy",
+}
+
+func hasExplicitProxyEnv(lowered map[string]string) bool {
+	for _, k := range explicitProxyEnvKeys {
+		if _, present := lowered[k]; present {
+			return true
+		}
+	}
+	return false
+}
+
 // ResolveEffectiveProxy determines the effective proxy URL for targetURL given env.
-// If scheme_proxy is explicitly set to "", direct connection is enforced (no fallback to all_proxy).
+// If any explicit proxy env key is set (even to ""), env rules are strictly obeyed
+// without falling back to the OS system proxy.
 func ResolveEffectiveProxy(targetURL string, env map[string]string) string {
 	if IsBypassedByNoProxy(targetURL, env) {
 		return ""
 	}
-	if env == nil {
-		return ""
-	}
-	lowered := lowerEnvPreferLower(env)
-	u, err := url.Parse(targetURL)
-	if err != nil {
-		return ""
-	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme == "" {
-		scheme = "https"
-	}
-	schemeKey := scheme + "_proxy"
-	if val, present := lowered[schemeKey]; present {
-		trimmed := strings.TrimSpace(val)
-		if trimmed == "" {
+	var lowered map[string]string
+	if env != nil {
+		lowered = lowerEnvPreferLower(env)
+		u, err := url.Parse(targetURL)
+		if err != nil {
 			return ""
 		}
-		return normalizeProxyScheme(trimmed, "http")
-	}
-	if ap := strings.TrimSpace(lowered["all_proxy"]); ap != "" {
-		return normalizeProxyScheme(ap, "http")
-	}
-	for _, sk := range []string{"socks_proxy", "socks5h_proxy", "socks5_proxy", "socks4a_proxy", "socks4_proxy"} {
-		if sv := strings.TrimSpace(lowered[sk]); sv != "" {
-			def := "socks5h"
-			if strings.HasPrefix(sk, "socks4") {
-				def = "socks4a"
+		scheme := strings.ToLower(u.Scheme)
+		if scheme == "" {
+			scheme = "https"
+		}
+		schemeKey := scheme + "_proxy"
+		if val, present := lowered[schemeKey]; present {
+			trimmed := strings.TrimSpace(val)
+			if trimmed == "" {
+				return ""
 			}
-			return normalizeProxyScheme(sv, def)
+			return normalizeProxyScheme(trimmed, "http")
+		}
+		if ap := strings.TrimSpace(lowered["all_proxy"]); ap != "" {
+			return normalizeProxyScheme(ap, "http")
+		}
+		for _, sk := range []string{"socks_proxy", "socks5h_proxy", "socks5_proxy", "socks4a_proxy", "socks4_proxy"} {
+			if sv := strings.TrimSpace(lowered[sk]); sv != "" {
+				def := "socks5h"
+				if strings.HasPrefix(sk, "socks4") {
+					def = "socks4a"
+				}
+				return normalizeProxyScheme(sv, def)
+			}
+		}
+		if hasExplicitProxyEnv(lowered) {
+			return ""
 		}
 	}
-	return ""
+	return resolveSystemProxy(targetURL)
 }
 
-// BuildExternalHTTPClient creates an HTTP client strictly respecting env proxies (including native SOCKS5/SOCKS5H) with redirects disabled.
+// BuildExternalHTTPClient creates an HTTP client strictly respecting env/system proxies
+// (HTTP, HTTPS, SOCKS4, SOCKS4A, SOCKS5, SOCKS5H) with configurable redirect handling.
 func BuildExternalHTTPClient(targetURL string, env map[string]string, timeout time.Duration, allowRedirects bool) (*http.Client, string, error) {
 	effProxy := ResolveEffectiveProxy(targetURL, env)
 	dialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
@@ -214,46 +239,65 @@ func BuildExternalHTTPClient(targetURL string, env map[string]string, timeout ti
 	if effProxy != "" {
 		pu, err := url.Parse(effProxy)
 		if err != nil {
-			return nil, effProxy, fmt.Errorf("invalid proxy URL %s: %w", config.RedactSecrets(effProxy), err)
+			return nil, effProxy, fmt.Errorf("invalid proxy URL %s: %s", config.RedactSecrets(effProxy), config.RedactSecrets(err.Error()))
 		}
 		if isSOCKSProxy(effProxy) {
 			schemeLow := strings.ToLower(pu.Scheme)
 			if schemeLow == "socks4" || schemeLow == "socks4a" {
-				return nil, effProxy, fmt.Errorf("unsupported proxy scheme %q: built-in pure-Go client supports HTTP/HTTPS/SOCKS5/SOCKS5H, not SOCKS4/SOCKS4A", pu.Scheme)
-			}
-			// Normalize socks5h:// or socks:// to socks5:// for golang.org/x/net/proxy (which sends hostname to proxy).
-			puCopy := *pu
-			if schemeLow == "socks" || schemeLow == "socks5h" {
-				puCopy.Scheme = "socks5"
-			}
-			d, err := xproxy.FromURL(&puCopy, dialer)
-			if err != nil {
-				return nil, effProxy, fmt.Errorf("failed to build SOCKS dialer: %w", err)
-			}
-			tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-				if cd, ok := d.(xproxy.ContextDialer); ok {
-					return cd.DialContext(ctx, network, addr)
+				proxyHost := pu.Hostname()
+				if proxyHost == "" {
+					return nil, effProxy, fmt.Errorf("invalid SOCKS4 proxy URL %s: missing host", config.RedactSecrets(effProxy))
 				}
-				type res struct {
-					c   net.Conn
-					err error
+				proxyPort := pu.Port()
+				if proxyPort == "" {
+					proxyPort = "1080"
 				}
-				ch := make(chan res)
-				go func() {
-					c, err := d.Dial(network, addr)
-					select {
-					case ch <- res{c, err}:
-					case <-ctx.Done():
-						if c != nil {
-							_ = c.Close()
-						}
+				var userID string
+				if pu.User != nil {
+					userID = pu.User.Username()
+				}
+				sd := &socks4Dialer{
+					proxyAddr: net.JoinHostPort(proxyHost, proxyPort),
+					userID:    userID,
+					socks4a:   schemeLow == "socks4a",
+					forward:   dialer,
+				}
+				tr.DialContext = sd.DialContext
+			} else {
+				// Normalize socks5h:// or socks:// to socks5:// for golang.org/x/net/proxy (which sends hostname to proxy).
+				puCopy := *pu
+				if schemeLow == "socks" || schemeLow == "socks5h" {
+					puCopy.Scheme = "socks5"
+				}
+				d, err := xproxy.FromURL(&puCopy, dialer)
+				if err != nil {
+					return nil, effProxy, fmt.Errorf("failed to build SOCKS dialer: %w", err)
+				}
+				tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+					if cd, ok := d.(xproxy.ContextDialer); ok {
+						return cd.DialContext(ctx, network, addr)
 					}
-				}()
-				select {
-				case <-ctx.Done():
-					return nil, ctx.Err()
-				case r := <-ch:
-					return r.c, r.err
+					type res struct {
+						c   net.Conn
+						err error
+					}
+					ch := make(chan res)
+					go func() {
+						c, err := d.Dial(network, addr)
+						select {
+						case ch <- res{c, err}:
+						case <-ctx.Done():
+							if c != nil {
+								_ = c.Close()
+							}
+						}
+					}()
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case r := <-ch:
+						return r.c, r.err
+					}
 				}
 			}
 		} else {
@@ -422,6 +466,11 @@ func (p *Prober) WaitUntilStable(ctx context.Context, env map[string]string, onU
 			p.mu.Lock()
 			p.status.State = "timeout"
 			p.status.ElapsedSecs = time.Since(startMono).Seconds()
+			if p.status.LastError != "" {
+				p.status.LastError = fmt.Sprintf("exceeded max_wait_secs (%.1fs): %s", p.cfg.MaxWaitSecs, p.status.LastError)
+			} else {
+				p.status.LastError = fmt.Sprintf("exceeded max_wait_secs (%.1fs)", p.cfg.MaxWaitSecs)
+			}
 			snap = p.status
 			p.mu.Unlock()
 			if onUpdate != nil {

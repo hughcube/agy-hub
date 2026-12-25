@@ -5,6 +5,7 @@ package takeover
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -27,11 +28,16 @@ func IsPresenceLockHeld(lockPath string) bool {
 	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 		return false
 	}
-	fd, err := unix.Open(lockPath, unix.O_RDONLY|unix.O_NOFOLLOW, 0)
+	fd, err := unix.Open(lockPath, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return false
 	}
 	defer unix.Close(fd)
+
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil || (st.Mode&unix.S_IFMT) != unix.S_IFREG {
+		return false
+	}
 
 	// Probe 1: BSD flock
 	if err := unix.Flock(fd, unix.LOCK_SH|unix.LOCK_NB); err != nil {
@@ -66,59 +72,7 @@ func FindOSLockOwners(lockPath string, candidatePIDs []int) (bool, []int) {
 	}
 
 	if runtime.GOOS == "linux" {
-		st, err := os.Stat(realPath)
-		if err != nil {
-			return true, nil
-		}
-		sysSt, ok := st.Sys().(*syscall.Stat_t)
-		if !ok {
-			return false, nil
-		}
-		maj := unix.Major(uint64(sysSt.Dev))
-		min := unix.Minor(uint64(sysSt.Dev))
-		targetKey := fmt.Sprintf("%02x:%02x:%d", maj, min, sysSt.Ino)
-
-		seen := map[int]bool{}
-		if raw, err := os.ReadFile("/proc/locks"); err == nil {
-			for _, line := range strings.Split(string(raw), "\n") {
-				parts := strings.Fields(line)
-				if len(parts) < 6 || parts[1] == "->" {
-					continue
-				}
-				if strings.EqualFold(parts[5], targetKey) {
-					if pid, err := strconv.Atoi(parts[4]); err == nil && pid > 0 {
-						seen[pid] = true
-					}
-				}
-			}
-		}
-		// OverlayFS/Btrfs fallback across known candidate PIDs
-		if len(seen) == 0 && len(candidatePIDs) > 0 {
-			for _, pid := range candidatePIDs {
-				fdDir := fmt.Sprintf("/proc/%d/fd", pid)
-				entries, err := os.ReadDir(fdDir)
-				if err != nil {
-					continue
-				}
-				for _, e := range entries {
-					if target, err := os.Readlink(filepath.Join(fdDir, e.Name())); err == nil {
-						if resolved, rerr := filepath.EvalSymlinks(target); rerr == nil {
-							target = resolved
-						}
-						if target == realPath {
-							seen[pid] = true
-							break
-						}
-					}
-				}
-			}
-		}
-		pids := make([]int, 0, len(seen))
-		for p := range seen {
-			pids = append(pids, p)
-		}
-		sort.Ints(pids)
-		return true, pids
+		return findLinuxLockOwners(realPath, "/proc/locks", candidatePIDs)
 	}
 
 	if runtime.GOOS == "darwin" {
@@ -144,17 +98,96 @@ func FindOSLockOwners(lockPath string, candidatePIDs []int) (bool, []int) {
 		lctx, lcancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer lcancel()
 		out, err := exec.CommandContext(lctx, lsof, args...).Output()
-		if lctx.Err() != nil || (err != nil && len(bytes.TrimSpace(out)) == 0) {
-			return false, nil
-		}
-		pids := parseLsofOwners(string(out), realPath, filepath.EvalSymlinks)
-		return true, pids
+		return interpretLsofResult(lctx.Err(), err, out, realPath)
 	}
 
 	return false, nil
 }
 
+func findLinuxLockOwners(realPath, procLocksPath string, candidatePIDs []int) (bool, []int) {
+	st, err := os.Stat(realPath)
+	if err != nil {
+		return true, nil
+	}
+	sysSt, ok := st.Sys().(*syscall.Stat_t)
+	if !ok {
+		return false, nil
+	}
+	maj := unix.Major(uint64(sysSt.Dev))
+	min := unix.Minor(uint64(sysSt.Dev))
+	targetKey := fmt.Sprintf("%02x:%02x:%d", maj, min, sysSt.Ino)
+
+	seen := map[int]bool{}
+	procLocksOK := false
+	if raw, err := os.ReadFile(procLocksPath); err == nil {
+		procLocksOK = true
+		for _, line := range strings.Split(string(raw), "\n") {
+			parts := strings.Fields(line)
+			if len(parts) < 6 || parts[1] == "->" {
+				continue
+			}
+			if strings.EqualFold(parts[5], targetKey) {
+				if pid, err := strconv.Atoi(parts[4]); err == nil && pid > 0 {
+					seen[pid] = true
+				}
+			}
+		}
+	}
+	// OverlayFS/Btrfs fallback across known candidate PIDs
+	if len(seen) == 0 && len(candidatePIDs) > 0 {
+		for _, pid := range candidatePIDs {
+			fdDir := fmt.Sprintf("/proc/%d/fd", pid)
+			entries, err := os.ReadDir(fdDir)
+			if err != nil {
+				continue
+			}
+			for _, e := range entries {
+				if target, err := os.Readlink(filepath.Join(fdDir, e.Name())); err == nil {
+					if resolved, rerr := filepath.EvalSymlinks(target); rerr == nil {
+						target = resolved
+					}
+					if target == realPath {
+						seen[pid] = true
+						break
+					}
+				}
+			}
+		}
+	}
+	if !procLocksOK && len(seen) == 0 {
+		return false, nil
+	}
+	pids := make([]int, 0, len(seen))
+	for p := range seen {
+		pids = append(pids, p)
+	}
+	sort.Ints(pids)
+	return true, pids
+}
+
+func interpretLsofResult(ctxErr, err error, out []byte, realPath string) (bool, []int) {
+	if ctxErr != nil {
+		return false, nil
+	}
+	if err != nil && len(bytes.TrimSpace(out)) == 0 {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+			return true, nil
+		}
+		return false, nil
+	}
+	pids := parseLsofOwners(string(out), realPath, filepath.EvalSymlinks)
+	return true, pids
+}
+
 func configureNotifyCmd(_ *exec.Cmd) {}
+
+func classifyKillError(err error) string {
+	if errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) {
+		return "permission_denied"
+	}
+	return "terminate_failed"
+}
 
 func terminatePIDVerified(pid int, expectedCTime string, preKillHook func() (bool, string, map[string]any)) (bool, string, map[string]any) {
 	ident := procutil.GetProcessIdentity(pid)
@@ -170,14 +203,11 @@ func terminatePIDVerified(pid int, expectedCTime string, preKillHook func() (boo
 	if !procutil.PIDMatchesCreateTime(pid, expectedCTime) {
 		return false, "process_identity_mismatch", map[string]any{"detail": "PID changed before SIGTERM"}
 	}
-	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
-		if err == syscall.ESRCH {
+	if err := unix.Kill(pid, unix.SIGTERM); err != nil {
+		if errors.Is(err, unix.ESRCH) {
 			return true, "", nil
 		}
-		if err == syscall.EPERM {
-			return false, "permission_denied", map[string]any{"detail": err.Error()}
-		}
-		return false, "terminate_failed", map[string]any{"detail": err.Error()}
+		return false, classifyKillError(err), map[string]any{"detail": err.Error()}
 	}
 
 	deadline := time.Now().Add(2500 * time.Millisecond)
@@ -191,8 +221,8 @@ func terminatePIDVerified(pid int, expectedCTime string, preKillHook func() (boo
 	if !procutil.PIDMatchesCreateTime(pid, expectedCTime) {
 		return true, "", nil
 	}
-	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && err != syscall.ESRCH {
-		return false, "terminate_failed", map[string]any{"detail": err.Error()}
+	if err := unix.Kill(pid, unix.SIGKILL); err != nil && !errors.Is(err, unix.ESRCH) {
+		return false, classifyKillError(err), map[string]any{"detail": err.Error()}
 	}
 	deadline2 := time.Now().Add(2500 * time.Millisecond)
 	for time.Now().Before(deadline2) {
