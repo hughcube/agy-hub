@@ -5,6 +5,7 @@ package ptyproc
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os/exec"
 	"runtime"
 	"sort"
@@ -57,6 +58,7 @@ type PTYProcess struct {
 	terminating   bool
 	terminated    bool
 	handlesClosed bool
+	ownerGrace    time.Duration
 	lastExitCode  int
 	hasExitCode   bool
 	termDone      chan struct{}
@@ -219,16 +221,21 @@ func SpawnPTY(args []string, env []string, cwd string) (*PTYProcess, error) {
 
 	var runJob windows.Handle
 	if j, jerr := createKillOnCloseJob(); jerr == nil {
-		if windows.AssignProcessToJobObject(j, pi.Process) == nil {
+		if err := windows.AssignProcessToJobObject(j, pi.Process); err == nil {
 			runJob = j
 		} else {
+			slog.Warn("AssignProcessToJobObject failed for per-run job", "pid", pi.ProcessId, "error", err)
 			_ = windows.CloseHandle(j)
 			if sj := getSharedJob(); sj != 0 {
-				_ = windows.AssignProcessToJobObject(sj, pi.Process)
+				if serr := windows.AssignProcessToJobObject(sj, pi.Process); serr != nil {
+					slog.Warn("AssignProcessToJobObject failed for shared job", "pid", pi.ProcessId, "error", serr)
+				}
 			}
 		}
 	} else if sj := getSharedJob(); sj != 0 {
-		_ = windows.AssignProcessToJobObject(sj, pi.Process)
+		if serr := windows.AssignProcessToJobObject(sj, pi.Process); serr != nil {
+			slog.Warn("AssignProcessToJobObject failed for shared job", "pid", pi.ProcessId, "error", serr)
+		}
 	}
 
 	_, _ = windows.ResumeThread(pi.Thread)
@@ -331,14 +338,20 @@ func (p *PTYProcess) TerminateTree(grace time.Duration) {
 	}
 	if p.terminating {
 		done := p.termDone
+		waitGrace := p.ownerGrace
+		if grace > waitGrace {
+			waitGrace = grace
+		}
 		p.mu.Unlock()
+		// Cover first caller's grace + taskkill (5s) + WaitForSingleObject (2s) + ClosePseudoConsole (3s) + reader drain (2s) + margin.
 		select {
 		case <-done:
-		case <-time.After(grace + 10*time.Second):
+		case <-time.After(waitGrace + 14*time.Second):
 		}
 		return
 	}
 	p.terminating = true
+	p.ownerGrace = grace
 	wIn := p.wIn
 	hpc := p.hpc
 	runJob := p.runJob
@@ -397,6 +410,7 @@ func (p *PTYProcess) TerminateTree(grace time.Duration) {
 		select {
 		case <-closed:
 		case <-time.After(3 * time.Second):
+			slog.Warn("ClosePseudoConsole exceeded 3s watchdog timeout", "pid", pid)
 		}
 	}
 

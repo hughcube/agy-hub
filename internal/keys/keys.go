@@ -6,6 +6,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -40,7 +41,9 @@ func InitKeys(cfg *config.Config, paths *config.ResolvedPaths, force bool) (pubL
 		return "", false, fmt.Errorf("refusing to use symlink/reparse key directory: %s", keyDir)
 	}
 	if runtime.GOOS != "windows" {
-		_ = os.Chmod(keyDir, 0o700)
+		if err := os.Chmod(keyDir, 0o700); err != nil {
+			slog.Warn("failed to tighten key directory permissions", "dir", keyDir, "error", err)
+		}
 	}
 
 	if cfg.SSH.Host != "" && cfg.SSH.HostKey != "" {
@@ -105,7 +108,9 @@ func EnsureKnownHosts(cfg *config.Config, paths *config.ResolvedPaths) (string, 
 		return "", fmt.Errorf("refusing to use symlink/reparse known_hosts directory: %s", khDir)
 	}
 	if runtime.GOOS != "windows" {
-		_ = os.Chmod(khDir, 0o700)
+		if err := os.Chmod(khDir, 0o700); err != nil {
+			slog.Warn("failed to tighten known_hosts directory permissions", "dir", khDir, "error", err)
+		}
 	}
 	if isUnsafeLink(kh, false) {
 		return "", fmt.Errorf("refusing to overwrite symlink/reparse known_hosts: %s", kh)
@@ -227,13 +232,28 @@ func CheckPrivateKeySafe(keyPath string) error {
 	if isUnsafeLink(filepath.Dir(keyPath), false) {
 		return fmt.Errorf("key parent directory is a symlink/reparse point: %s", filepath.Dir(keyPath))
 	}
-	if !fileExists(keyPath) {
+	info, err := os.Lstat(keyPath)
+	if err != nil || info.IsDir() {
 		return fmt.Errorf("private key not found: %s", keyPath)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("refusing to use non-regular private key file: %s", keyPath)
+	}
+	if runtime.GOOS != "windows" && (info.Mode().Perm()&0o077) != 0 {
+		return fmt.Errorf("private key file permissions %04o are too open (expected 0600): %s", info.Mode().Perm(), keyPath)
 	}
 	if isUnsafeLink(keyPath, true) {
 		return fmt.Errorf("refusing to use symlink/reparse/hardlink private key: %s", keyPath)
 	}
 	return nil
+}
+
+// ReadPrivateKeySafe opens and reads keyPath without following symlinks, reparse points, hardlinks, or FIFOs.
+func ReadPrivateKeySafe(keyPath string) ([]byte, error) {
+	if isUnsafeLink(filepath.Dir(keyPath), false) {
+		return nil, fmt.Errorf("key parent directory is a symlink/reparse point: %s", filepath.Dir(keyPath))
+	}
+	return readRegularPrivateKeyNoFollow(keyPath)
 }
 
 // LockKeyACL tightens private key file permissions (Windows DACL / POSIX 0600).
@@ -246,7 +266,9 @@ func LockKeyACL(keyPath string, allowReset bool) error {
 		return fmt.Errorf("refusing to tighten ACL on symlink/reparse/hardlink path: %s", keyPath)
 	}
 	if runtime.GOOS != "windows" {
-		_ = os.Chmod(parent, 0o700)
+		if err := os.Chmod(parent, 0o700); err != nil {
+			return err
+		}
 		return os.Chmod(keyPath, 0o600)
 	}
 	return lockKeyACLWindows(keyPath, allowReset)

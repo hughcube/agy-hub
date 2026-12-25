@@ -2,7 +2,9 @@ package proxy
 
 import (
 	"bytes"
+	"compress/flate"
 	"compress/gzip"
+	"compress/zlib"
 	"errors"
 	"io"
 	"net/http"
@@ -175,6 +177,45 @@ func ReadBoundedGzipBody(body io.Reader, maxWire, maxRaw int64) ([]byte, error) 
 	return raw, nil
 }
 
+// ReadBoundedDeflateBody reads wire bytes up to maxWire and decompresses zlib or raw DEFLATE up to maxRaw (bomb-safe).
+func ReadBoundedDeflateBody(body io.Reader, maxWire, maxRaw int64) ([]byte, error) {
+	if lr, ok := body.(interface{ Len() int }); ok && int64(lr.Len()) > maxWire {
+		return nil, errWireTooLarge
+	}
+	wire, err := io.ReadAll(io.LimitReader(body, maxWire+1))
+	if err != nil {
+		return nil, errInvalidGzip
+	}
+	if int64(len(wire)) > maxWire {
+		return nil, errWireTooLarge
+	}
+	if len(wire) == 0 {
+		return nil, errInvalidGzip
+	}
+	if zr, zerr := zlib.NewReader(bytes.NewReader(wire)); zerr == nil {
+		// Valid zlib header parsed: do NOT fall back to raw DEFLATE if stream checksum/limit fails.
+		raw, rerr := io.ReadAll(io.LimitReader(zr, maxRaw+1))
+		_ = zr.Close()
+		if rerr != nil {
+			return nil, errInvalidGzip
+		}
+		if int64(len(raw)) > maxRaw {
+			return nil, errDecompressedTooLarge
+		}
+		return raw, nil
+	}
+	fr := flate.NewReader(bytes.NewReader(wire))
+	defer fr.Close()
+	raw, err := io.ReadAll(io.LimitReader(fr, maxRaw+1))
+	if err != nil {
+		return nil, errInvalidGzip
+	}
+	if int64(len(raw)) > maxRaw {
+		return nil, errDecompressedTooLarge
+	}
+	return raw, nil
+}
+
 // ReadBoundedBody reads a plain or agy-gzip request body with strict limits.
 func ReadBoundedBody(r *http.Request, maxWire, maxRaw int64) ([]byte, int, string) {
 	if IsAgyGzipRequest(r.Header) && RequestHasBody(r) {
@@ -240,48 +281,58 @@ type probeReadResult struct {
 	err   error
 }
 
-// ProbeBodyBoundedOrSpill reads from r up to maxBytes or maxDur.
+// ProbeBodyBoundedOrSpill reads from r up to maxBytes or maxDur using a single reusable reader goroutine.
 // If EOF is reached within budget, complete=true and data holds the full payload.
 // Otherwise complete=false and data holds all bytes read so far, while restReader yields the exact remaining bytes losslessly.
 func ProbeBodyBoundedOrSpill(r io.Reader, maxBytes int, maxDur time.Duration) (data []byte, complete bool, restReader io.Reader, err error) {
-	ch := make(chan probeReadResult, 1)
+	reqCh := make(chan struct{}, 1)
+	resCh := make(chan probeReadResult, 1)
+
+	go func() {
+		scratch := make([]byte, 32*1024)
+		for range reqCh {
+			n, rerr := r.Read(scratch)
+			var c []byte
+			if n > 0 {
+				c = make([]byte, n)
+				copy(c, scratch[:n])
+			}
+			resCh <- probeReadResult{chunk: c, err: rerr}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
 
 	var buf bytes.Buffer
 	timer := time.NewTimer(maxDur)
 	defer timer.Stop()
 
-	readNext := func() {
-		go func() {
-			b := make([]byte, 32*1024)
-			n, rerr := r.Read(b)
-			var c []byte
-			if n > 0 {
-				c = b[:n]
-			}
-			ch <- probeReadResult{chunk: c, err: rerr}
-		}()
-	}
-
-	readNext()
+	reqCh <- struct{}{}
 	for {
 		select {
-		case res := <-ch:
+		case res := <-resCh:
 			if len(res.chunk) > 0 {
 				buf.Write(res.chunk)
 			}
 			if res.err == io.EOF {
+				close(reqCh)
 				return buf.Bytes(), true, nil, nil
 			}
 			if res.err != nil {
+				close(reqCh)
 				return buf.Bytes(), false, nil, res.err
 			}
 			if buf.Len() >= maxBytes {
+				close(reqCh)
 				return buf.Bytes(), false, r, nil
 			}
-			readNext()
+			reqCh <- struct{}{}
 		case <-timer.C:
-			// Timeout hit while readNext goroutine is in-flight; hand off via spillReader so ZERO bytes are lost.
-			bridge := &spillReader{inFlight: ch, rest: r}
+			// Timeout hit while the single reader goroutine is in-flight; close reqCh so it exits right after delivering
+			// this chunk, and hand off resCh via spillReader so ZERO bytes are lost.
+			close(reqCh)
+			bridge := &spillReader{inFlight: resCh, rest: r}
 			return buf.Bytes(), false, bridge, nil
 		}
 	}

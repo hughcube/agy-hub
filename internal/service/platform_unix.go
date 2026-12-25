@@ -20,6 +20,9 @@ import (
 	"github.com/hughcube/agy-hub/internal/config"
 )
 
+// DetachConsoleForDaemon is a no-op on POSIX platforms.
+func DetachConsoleForDaemon() {}
+
 // InstanceLock holds a non-blocking exclusive flock on lockPath.
 type InstanceLock struct {
 	path string
@@ -60,14 +63,18 @@ func (l *InstanceLock) Release() {
 
 func IsLockHeld(lockPath string) bool {
 	fi, err := os.Lstat(lockPath)
-	if err != nil || fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() {
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 		return false
 	}
-	fd, err := syscall.Open(lockPath, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	fd, err := syscall.Open(lockPath, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return false
 	}
 	defer syscall.Close(fd)
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil || (st.Mode&syscall.S_IFMT) != syscall.S_IFREG {
+		return false
+	}
 	// Use a shared non-blocking lock probe so concurrent readers/status checks never contend with each other.
 	if err := unix.Flock(fd, unix.LOCK_SH|unix.LOCK_NB); err != nil {
 		return errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)
@@ -77,9 +84,28 @@ func IsLockHeld(lockPath string) bool {
 }
 
 func openAppendNoFollow(path string) (*os.File, error) {
-	fd, err := syscall.Open(path, syscall.O_CREAT|syscall.O_WRONLY|syscall.O_APPEND|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
+	fd, err := syscall.Open(path, syscall.O_CREAT|syscall.O_WRONLY|syscall.O_APPEND|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0o600)
 	if err != nil {
 		return nil, err
+	}
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil || (st.Mode&syscall.S_IFMT) != syscall.S_IFREG {
+		_ = syscall.Close(fd)
+		return nil, fmt.Errorf("refusing to append to non-regular file: %s", path)
+	}
+	return os.NewFile(uintptr(fd), path), nil
+}
+
+// OpenReadOnlyShareDelete opens a regular non-symlink file for reading without blocking rotation.
+func OpenReadOnlyShareDelete(path string) (*os.File, error) {
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil || (st.Mode&syscall.S_IFMT) != syscall.S_IFREG {
+		_ = syscall.Close(fd)
+		return nil, fmt.Errorf("refusing non-regular file: %s", path)
 	}
 	return os.NewFile(uintptr(fd), path), nil
 }
@@ -185,6 +211,9 @@ func RegisterAutostart(paths *config.ResolvedPaths, exe string, extraArgs []stri
 	}
 
 	// Linux systemd --user
+	if _, err := exec.LookPath("systemctl"); err != nil {
+		return "", fmt.Errorf("systemctl not found in PATH: %w", err)
+	}
 	rawParts := append([]string{exe}, extraArgs...)
 	parts := make([]string, 0, len(rawParts))
 	for _, a := range rawParts {

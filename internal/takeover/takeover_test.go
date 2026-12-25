@@ -17,6 +17,7 @@ import (
 
 	"github.com/hughcube/agy-hub/internal/config"
 	"github.com/hughcube/agy-hub/internal/procutil"
+	"github.com/hughcube/agy-hub/internal/syncer"
 )
 
 func TestBloodlineClassificationFailClosed(t *testing.T) {
@@ -504,5 +505,720 @@ func TestParseLsofOwnersSymlinkNormalization(t *testing.T) {
 	owners := parseLsofOwners(out, realPath, eval)
 	if len(owners) != 2 || owners[0] != 123 || owners[1] != 789 {
 		t.Fatalf("expected [123 789], got %v", owners)
+	}
+}
+
+func TestExecuteHubStatePreKillGating(t *testing.T) {
+	tmp := t.TempDir()
+	cid := "11111111-2222-3333-4444-555555555555"
+	paths := &config.ResolvedPaths{
+		ConversationsDir:  filepath.Join(tmp, "conversations"),
+		PresenceDir:       filepath.Join(tmp, "presence"),
+		TakeoverEventsDir: filepath.Join(tmp, "takeover_events"),
+	}
+	_ = os.MkdirAll(paths.ConversationsDir, 0o700)
+	_ = os.MkdirAll(paths.PresenceDir, 0o700)
+
+	cases := []struct {
+		name       string
+		hubState   string
+		hubPID     int
+		wantCode   int
+		wantReason string
+	}{
+		{name: "starting", hubState: "starting", hubPID: 1234, wantCode: 409, wantReason: "hub_restarting"},
+		{name: "soft_restarting", hubState: "soft_restarting", hubPID: 1234, wantCode: 409, wantReason: "hub_restarting"},
+		{name: "restarting", hubState: "restarting", hubPID: 1234, wantCode: 409, wantReason: "hub_restarting"},
+		{name: "error", hubState: "error", hubPID: 1234, wantCode: 503, wantReason: "hub_not_ready"},
+		{name: "stopped", hubState: "stopped", hubPID: 1234, wantCode: 503, wantReason: "hub_not_ready"},
+		{name: "running_zero_pid_fallback", hubState: "running", hubPID: 0, wantCode: 503, wantReason: "hub_not_ready"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var terminateCalls atomic.Int32
+			coord := NewCoordinator(paths, Callbacks{
+				GetHubPID: func() int { return tc.hubPID },
+				HubState:  func() string { return tc.hubState },
+			})
+			coord.isPresenceLockedFn = func(string) bool { return true }
+			coord.findLockOwnersFn = func(string, []int) (bool, []int) { return true, []int{9999} }
+			coord.terminatePIDFn = func(int, string, func() (bool, string, map[string]any)) (bool, string, map[string]any) {
+				terminateCalls.Add(1)
+				return true, "", nil
+			}
+
+			tok := "tk_hub_state_" + tc.name
+			coord.tokenMu.Lock()
+			coord.tokens[tok] = &confirmEntry{
+				CID:        cid,
+				PID:        9999,
+				CreateTime: "test:1",
+				Status:     "CASCADE_RUN_STATUS_IDLE",
+				CreatedAt:  time.Now(),
+				ExpiresAt:  time.Now().Add(ConfirmTokenTTL),
+			}
+			coord.tokenMu.Unlock()
+
+			code, body := coord.Execute(context.Background(), cid, tok, false, false)
+			if code != tc.wantCode || body["reason"] != tc.wantReason {
+				t.Fatalf("got (%d, %v), want (%d, reason=%q)", code, body, tc.wantCode, tc.wantReason)
+			}
+			if terminateCalls.Load() != 0 {
+				t.Fatalf("expected terminatePID not to be called when gated by HubState, got %d calls", terminateCalls.Load())
+			}
+		})
+	}
+}
+
+func TestExecuteConfirmTokenMaxLength(t *testing.T) {
+	tmp := t.TempDir()
+	cid := "11111111-2222-3333-4444-555555555555"
+	coord := NewCoordinator(&config.ResolvedPaths{
+		ConversationsDir:  filepath.Join(tmp, "conversations"),
+		PresenceDir:       filepath.Join(tmp, "presence"),
+		TakeoverEventsDir: filepath.Join(tmp, "takeover_events"),
+	}, Callbacks{})
+
+	tooLong := make([]byte, 129)
+	for i := range tooLong {
+		tooLong[i] = 'a'
+	}
+	code, body := coord.Execute(context.Background(), cid, string(tooLong), false, false)
+	if code != 400 || body["error"] != "invalid_confirm_token" || body["detail"] != "confirm_token is invalid" {
+		t.Fatalf("expected 400 invalid_confirm_token for >128 char token, got %d %v", code, body)
+	}
+
+	exact128 := string(tooLong[:128])
+	code2, body2 := coord.Execute(context.Background(), cid, exact128, false, false)
+	if code2 != 409 || body2["reason"] != "stale_confirm_token" {
+		t.Fatalf("expected 128-char unknown token to pass length check and fail with 409 stale_confirm_token, got %d %v", code2, body2)
+	}
+}
+
+func TestExecutePIDIdentityDriftReturns409Immediately(t *testing.T) {
+	tmp := t.TempDir()
+	cid := "11111111-2222-3333-4444-555555555555"
+	paths := &config.ResolvedPaths{
+		ConversationsDir:  filepath.Join(tmp, "conversations"),
+		PresenceDir:       filepath.Join(tmp, "presence"),
+		TakeoverEventsDir: filepath.Join(tmp, "takeover_events"),
+	}
+	_ = os.MkdirAll(paths.ConversationsDir, 0o700)
+	_ = os.MkdirAll(paths.PresenceDir, 0o700)
+
+	// Case 1: PID create time does not match while lock is externally held -> immediate 409 (no 3s wait)
+	coord := NewCoordinator(paths, Callbacks{
+		GetHubPID: func() int { return 100 },
+		HubState:  func() string { return "running" },
+	})
+	coord.isPresenceLockedFn = func(string) bool { return true }
+	coord.findLockOwnersFn = func(string, []int) (bool, []int) { return true, []int{200} }
+	coord.pidMatchesCTimeFn = func(int, string) bool { return false }
+
+	tok1 := "tk_pid_drift_1"
+	coord.tokenMu.Lock()
+	coord.tokens[tok1] = &confirmEntry{
+		CID:        cid,
+		PID:        200,
+		CreateTime: "win:111",
+		Status:     "CASCADE_RUN_STATUS_IDLE",
+		CreatedAt:  time.Now(),
+		ExpiresAt:  time.Now().Add(ConfirmTokenTTL),
+	}
+	coord.tokenMu.Unlock()
+
+	start := time.Now()
+	code1, body1 := coord.Execute(context.Background(), cid, tok1, false, false)
+	elapsed := time.Since(start)
+	if code1 != 409 || body1["reason"] != "stale_confirm_token" {
+		t.Fatalf("expected 409 stale_confirm_token, got %d %v", code1, body1)
+	}
+	if elapsed >= 1500*time.Millisecond {
+		t.Fatalf("expected immediate 409 without 3s LockReleaseWait, took %v", elapsed)
+	}
+
+	// Case 2: terminatePID returns process_identity_mismatch -> normalized to 409 stale_confirm_token
+	coord.pidMatchesCTimeFn = func(int, string) bool { return true }
+	coord.terminatePIDFn = func(int, string, func() (bool, string, map[string]any)) (bool, string, map[string]any) {
+		return false, "process_identity_mismatch", map[string]any{"detail": "PID reused"}
+	}
+	tok2 := "tk_pid_drift_2"
+	coord.tokenMu.Lock()
+	coord.tokens[tok2] = &confirmEntry{
+		CID:        cid,
+		PID:        200,
+		CreateTime: "win:111",
+		Status:     "CASCADE_RUN_STATUS_IDLE",
+		CreatedAt:  time.Now(),
+		ExpiresAt:  time.Now().Add(ConfirmTokenTTL),
+	}
+	coord.tokenMu.Unlock()
+
+	code2, body2 := coord.Execute(context.Background(), cid, tok2, false, false)
+	if code2 != 409 || body2["reason"] != "stale_confirm_token" {
+		t.Fatalf("expected process_identity_mismatch normalized to 409 stale_confirm_token, got %d %v", code2, body2)
+	}
+}
+
+func TestFinalVerifyAndQuiesceNoLoopbackPortLeak(t *testing.T) {
+	tmp := t.TempDir()
+	cid := "11111111-2222-3333-4444-555555555555"
+	coord := NewCoordinator(&config.ResolvedPaths{
+		ConversationsDir:  filepath.Join(tmp, "conversations"),
+		PresenceDir:       filepath.Join(tmp, "presence"),
+		TakeoverEventsDir: filepath.Join(tmp, "takeover_events"),
+	}, Callbacks{})
+
+	assertNoLoopbackLeak := func(t *testing.T, extra map[string]any, port int) {
+		t.Helper()
+		detail, _ := extra["detail"].(string)
+		if detail == "" {
+			t.Fatalf("expected non-empty static detail, got %v", extra)
+		}
+		portStr := strconv.Itoa(port)
+		for _, forbidden := range []string{"127.0.0.1", "http://", portStr, "exa.language_server_pb"} {
+			if containsSubstring(detail, forbidden) {
+				t.Fatalf("detail %q leaked internal loopback/RPC info %q", detail, forbidden)
+			}
+		}
+	}
+
+	// 1. Initial GetAllCascadeTrajectories failure (closed listener port)
+	closedSrv := httptest.NewServer(http.NewServeMux())
+	uClosed, _ := url.Parse(closedSrv.URL)
+	closedPort, _ := strconv.Atoi(uClosed.Port())
+	closedSrv.Close()
+
+	steps := 5
+	entryClosed := &confirmEntry{
+		CID:       cid,
+		PID:       1234,
+		HTTPPort:  closedPort,
+		CSRFToken: "csrf-secret",
+		Status:    "CASCADE_RUN_STATUS_IDLE",
+		StepCount: &steps,
+	}
+	ok1, reason1, extra1 := coord.finalVerifyAndQuiesce(context.Background(), entryClosed, false)
+	if ok1 || reason1 != "cli_rpc_unreachable" || extra1["detail"] != "unable to reach target CLI RPC" {
+		t.Fatalf("unexpected initial RPC error result: ok=%v reason=%q extra=%v", ok1, reason1, extra1)
+	}
+	assertNoLoopbackLeak(t, extra1, closedPort)
+
+	// 2. CancelCascadeInvocation returns HTTP 500
+	srvCancelErr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"trajectorySummaries": map[string]any{
+					cid: map[string]any{"status": "CASCADE_RUN_STATUS_RUNNING", "stepCount": 5},
+				},
+			})
+		case "/exa.language_server_pb.LanguageServerService/CancelCascadeInvocation":
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer srvCancelErr.Close()
+	uCancel, _ := url.Parse(srvCancelErr.URL)
+	cancelPort, _ := strconv.Atoi(uCancel.Port())
+	ok2, reason2, extra2 := coord.finalVerifyAndQuiesce(context.Background(), &confirmEntry{
+		CID:       cid,
+		PID:       1234,
+		HTTPPort:  cancelPort,
+		CSRFToken: "csrf-secret",
+		Status:    "CASCADE_RUN_STATUS_RUNNING",
+		StepCount: &steps,
+	}, true)
+	if ok2 || reason2 != "cancel_rpc_failed" || extra2["detail"] != "failed to cancel running CLI task" {
+		t.Fatalf("unexpected cancel RPC error result: ok=%v reason=%q extra=%v", ok2, reason2, extra2)
+	}
+	assertNoLoopbackLeak(t, extra2, cancelPort)
+
+	// 3. Post-cancel quiet verification RPC fails (3rd GetAllCascadeTrajectories call fails)
+	var getCalls atomic.Int32
+	srvQuietErr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories":
+			n := getCalls.Add(1)
+			if n == 1 {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"trajectorySummaries": map[string]any{
+						cid: map[string]any{"status": "CASCADE_RUN_STATUS_RUNNING", "stepCount": 5},
+					},
+				})
+				return
+			}
+			if n == 2 {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"trajectorySummaries": map[string]any{
+						cid: map[string]any{"status": "CASCADE_RUN_STATUS_IDLE", "stepCount": 5},
+					},
+				})
+				return
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case "/exa.language_server_pb.LanguageServerService/CancelCascadeInvocation":
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srvQuietErr.Close()
+	uQuiet, _ := url.Parse(srvQuietErr.URL)
+	quietPort, _ := strconv.Atoi(uQuiet.Port())
+	ok3, reason3, extra3 := coord.finalVerifyAndQuiesce(context.Background(), &confirmEntry{
+		CID:       cid,
+		PID:       1234,
+		HTTPPort:  quietPort,
+		CSRFToken: "csrf-secret",
+		Status:    "CASCADE_RUN_STATUS_RUNNING",
+		StepCount: &steps,
+	}, true)
+	if ok3 || reason3 != "state_drifted" || extra3["detail"] != "post-cancel quiet verification failed" {
+		t.Fatalf("unexpected post-cancel RPC error result: ok=%v reason=%q extra=%v", ok3, reason3, extra3)
+	}
+	assertNoLoopbackLeak(t, extra3, quietPort)
+}
+
+func containsSubstring(s, sub string) bool {
+	return len(sub) > 0 && len(s) >= len(sub) && indexString(s, sub) >= 0
+}
+
+func indexString(s, sub string) int {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return i
+		}
+	}
+	return -1
+}
+
+func TestCleanupStaleDaemonFileVerification(t *testing.T) {
+	tmp := t.TempDir()
+	daemonDir := filepath.Join(tmp, "daemon")
+	if err := os.MkdirAll(daemonDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	coord := NewCoordinator(&config.ResolvedPaths{
+		ConversationsDir:  filepath.Join(tmp, "conversations"),
+		PresenceDir:       filepath.Join(tmp, "presence"),
+		TakeoverEventsDir: filepath.Join(tmp, "takeover_events"),
+	}, Callbacks{})
+
+	writeDaemon := func(name string, payload map[string]any) (string, os.FileInfo) {
+		p := filepath.Join(daemonDir, name)
+		b, _ := json.Marshal(payload)
+		if err := os.WriteFile(p, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Lstat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p, fi
+	}
+
+	// 1. Live matching PID -> must NOT remove
+	p1, fi1 := writeDaemon("cli_live.json", map[string]any{"pid": 4001, "subclientType": "cli"})
+	coord.pidMatchesCTimeFn = func(int, string) bool { return true }
+	coord.cleanupStaleDaemonFile(&confirmEntry{PID: 4001, CreateTime: "win:1", DaemonFile: p1}, fi1)
+	if _, err := os.Stat(p1); err != nil {
+		t.Fatalf("expected live daemon file to remain, got err=%v", err)
+	}
+
+	// 2. Dead/reused PID (pidMatchesCreateTime=false), same file, matching pid & subclientType="cli" -> MUST remove
+	p2, fi2 := writeDaemon("cli_dead.json", map[string]any{"pid": 4002, "subclientType": "cli"})
+	coord.pidMatchesCTimeFn = func(int, string) bool { return false }
+	coord.cleanupStaleDaemonFile(&confirmEntry{PID: 4002, CreateTime: "win:2", DaemonFile: p2}, fi2)
+	if _, err := os.Stat(p2); !os.IsNotExist(err) {
+		t.Fatalf("expected stale CLI daemon file to be removed, got err=%v", err)
+	}
+
+	// 3. JSON pid mismatch -> must NOT remove
+	p3, fi3 := writeDaemon("cli_pid_mismatch.json", map[string]any{"pid": 9999, "subclientType": "cli"})
+	coord.cleanupStaleDaemonFile(&confirmEntry{PID: 4003, CreateTime: "win:3", DaemonFile: p3}, fi3)
+	if _, err := os.Stat(p3); err != nil {
+		t.Fatalf("expected daemon file with mismatched pid to remain, got err=%v", err)
+	}
+
+	// 4. JSON subclientType != "cli" -> must NOT remove
+	p4, fi4 := writeDaemon("cli_wrong_type.json", map[string]any{"pid": 4004, "subclientType": "hub"})
+	coord.cleanupStaleDaemonFile(&confirmEntry{PID: 4004, CreateTime: "win:4", DaemonFile: p4}, fi4)
+	if _, err := os.Stat(p4); err != nil {
+		t.Fatalf("expected non-cli daemon file to remain, got err=%v", err)
+	}
+
+	// 5. File replaced between preFI and cleanup (os.SameFile fails even if content identical) -> must NOT remove
+	p5, fi5 := writeDaemon("cli_swapped.json", map[string]any{"pid": 4005, "subclientType": "cli"})
+	other := filepath.Join(daemonDir, "other.json")
+	if err := os.WriteFile(other, []byte(`{"pid":4005,"subclientType":"cli"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Replace p5 atomically with other so file identity (inode / file index) changes.
+	if err := os.Rename(other, p5); err != nil {
+		t.Fatal(err)
+	}
+	curFI5, err := os.Lstat(p5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(fi5, curFI5) {
+		coord.cleanupStaleDaemonFile(&confirmEntry{PID: 4005, CreateTime: "win:5", DaemonFile: p5}, fi5)
+		if _, err := os.Stat(p5); err != nil {
+			t.Fatalf("expected swapped daemon file (SameFile=false) to remain, got err=%v", err)
+		}
+	}
+}
+
+func TestWriteAndRemoveTakeoverEventSymlinkProtection(t *testing.T) {
+	tmp := t.TempDir()
+	cid := "11111111-2222-3333-4444-555555555555"
+
+	// 1. Non-directory blocking eventsDir path (or symlink when supported) refuses before MkdirAll
+	blockingFile := filepath.Join(tmp, "events_file")
+	if err := os.WriteFile(blockingFile, []byte("not-a-dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	coordFile := NewCoordinator(&config.ResolvedPaths{
+		ConversationsDir:  filepath.Join(tmp, "conversations"),
+		PresenceDir:       filepath.Join(tmp, "presence"),
+		TakeoverEventsDir: blockingFile,
+	}, Callbacks{})
+	if got := coordFile.writeTakeoverEvent(12345, cid, "win:1"); got != "" {
+		t.Fatalf("expected empty event path when eventsDir is a file, got %q", got)
+	}
+
+	// 2. Symlink directory at eventsDir refuses immediately before MkdirAll
+	realTargetDir := filepath.Join(tmp, "real_target")
+	if err := os.MkdirAll(realTargetDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symEventsDir := filepath.Join(tmp, "sym_events")
+	if err := os.Symlink(realTargetDir, symEventsDir); err == nil {
+		coordSym := NewCoordinator(&config.ResolvedPaths{
+			ConversationsDir:  filepath.Join(tmp, "conversations"),
+			PresenceDir:       filepath.Join(tmp, "presence"),
+			TakeoverEventsDir: symEventsDir,
+		}, Callbacks{})
+		if got := coordSym.writeTakeoverEvent(12345, cid, "win:1"); got != "" {
+			t.Fatalf("expected symlink eventsDir to be refused, got %q", got)
+		}
+		if _, err := os.Stat(filepath.Join(realTargetDir, "12345.json")); !os.IsNotExist(err) {
+			t.Fatalf("expected nothing written through symlink eventsDir, got err=%v", err)
+		}
+	}
+
+	// 3. Valid eventsDir returns exact path and removeTakeoverEvent deletes it safely
+	eventsDir := filepath.Join(tmp, "takeover_events")
+	coordOK := NewCoordinator(&config.ResolvedPaths{
+		ConversationsDir:  filepath.Join(tmp, "conversations"),
+		PresenceDir:       filepath.Join(tmp, "presence"),
+		TakeoverEventsDir: eventsDir,
+	}, Callbacks{})
+	evPath := coordOK.writeTakeoverEvent(23456, cid, "win:2")
+	expectedPath := filepath.Join(eventsDir, "23456.json")
+	if evPath != expectedPath {
+		t.Fatalf("expected event path %q, got %q", expectedPath, evPath)
+	}
+	if _, err := os.Stat(evPath); err != nil {
+		t.Fatalf("expected event file to exist, got %v", err)
+	}
+	// Empty eventPath must not delete anything
+	coordOK.removeTakeoverEvent(23456, "")
+	if _, err := os.Stat(evPath); err != nil {
+		t.Fatalf("expected empty eventPath not to delete file, got %v", err)
+	}
+	coordOK.removeTakeoverEvent(23456, evPath)
+	if _, err := os.Stat(evPath); !os.IsNotExist(err) {
+		t.Fatalf("expected event file to be removed, got %v", err)
+	}
+
+	// 4. Symlink parent directory of eventsDir refuses before MkdirAll
+	realParent := filepath.Join(tmp, "real_parent")
+	if err := os.MkdirAll(realParent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symParent := filepath.Join(tmp, "sym_parent")
+	if err := os.Symlink(realParent, symParent); err == nil {
+		coordParentSym := NewCoordinator(&config.ResolvedPaths{
+			ConversationsDir:  filepath.Join(tmp, "conversations"),
+			PresenceDir:       filepath.Join(tmp, "presence"),
+			TakeoverEventsDir: filepath.Join(symParent, "takeover_events"),
+		}, Callbacks{})
+		if got := coordParentSym.writeTakeoverEvent(34567, cid, "win:3"); got != "" {
+			t.Fatalf("expected symlink parent of eventsDir to be refused, got %q", got)
+		}
+		if _, err := os.Stat(filepath.Join(realParent, "takeover_events")); !os.IsNotExist(err) {
+			t.Fatalf("expected MkdirAll not to traverse symlink parent dir, got err=%v", err)
+		}
+	}
+
+	// 5. No leftover .tmp files in eventsDir after writeTakeoverEvent
+	coordOK.writeTakeoverEvent(45678, cid, "win:4")
+	entries, err := os.ReadDir(eventsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if filepath.Ext(e.Name()) == ".tmp" {
+			t.Fatalf("unexpected leftover temp file in eventsDir: %s", e.Name())
+		}
+	}
+}
+
+func TestInspectCLIMultiSessionIncludesTargetFields(t *testing.T) {
+	tmp := t.TempDir()
+	convsDir := filepath.Join(tmp, "conversations")
+	presenceDir := filepath.Join(tmp, "presence")
+	daemonDir := filepath.Join(tmp, "daemon")
+	for _, d := range []string{convsDir, presenceDir, daemonDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rootCID := "11111111-2222-3333-4444-555555555555"
+	otherCID := "22222222-2222-3333-4444-555555555555"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"trajectorySummaries": map[string]any{
+					rootCID: map[string]any{
+						"status":    "CASCADE_RUN_STATUS_IDLE",
+						"stepCount": 17,
+						"trajectoryMetadata": map[string]any{
+							"rootConversationId": rootCID,
+						},
+					},
+					otherCID: map[string]any{
+						"status":    "CASCADE_RUN_STATUS_IDLE",
+						"stepCount": 4,
+						"trajectoryMetadata": map[string]any{
+							"rootConversationId": otherCID,
+						},
+					},
+				},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	u, _ := url.Parse(srv.URL)
+	port, _ := strconv.Atoi(u.Port())
+	ppid := os.Getppid()
+	if ppid <= 0 || ppid == os.Getpid() {
+		t.Skip("no distinct parent PID available")
+	}
+	daemonPPID, _ := json.Marshal(map[string]any{
+		"pid":           ppid,
+		"httpPort":      port,
+		"csrfToken":     "mock-csrf",
+		"subclientType": "cli",
+		"lsVersion":     "2.44.0",
+	})
+	if err := os.WriteFile(filepath.Join(daemonDir, "cli_multi.json"), daemonPPID, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	coord := NewCoordinator(&config.ResolvedPaths{
+		ConversationsDir:  convsDir,
+		PresenceDir:       presenceDir,
+		TakeoverEventsDir: filepath.Join(tmp, "takeover_events"),
+	}, Callbacks{
+		GetHubPID: func() int { return ppid + 1000 },
+	})
+	coord.isPresenceLockedFn = func(string) bool { return true }
+	coord.findLockOwnersFn = func(string, []int) (bool, []int) { return true, []int{ppid} }
+	coord.procIdentityFn = func(pid int) *procutil.ProcessIdentity {
+		return &procutil.ProcessIdentity{
+			PID:        pid,
+			ExeName:    "agy.exe",
+			Cmdline:    "agy.exe --project demo",
+			CreateTime: "win:999999",
+		}
+	}
+
+	code, body := coord.Inspect(context.Background(), rootCID)
+	if code != 200 || body["owner_kind"] != "cli_multi_session" || body["can_takeover"] != false {
+		t.Fatalf("expected 200 cli_multi_session blocked, got %d %v", code, body)
+	}
+	targetCLI, ok := body["target_cli"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected target_cli map, got %T (%v)", body["target_cli"], body)
+	}
+	if targetCLI["target_status"] != "CASCADE_RUN_STATUS_IDLE" {
+		t.Fatalf("expected target_status=CASCADE_RUN_STATUS_IDLE, got %v", targetCLI["target_status"])
+	}
+	stepsPtr, ok := targetCLI["target_step_count"].(*int)
+	if !ok || stepsPtr == nil || *stepsPtr != 17 {
+		t.Fatalf("expected target_step_count=17, got %v", targetCLI["target_step_count"])
+	}
+	if targetCLI["is_idle"] != true {
+		t.Fatalf("expected is_idle=true, got %v", targetCLI["is_idle"])
+	}
+	if targetCLI["total_sessions"] != 2 {
+		t.Fatalf("expected total_sessions=2, got %v", targetCLI["total_sessions"])
+	}
+}
+
+func TestExecuteRefreshFailedPopulatesHubBusyFromSnapshot(t *testing.T) {
+	tmp := t.TempDir()
+	cid := "11111111-2222-3333-4444-555555555555"
+	paths := &config.ResolvedPaths{
+		ConversationsDir:  filepath.Join(tmp, "conversations"),
+		PresenceDir:       filepath.Join(tmp, "presence"),
+		TakeoverEventsDir: filepath.Join(tmp, "takeover_events"),
+	}
+	_ = os.MkdirAll(paths.ConversationsDir, 0o700)
+	_ = os.MkdirAll(paths.PresenceDir, 0o700)
+
+	var restartCalled atomic.Int32
+	coord := NewCoordinator(paths, Callbacks{
+		GetHubPID:   func() int { return 100 },
+		HubState:    func() string { return "running" },
+		IsCIDLoaded: func(string) bool { return true },
+		RefreshAndInspect: func(context.Context) map[string]any {
+			return map[string]any{"ok": false, "reason": "inspect_failed"}
+		},
+		SyncStatusSnapshot: func(string) syncer.SyncStatusResponse {
+			return syncer.SyncStatusResponse{HubBusyCount: 2}
+		},
+		RequestHubRestart: func() (bool, string, float64) {
+			restartCalled.Add(1)
+			return true, "", 0
+		},
+	})
+
+	tok := "tk_refresh_fail_busy"
+	coord.tokenMu.Lock()
+	coord.tokens[tok] = &confirmEntry{
+		CID:        cid,
+		PID:        200,
+		CreateTime: "win:1",
+		Status:     "CASCADE_RUN_STATUS_IDLE",
+		CreatedAt:  time.Now(),
+		ExpiresAt:  time.Now().Add(ConfirmTokenTTL),
+	}
+	coord.tokenMu.Unlock()
+
+	code, body := coord.Execute(context.Background(), cid, tok, false, false)
+	if code != 409 || body["reason"] != "hub_busy" || body["hub_busy_count"] != 2 {
+		t.Fatalf("expected 409 hub_busy with hub_busy_count=2 from SyncStatusSnapshot fallback, got %d %v", code, body)
+	}
+	if restartCalled.Load() != 0 {
+		t.Fatalf("expected RequestHubRestart not to be called when hub_busy_count=2")
+	}
+}
+
+func TestHooksInvokedForPresenceLockAndFindOwners(t *testing.T) {
+	tmp := t.TempDir()
+	cid := "11111111-2222-3333-4444-555555555555"
+	paths := &config.ResolvedPaths{
+		ConversationsDir:  filepath.Join(tmp, "conversations"),
+		PresenceDir:       filepath.Join(tmp, "presence"),
+		TakeoverEventsDir: filepath.Join(tmp, "takeover_events"),
+	}
+	_ = os.MkdirAll(paths.ConversationsDir, 0o700)
+	_ = os.MkdirAll(paths.PresenceDir, 0o700)
+
+	var presenceCalls atomic.Int32
+	coord := NewCoordinator(paths, Callbacks{
+		GetHubPID: func() int { return 100 },
+	})
+	coord.isPresenceLockedFn = func(string) bool {
+		presenceCalls.Add(1)
+		return false
+	}
+
+	// Non-blocking L1LockSnapshot with uncached currentCID must call c.isPresenceLocked.
+	coord.L1LockSnapshot(nil, cid, true)
+	if presenceCalls.Load() == 0 {
+		t.Fatal("expected L1LockSnapshot non-blocking path to call c.isPresenceLocked")
+	}
+}
+
+func TestExecuteInvalidatesL1BeforeRefreshAndPopulates503Details(t *testing.T) {
+	tmp := t.TempDir()
+	cid := "11111111-2222-3333-4444-555555555555"
+	paths := &config.ResolvedPaths{
+		ConversationsDir:  filepath.Join(tmp, "conversations"),
+		PresenceDir:       filepath.Join(tmp, "presence"),
+		TakeoverEventsDir: filepath.Join(tmp, "takeover_events"),
+	}
+	_ = os.MkdirAll(paths.ConversationsDir, 0o700)
+	_ = os.MkdirAll(paths.PresenceDir, 0o700)
+
+	var genDuringRefresh uint64
+	var coord *Coordinator
+	coord = NewCoordinator(paths, Callbacks{
+		GetHubPID: func() int { return 100 },
+		HubState:  func() string { return "running" },
+		RefreshAndInspect: func(context.Context) map[string]any {
+			coord.l1Mu.Lock()
+			genDuringRefresh = coord.l1Gen
+			// Simulate fresh background scan populating cache during RefreshAndInspect
+			coord.l1TS = time.Now()
+			coord.l1CIDs = []string{}
+			coord.l1Mu.Unlock()
+			return map[string]any{"ok": true, "synced": 1, "stale_count": 0, "hub_busy_count": 0}
+		},
+	})
+	coord.isPresenceLockedFn = func(string) bool { return false }
+
+	// Seed stale L1 cache showing cid locked before Execute.
+	coord.l1Mu.Lock()
+	initialGen := coord.l1Gen
+	coord.l1TS = time.Now()
+	coord.l1CIDs = []string{cid}
+	coord.l1Mu.Unlock()
+
+	tok := "tk_l1_timing"
+	coord.tokenMu.Lock()
+	coord.tokens[tok] = &confirmEntry{
+		CID:        cid,
+		PID:        200,
+		CreateTime: "win:1",
+		Status:     "CASCADE_RUN_STATUS_IDLE",
+		CreatedAt:  time.Now(),
+		ExpiresAt:  time.Now().Add(ConfirmTokenTTL),
+	}
+	coord.tokenMu.Unlock()
+
+	code, body := coord.Execute(context.Background(), cid, tok, false, false)
+	if code != 200 || body["action"] != "taken_over_without_restart" {
+		t.Fatalf("expected 200 taken_over_without_restart, got %d %v", code, body)
+	}
+	if genDuringRefresh <= initialGen {
+		t.Fatalf("expected L1 cache to be invalidated BEFORE RefreshAndInspect (initial=%d, duringRefresh=%d)", initialGen, genDuringRefresh)
+	}
+	coord.l1Mu.Lock()
+	genAfter := coord.l1Gen
+	tsAfter := coord.l1TS
+	coord.l1Mu.Unlock()
+	if genAfter != genDuringRefresh || tsAfter.IsZero() {
+		t.Fatalf("expected fresh L1 cache populated during RefreshAndInspect NOT to be wiped on Execute return (genDuring=%d genAfter=%d tsZero=%v)", genDuringRefresh, genAfter, tsAfter.IsZero())
+	}
+
+	// Verify 503 hub_restart_unavailable carries a user-facing detail string.
+	coord2 := NewCoordinator(paths, Callbacks{
+		GetHubPID: func() int { return 100 },
+		HubState:  func() string { return "running" },
+		RefreshAndInspect: func(context.Context) map[string]any {
+			return map[string]any{"ok": true, "synced": 0, "stale_count": 1, "hub_busy_count": 0}
+		},
+		RequestHubRestart: func() (bool, string, float64) {
+			return false, "hub_restart_unavailable", 0
+		},
+	})
+	coord2.isPresenceLockedFn = func(string) bool { return false }
+	coord2.tokenMu.Lock()
+	coord2.tokens["tk_503"] = &confirmEntry{
+		CID: cid, PID: 200, CreateTime: "win:1", Status: "CASCADE_RUN_STATUS_IDLE",
+		CreatedAt: time.Now(), ExpiresAt: time.Now().Add(ConfirmTokenTTL),
+	}
+	coord2.tokenMu.Unlock()
+	code503, body503 := coord2.Execute(context.Background(), cid, "tk_503", false, true)
+	if code503 != 503 || body503["detail"] == nil || body503["detail"] == "" {
+		t.Fatalf("expected 503 with non-empty detail, got %d %v", code503, body503)
 	}
 }

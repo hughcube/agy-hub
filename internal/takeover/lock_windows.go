@@ -3,7 +3,9 @@
 package takeover
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
@@ -65,7 +67,7 @@ func IsPresenceLockHeld(lockPath string) bool {
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
 		nil,
 		windows.OPEN_EXISTING,
-		windows.FILE_ATTRIBUTE_NORMAL,
+		windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT,
 		0,
 	)
 	if err != nil {
@@ -75,6 +77,14 @@ func IsPresenceLockHeld(lockPath string) bool {
 		return false
 	}
 	defer windows.CloseHandle(h)
+
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		return false
+	}
+	if info.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) != 0 {
+		return false
+	}
 
 	var ov windows.Overlapped
 	// Non-blocking shared lock: does not conflict with concurrent readers, fails if held exclusively.
@@ -87,6 +97,20 @@ func IsPresenceLockHeld(lockPath string) bool {
 
 // FindOSLockOwners queries Windows Restart Manager for PIDs holding an open handle to lockPath.
 func FindOSLockOwners(lockPath string, _ []int) (bool, []int) {
+	st, lerr := os.Lstat(lockPath)
+	if errors.Is(lerr, os.ErrNotExist) {
+		return true, nil
+	}
+	if lerr == nil && st.Mode()&os.ModeSymlink != 0 {
+		return false, nil
+	}
+	p16Attr, err := windows.UTF16PtrFromString(lockPath)
+	if err != nil {
+		return false, nil
+	}
+	if attrs, err := windows.GetFileAttributes(p16Attr); err == nil && attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return false, nil
+	}
 	realPath, err := filepath.EvalSymlinks(lockPath)
 	if err != nil {
 		realPath = lockPath

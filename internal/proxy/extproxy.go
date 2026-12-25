@@ -441,20 +441,45 @@ func (e *ExternalAssetProxy) putMem(it *extCacheItem) {
 	}
 }
 
-func (e *ExternalAssetProxy) getDisk(key string) *extCacheItem {
+func (e *ExternalAssetProxy) getDisk(key, host, remoteURL string) *extCacheItem {
 	if e.diskDir == "" {
 		return nil
 	}
 	metaPath := filepath.Join(e.diskDir, key+".json")
 	binPath := filepath.Join(e.diskDir, key+".bin")
+	mfi, merr := os.Lstat(metaPath)
+	if merr != nil || !mfi.Mode().IsRegular() || mfi.Size() > 64*1024 {
+		return nil
+	}
 	mb, err := os.ReadFile(metaPath)
 	if err != nil {
 		return nil
 	}
 	var meta struct {
-		CT string `json:"ct"`
+		CT   string `json:"ct"`
+		MIME string `json:"mime"`
 	}
-	if json.Unmarshal(mb, &meta) != nil || meta.CT == "" {
+	if json.Unmarshal(mb, &meta) != nil {
+		return nil
+	}
+	rawCT := meta.CT
+	if rawCT == "" {
+		rawCT = meta.MIME
+	}
+	if rawCT == "" {
+		return nil
+	}
+	u, _ := url.Parse(remoteURL)
+	reqPath := ""
+	if u != nil {
+		reqPath = u.Path
+	}
+	ct, allowed := normalizeAndCheckExtMime(host, rawCT, reqPath)
+	if !allowed {
+		return nil
+	}
+	fi, err := os.Lstat(binPath)
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() > MaxExternalAssetBytes {
 		return nil
 	}
 	body, err := os.ReadFile(binPath)
@@ -462,10 +487,10 @@ func (e *ExternalAssetProxy) getDisk(key string) *extCacheItem {
 		return nil
 	}
 	var gz []byte
-	if IsCompressibleContentType(meta.CT) && len(body) >= GzipMinBytes {
+	if IsCompressibleContentType(ct) && len(body) >= GzipMinBytes {
 		gz = assets.GzipBest(body)
 	}
-	it := &extCacheItem{key: key, body: body, gz: gz, ct: meta.CT, size: int64(len(body) + len(gz))}
+	it := &extCacheItem{key: key, body: body, gz: gz, ct: ct, size: int64(len(body) + len(gz))}
 	e.putMem(it)
 	return it
 }
@@ -581,7 +606,7 @@ func (e *ExternalAssetProxy) Fetch(host, remoteURL string) (*extCacheItem, error
 	if it := e.getMem(key); it != nil {
 		return it, nil
 	}
-	if it := e.getDisk(key); it != nil {
+	if it := e.getDisk(key, host, remoteURL); it != nil {
 		return it, nil
 	}
 
@@ -589,7 +614,7 @@ func (e *ExternalAssetProxy) Fetch(host, remoteURL string) (*extCacheItem, error
 		if it := e.getMem(key); it != nil {
 			return it, nil
 		}
-		if it := e.getDisk(key); it != nil {
+		if it := e.getDisk(key, host, remoteURL); it != nil {
 			return it, nil
 		}
 
@@ -645,12 +670,27 @@ func (e *ExternalAssetProxy) Fetch(host, remoteURL string) (*extCacheItem, error
 			return nil, ErrInvalidExtMIME
 		}
 
-		body, err := io.ReadAll(io.LimitReader(resp.Body, MaxExternalAssetBytes+1))
-		if err != nil {
-			return nil, err
-		}
-		if len(body) > MaxExternalAssetBytes {
-			return nil, ErrExtTooLarge
+		var body []byte
+		ce := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+		switch ce {
+		case "gzip", "x-gzip":
+			body, err = ReadBoundedGzipBody(resp.Body, MaxExternalAssetBytes, MaxExternalAssetBytes)
+			if err != nil {
+				if errors.Is(err, errWireTooLarge) || errors.Is(err, errDecompressedTooLarge) {
+					return nil, ErrExtTooLarge
+				}
+				return nil, err
+			}
+		case "", "identity":
+			body, err = io.ReadAll(io.LimitReader(resp.Body, MaxExternalAssetBytes+1))
+			if err != nil {
+				return nil, err
+			}
+			if len(body) > MaxExternalAssetBytes {
+				return nil, ErrExtTooLarge
+			}
+		default:
+			return nil, fmt.Errorf("unsupported external Content-Encoding %q", ce)
 		}
 		if len(body) == 0 {
 			return nil, ErrExtEmptyBody

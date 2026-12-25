@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"sync"
 	"time"
 
@@ -16,16 +17,20 @@ import (
 
 // PTYProcess abstracts a POSIX PTY-attached child process with session/process-group cleanup.
 type PTYProcess struct {
-	pid    int
-	cmd    *exec.Cmd
-	master *os.File
+	pid      int
+	cmd      *exec.Cmd
+	master   *os.File
+	masterFD int
 
 	mu          sync.Mutex
+	activeReads int
+	wantClose   bool
 	exited      bool
 	exitCode    int
 	pgidCleaned bool
 	terminating bool
 	closed      bool
+	ownerGrace  time.Duration
 	waitDone    chan struct{}
 	termDone    chan struct{}
 }
@@ -47,10 +52,16 @@ func SpawnPTY(args []string, env []string, cwd string) (*PTYProcess, error) {
 	if err != nil {
 		return nil, fmt.Errorf("pty.StartWithSize: %w", err)
 	}
+	// Extract the raw fd once and switch it to non-blocking mode. Calling ptmx.Fd()
+	// repeatedly resets O_NONBLOCK to blocking in Go's os package; keeping it
+	// non-blocking lets ReadChunk safely drain remaining bytes on POLLHUP without hanging.
+	masterFD := int(ptmx.Fd())
+	_ = unix.SetNonblock(masterFD, true)
 	p := &PTYProcess{
 		pid:      cmd.Process.Pid,
 		cmd:      cmd,
 		master:   ptmx,
+		masterFD: masterFD,
 		waitDone: make(chan struct{}),
 		termDone: make(chan struct{}),
 	}
@@ -98,27 +109,125 @@ func (p *PTYProcess) Poll() (int, bool) {
 	return 0, false
 }
 
+func readNonBlocking(fd int, buf []byte) (data []byte, eof bool, wouldBlock bool) {
+	for {
+		n, err := unix.Read(fd, buf)
+		if n > 0 {
+			return buf[:n], false, false
+		}
+		if err == nil {
+			return nil, true, false
+		}
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
+			return nil, false, true
+		}
+		// EIO / EBADF / other terminal read errors signify slave hangup/EOF.
+		return nil, true, false
+	}
+}
+
 func (p *PTYProcess) ReadChunk(size int) []byte {
+	if size <= 0 {
+		size = 4096
+	}
 	p.mu.Lock()
 	f := p.master
-	if p.closed || f == nil {
+	if p.closed || p.wantClose || f == nil {
 		p.mu.Unlock()
 		return nil
 	}
+	p.activeReads++
+	fd := p.masterFD
 	p.mu.Unlock()
 
+	defer func() {
+		var closeMaster *os.File
+		p.mu.Lock()
+		p.activeReads--
+		if p.activeReads == 0 && p.wantClose {
+			closeMaster = p.master
+			p.master = nil
+		}
+		p.mu.Unlock()
+		if closeMaster != nil {
+			_ = closeMaster.Close()
+		}
+		runtime.KeepAlive(f)
+	}()
+
 	buf := make([]byte, size)
-	n, err := f.Read(buf)
-	if n > 0 {
-		return buf[:n]
+	pollFds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	for {
+		p.mu.Lock()
+		stop := p.closed || p.wantClose || p.master == nil
+		exited := p.exited
+		p.mu.Unlock()
+		if stop {
+			return nil
+		}
+
+		timeoutMs := 250
+		if exited {
+			// Process already exited; perform a non-blocking drain check so escaped
+			// grandchildren holding the slave PTY fd cannot hang ReadChunk.
+			timeoutMs = 0
+		}
+		pollFds[0].Revents = 0
+		nready, err := unix.Poll(pollFds, timeoutMs)
+		if err != nil {
+			if errors.Is(err, unix.EINTR) {
+				continue
+			}
+			return nil
+		}
+		if nready == 0 {
+			p.mu.Lock()
+			stop = p.closed || p.wantClose || p.master == nil
+			nowExited := p.exited
+			p.mu.Unlock()
+			if stop {
+				return nil
+			}
+			if exited || nowExited {
+				// One final non-blocking read to drain any kernel-buffered bytes after exit.
+				if data, _, _ := readNonBlocking(fd, buf); len(data) > 0 {
+					return data
+				}
+				return nil
+			}
+			continue
+		}
+
+		rev := pollFds[0].Revents
+		if rev&(unix.POLLIN|unix.POLLHUP) != 0 {
+			// Always attempt a non-blocking drain even on POLLHUP without POLLIN:
+			// on macOS (Darwin), closing the last slave fd sets POLLHUP alone even
+			// while unread bytes remain in the PTY master buffer.
+			data, eof, wouldBlock := readNonBlocking(fd, buf)
+			if len(data) > 0 {
+				return data
+			}
+			if eof || rev&unix.POLLHUP != 0 || exited {
+				return nil
+			}
+			if wouldBlock {
+				continue
+			}
+			return nil
+		}
+		if rev&(unix.POLLERR|unix.POLLNVAL) != 0 {
+			return nil
+		}
 	}
-	if err != nil {
-		return nil
-	}
-	return nil
 }
 
 func (p *PTYProcess) TerminateTree(grace time.Duration) {
+	if grace < 500*time.Millisecond {
+		grace = 500 * time.Millisecond
+	}
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -126,14 +235,19 @@ func (p *PTYProcess) TerminateTree(grace time.Duration) {
 	}
 	if p.terminating {
 		done := p.termDone
+		waitGrace := p.ownerGrace
+		if grace > waitGrace {
+			waitGrace = grace
+		}
 		p.mu.Unlock()
 		select {
 		case <-done:
-		case <-time.After(grace + 5*time.Second):
+		case <-time.After(waitGrace + 6*time.Second):
 		}
 		return
 	}
 	p.terminating = true
+	p.ownerGrace = grace
 	pid := p.pid
 	sentTerm := false
 	if !p.exited && !p.pgidCleaned && pid > 0 {
@@ -165,12 +279,16 @@ func (p *PTYProcess) TerminateTree(grace time.Duration) {
 		p.pgidCleaned = true
 		_ = unix.Kill(-pid, unix.SIGKILL)
 	}
-	f := p.master
-	p.master = nil
+	p.wantClose = true
+	var closeMaster *os.File
+	if p.activeReads == 0 {
+		closeMaster = p.master
+		p.master = nil
+	}
 	p.mu.Unlock()
 
-	if f != nil {
-		_ = f.Close()
+	if closeMaster != nil {
+		_ = closeMaster.Close()
 	}
 	select {
 	case <-p.waitDone:

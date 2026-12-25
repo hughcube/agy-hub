@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"runtime/debug"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -21,7 +23,14 @@ import (
 )
 
 // RunDaemon executes the main supervisor loop (foreground or --daemon) with 2-phase shutdown and self-handoff restart.
-func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noProbe bool, rawRunArgs []string) int {
+func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noProbe bool, rawRunArgs []string) (exitCode int) {
+	defer func() {
+		if r := recover(); r != nil {
+			msg := fmt.Sprintf("[%s] agy-hub daemon panic: %v\n%s\n", time.Now().Format(time.RFC3339), r, string(debug.Stack()))
+			service.AppendErrLogLine(paths.ErrLogFile, config.RedactSecrets(msg))
+			exitCode = 1
+		}
+	}()
 	if noProbe {
 		cfg.NetworkProbe.Enabled = false
 	}
@@ -42,18 +51,26 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 		time.Sleep(50 * time.Millisecond)
 	}
 	if lock == nil {
-		fmt.Fprintf(os.Stderr, "another agy-hub instance is already running for profile %s\n", paths.ProfileID)
+		if rpid, _ := service.GetRunningPID(paths); rpid > 0 {
+			fmt.Fprintf(os.Stderr, "another agy-hub instance is already running for profile %s (PID %d)\n", paths.ProfileID, rpid)
+		} else {
+			fmt.Fprintf(os.Stderr, "another agy-hub instance is already running for profile %s\n", paths.ProfileID)
+		}
 		return 1
+	}
+	// Detach console only after acquiring the instance lock so duplicate manual runs still print errors to stderr.
+	if daemonMode {
+		service.DetachConsoleForDaemon()
 	}
 
 	closeLogs := service.SetupLogger(cfg, paths, !daemonMode)
 	startedAt := float64(time.Now().UnixNano()) / 1e9
 	_ = service.WritePIDFile(paths, os.Getpid())
-	// Only remove stale stop.flag (>1s old) to avoid racing with an immediate external stop command.
+	// Only remove stale stop.flag / restart.flag (>1s old) to avoid racing with an immediate external command.
 	if st, err := os.Lstat(paths.StopFlag); err == nil && st.Mode()&os.ModeSymlink == 0 && time.Since(st.ModTime()) > time.Second {
 		_ = os.Remove(paths.StopFlag)
 	}
-	if st, err := os.Lstat(paths.RestartFlag); err == nil && st.Mode()&os.ModeSymlink == 0 {
+	if st, err := os.Lstat(paths.RestartFlag); err == nil && st.Mode()&os.ModeSymlink == 0 && time.Since(st.ModTime()) > time.Second {
 		_ = os.Remove(paths.RestartFlag)
 	}
 
@@ -89,13 +106,17 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 		stateMu.Lock()
 		defer stateMu.Unlock()
 		bootReady, sessReady, authUpd := auth.Snapshot()
+		hubMode := cfg.Hub.Mode
+		if hubMode == "" {
+			hubMode = "default"
+		}
 		st := &service.DaemonState{
 			DaemonPID:      os.Getpid(),
 			StartedAt:      startedAt,
 			LaunchMode:     cfg.LaunchMode,
-			HubMode:        cfg.Hub.Mode,
+			HubMode:        hubMode,
 			PermissionMode: cfg.Hub.PermissionMode,
-			Sandbox:        cfg.Hub.Sandbox,
+			Sandbox:        cfg.Hub.Sandbox || cfg.Hub.PermissionMode == "sandbox",
 			BootstrapReady: bootReady,
 			SessionReady:   sessReady,
 			AuthUpdatedAt:  authUpd,
@@ -110,11 +131,10 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 			st.AgyServerVersion = hubSup.ServerVersion()
 		}
 		if tunSup != nil {
-			st.SSHBackend = tunSup.Backend()
-			st.SSHPID = tunSup.PID()
-			st.SSHPIDCTime = tunSup.PIDCreateTime()
 			st.SSHState = tunSup.State()
 			st.SSHReconnects = tunSup.Reconnects()
+		} else {
+			st.SSHState = "disabled"
 		}
 		if syncSup != nil {
 			ss := syncSup.StatusSnapshot()
@@ -129,15 +149,7 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 	}
 
 	if cfg.TunnelEnabled() {
-		var err error
-		tunSup, err = tunnel.NewSupervisor(cfg, paths, "", writeState)
-		if err != nil {
-			slog.Error("failed to initialize SSH tunnel supervisor", "error", err)
-			closeLogs()
-			lock.Release()
-			_ = os.Remove(paths.PIDFile)
-			return 1
-		}
+		tunSup = tunnel.NewSupervisor(cfg, paths, writeState)
 	}
 
 	if cfg.Sync.Enabled && cfg.Sync.IntervalSecs > 0 {
@@ -166,8 +178,9 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 	)
 
 	takeCoord = takeover.NewCoordinator(paths, takeover.Callbacks{
-		GetHubPID: func() int { return hubSup.PID() },
-		RestartStatus: func() (bool, float64) { return hubSup.RestartStatus() },
+		GetHubPID:         func() int { return hubSup.PID() },
+		HubState:          hubSup.State,
+		RestartStatus:     func() (bool, float64) { return hubSup.RestartStatus() },
 		RequestHubRestart: func() (bool, string, float64) { return hubSup.RequestRestart() },
 		SyncStatusSnapshot: func(cid string) syncer.SyncStatusResponse {
 			if syncSup == nil {
@@ -240,13 +253,11 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 				return out
 			},
 			HubRefreshHandler: func(ctx context.Context, force, reloadAnyway, confirmRestart bool) (int, map[string]any) {
-				refreshFn := func(c context.Context) map[string]any {
-					if syncSup != nil {
-						return syncSup.RefreshAndInspect(c)
-					}
-					return map[string]any{"ok": true, "synced": 0, "stale_count": 0, "hub_busy_count": 0}
+				var refreshFn func(context.Context) map[string]any
+				if syncSup != nil {
+					refreshFn = syncSup.RefreshAndInspect
 				}
-				return executeHubRefresh(ctx, hubSup.RestartStatus, refreshFn, hubSup.RequestRestart, force, reloadAnyway, confirmRestart)
+				return executeHubRefresh(ctx, hubSup.State, hubSup.RestartStatus, refreshFn, hubSup.RequestRestart, force, reloadAnyway, confirmRestart)
 			},
 			TakeoverInspect: func(ctx context.Context, cid string) (int, map[string]any) {
 				return takeCoord.Inspect(ctx, cid)
@@ -286,6 +297,8 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 	var restartReq *service.RestartRequest
 	pollTicker := time.NewTicker(150 * time.Millisecond)
 	defer pollTicker.Stop()
+	stateTicker := time.NewTicker(5 * time.Second)
+	defer stateTicker.Stop()
 
 waitLoop:
 	for {
@@ -293,6 +306,8 @@ waitLoop:
 		case sig := <-sigCh:
 			slog.Info("received OS signal; shutting down", "signal", sig.String())
 			break waitLoop
+		case <-stateTicker.C:
+			writeState()
 		case <-pollTicker.C:
 			if st, err := os.Lstat(paths.StopFlag); err == nil && st.Mode()&os.ModeSymlink == 0 {
 				slog.Info("stop.flag detected; shutting down cleanly")
@@ -363,12 +378,7 @@ waitLoop:
 			lastErr = res.Error
 			time.Sleep(500 * time.Millisecond)
 		}
-		if st, err := os.Lstat(paths.ErrLogFile); err != nil || st.Mode()&os.ModeSymlink == 0 {
-			if ef, err := os.OpenFile(paths.ErrLogFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
-				_, _ = fmt.Fprintf(ef, "[%s] self-handoff restart failed after 3 attempts: %s\n", time.Now().Format(time.RFC3339), lastErr)
-				_ = ef.Close()
-			}
-		}
+		service.AppendErrLogLine(paths.ErrLogFile, fmt.Sprintf("[%s] self-handoff restart failed after 3 attempts: %s\n", time.Now().Format(time.RFC3339), config.RedactSecrets(lastErr)))
 		return 1
 	}
 	return 0
@@ -376,6 +386,7 @@ waitLoop:
 
 func executeHubRefresh(
 	ctx context.Context,
+	hubState func() string,
 	restartStatus func() (bool, float64),
 	refreshAndInspect func(context.Context) map[string]any,
 	requestRestart func() (bool, string, float64),
@@ -385,25 +396,49 @@ func executeHubRefresh(
 	if reloading {
 		return 409, map[string]any{"ok": false, "action": "restarting", "reason": "restarting", "reloading": true}
 	}
-	inspect := refreshAndInspect(ctx)
-	if okVal, _ := inspect["ok"].(bool); !okVal && !force {
-		return 503, inspect
-	}
-	staleCnt, _ := inspect["stale_count"].(int)
-	busyCnt, _ := inspect["hub_busy_count"].(int)
-	syncedCnt, _ := inspect["synced"].(int)
-	if staleCnt == 0 && !reloadAnyway && !force {
-		action := "noop"
-		if syncedCnt > 0 {
-			action = "synced"
+	if hubState != nil {
+		st := strings.TrimSpace(hubState())
+		if st == "soft_restarting" || st == "starting" || st == "restarting" {
+			return 409, map[string]any{"ok": false, "action": "restarting", "reason": "restarting", "reloading": true}
 		}
-		return 200, map[string]any{"ok": true, "action": action, "synced": syncedCnt, "stale_count": 0, "hub_busy_count": busyCnt}
+		if st != "" && st != "running" {
+			return 503, map[string]any{"ok": false, "reason": "hub_not_ready"}
+		}
 	}
-	if busyCnt > 0 && !force {
-		return 409, map[string]any{"ok": false, "reason": "hub_busy", "synced": syncedCnt, "stale_count": staleCnt, "hub_busy_count": busyCnt}
-	}
-	if !confirmRestart && !force {
-		return 409, map[string]any{"ok": false, "reason": "restart_confirm_required", "synced": syncedCnt, "stale_count": staleCnt, "hub_busy_count": busyCnt}
+	var syncedCnt, staleCnt, busyCnt int
+	if refreshAndInspect == nil {
+		if !confirmRestart && !force {
+			return 409, map[string]any{
+				"ok":               false,
+				"action":           "confirm_required",
+				"requires_restart": true,
+				"reason":           "restart_confirm_required",
+				"synced":           0,
+				"stale_count":      0,
+				"hub_busy_count":   0,
+			}
+		}
+	} else {
+		inspect := refreshAndInspect(ctx)
+		if okVal, _ := inspect["ok"].(bool); !okVal && !force {
+			return 503, inspect
+		}
+		staleCnt, _ = inspect["stale_count"].(int)
+		busyCnt, _ = inspect["hub_busy_count"].(int)
+		syncedCnt, _ = inspect["synced"].(int)
+		if staleCnt == 0 && !reloadAnyway && !force {
+			action := "noop"
+			if syncedCnt > 0 {
+				action = "synced"
+			}
+			return 200, map[string]any{"ok": true, "action": action, "synced": syncedCnt, "stale_count": 0, "hub_busy_count": busyCnt}
+		}
+		if busyCnt > 0 && !force {
+			return 409, map[string]any{"ok": false, "action": "confirm_required", "requires_restart": true, "reason": "hub_busy", "synced": syncedCnt, "stale_count": staleCnt, "hub_busy_count": busyCnt}
+		}
+		if !confirmRestart && !force {
+			return 409, map[string]any{"ok": false, "action": "confirm_required", "requires_restart": true, "reason": "restart_confirm_required", "synced": syncedCnt, "stale_count": staleCnt, "hub_busy_count": busyCnt}
+		}
 	}
 	if cd > 0 {
 		return 429, map[string]any{"ok": false, "reason": "cooldown", "cooldown_remaining_secs": cd}
@@ -429,9 +464,6 @@ func buildHandoffRunArgs(baseArgs []string, paths *config.ResolvedPaths, req *se
 		if req.LaunchMode != "" {
 			overrideVal["--launch-mode"] = req.LaunchMode
 		}
-		if req.SSHBackend != "" {
-			overrideVal["--ssh-backend"] = req.SSHBackend
-		}
 		if req.HubPort > 0 {
 			overrideVal["--hub-port"] = fmt.Sprintf("%d", req.HubPort)
 		}
@@ -446,12 +478,15 @@ func buildHandoffRunArgs(baseArgs []string, paths *config.ResolvedPaths, req *se
 	valFlags := map[string]bool{
 		"--config": true, "-c": true, "--home": true, "--log-file": true,
 		"--log-level": true, "--run-dir": true, "--cache-dir": true, "--agy-bin": true,
-		"--launch-mode": true, "--ssh-backend": true, "--hub-port": true,
+		"--launch-mode": true, "--hub-port": true,
 		"--proxy-port": true, "--proxy-host": true,
 	}
 
 	if len(baseArgs) == 0 {
-		baseArgs = []string{"run", "--daemon", "--config", paths.ConfigFile}
+		baseArgs = []string{"run", "--daemon"}
+		if st, err := os.Stat(paths.ConfigFile); err == nil && !st.IsDir() {
+			baseArgs = append(baseArgs, "--config", paths.ConfigFile)
+		}
 	}
 
 	out := make([]string, 0, len(baseArgs)+6)
@@ -459,7 +494,12 @@ func buildHandoffRunArgs(baseArgs []string, paths *config.ResolvedPaths, req *se
 	hasNoProbe := false
 	for i := 0; i < len(baseArgs); i++ {
 		tok := baseArgs[i]
-		if tok == "--no-probe" {
+		if tok == "--no-probe" || strings.HasPrefix(tok, "--no-probe=") {
+			curVal := true
+			if strings.HasPrefix(tok, "--no-probe=") {
+				v := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(tok, "--no-probe=")))
+				curVal = v != "false" && v != "0"
+			}
 			if req != nil && req.NoProbe != nil {
 				if *req.NoProbe {
 					out = append(out, "--no-probe")
@@ -467,9 +507,23 @@ func buildHandoffRunArgs(baseArgs []string, paths *config.ResolvedPaths, req *se
 				}
 				continue
 			}
-			out = append(out, tok)
-			hasNoProbe = true
+			if curVal {
+				out = append(out, "--no-probe")
+				hasNoProbe = true
+			}
 			continue
+		}
+		if eqIdx := strings.IndexByte(tok, '='); eqIdx > 0 {
+			flagName := tok[:eqIdx]
+			if valFlags[flagName] {
+				if rep, ok := overrideVal[flagName]; ok {
+					out = append(out, flagName, rep)
+					seen[flagName] = true
+				} else {
+					out = append(out, flagName, tok[eqIdx+1:])
+				}
+				continue
+			}
 		}
 		if valFlags[tok] && i+1 < len(baseArgs) {
 			if rep, ok := overrideVal[tok]; ok {
@@ -483,7 +537,7 @@ func buildHandoffRunArgs(baseArgs []string, paths *config.ResolvedPaths, req *se
 		}
 		out = append(out, tok)
 	}
-	for _, k := range []string{"--launch-mode", "--ssh-backend", "--hub-port", "--proxy-port", "--proxy-host"} {
+	for _, k := range []string{"--launch-mode", "--hub-port", "--proxy-port", "--proxy-host"} {
 		if rep, ok := overrideVal[k]; ok && !seen[k] {
 			out = append(out, k, rep)
 		}

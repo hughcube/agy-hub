@@ -3,6 +3,7 @@
 package ptyproc
 
 import (
+	"log/slog"
 	"sync"
 	"unsafe"
 
@@ -57,5 +58,9 @@ func AssignPIDToJob(pid int) bool {
 		return false
 	}
 	defer windows.CloseHandle(h)
-	return windows.AssignProcessToJobObject(job, h) == nil
+	if err := windows.AssignProcessToJobObject(job, h); err != nil {
+		slog.Warn("AssignProcessToJobObject failed for child PID", "pid", pid, "error", err)
+		return false
+	}
+	return true
 }

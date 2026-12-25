@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -81,12 +82,15 @@ func TestPortCollisionAndUnknownKeyRejection(t *testing.T) {
 }
 
 func TestSecretRedaction(t *testing.T) {
-	in := `http://localhost:4400/#t=AbCdEf1234567890 Authorization: Bearer secret_token_value https://user:pass123@proxy.example:8080/a?token=xyz999`
+	in := `http://localhost:4400/#t=AbCdEf1234567890 Authorization: Bearer secret_token_value "Authorization": "Basic dXNlcjpwYXNz" https://user:pass123@proxy.example:8080/a?token=xyz999&keep=1`
 	out := RedactSecrets(in)
-	for _, leak := range []string{"AbCdEf1234567890", "secret_token_value", "pass123", "xyz999"} {
+	for _, leak := range []string{"AbCdEf1234567890", "secret_token_value", "dXNlcjpwYXNz", "pass123", "xyz999"} {
 		if strings.Contains(out, leak) {
 			t.Fatalf("secret %q leaked in redacted output: %s", leak, out)
 		}
+	}
+	if !strings.Contains(out, "&keep=1") {
+		t.Fatalf("expected non-secret query param &keep=1 to be preserved, got: %s", out)
 	}
 }
 
@@ -256,7 +260,6 @@ func TestStrictValidationNoSilentDefaults(t *testing.T) {
 		{"log_level_empty", `{"logging": {"level": ""}}`},
 		{"perm_mode_empty", `{"hub": {"permission_mode": ""}}`},
 		{"server_mode_empty", `{"hub": {"server_mode": ""}}`},
-		{"ssh_backend_empty", `{"ssh": {"backend": ""}}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -352,11 +355,41 @@ func TestMinimalStarterConfigAndSparseTunnelInference(t *testing.T) {
 		}
 	}
 	sshSec, _ := m["ssh"].(map[string]any)
+	if _, hasEnabled := sshSec["enabled"]; hasEnabled {
+		t.Fatalf("starter config must omit ssh.enabled so launch_mode=tunnel auto-enables SSH, got:\n%s", string(raw))
+	}
 	if sshSec["key_path"] != "tunnel.key" {
 		t.Fatalf("expected starter config to declare explicit ssh.key_path=tunnel.key, got %#v", sshSec["key_path"])
 	}
-	if _, _, err := Load(Overrides{ConfigFile: cfgPath, HomeDir: tmp}, true); err != nil {
+	initCfg, _, err := Load(Overrides{ConfigFile: cfgPath, HomeDir: tmp}, true)
+	if err != nil {
 		t.Fatalf("starter config must load and validate cleanly: %v", err)
+	}
+	if initCfg.SSH.Enabled || initCfg.TunnelEnabled() {
+		t.Fatalf("fresh local starter config must have SSH disabled, got enabled=%v tunnel=%v", initCfg.SSH.Enabled, initCfg.TunnelEnabled())
+	}
+
+	// Editing ONLY launch_mode="tunnel" (plus required public_url and ssh fields) in the starter JSON must auto-enable SSH.
+	m["launch_mode"] = "tunnel"
+	m["public_url"] = "https://agy.example.com/"
+	sshSec["host"] = "tunnel.example.com"
+	sshSec["user"] = "tunnel"
+	sshSec["remote_port"] = 50205
+	sshSec["host_key"] = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyData1234567890"
+	editedRaw, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	editedPath := filepath.Join(tmp, "starter_edited_tunnel.json")
+	if err := os.WriteFile(editedPath, editedRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	editedCfg, _, err := Load(Overrides{ConfigFile: editedPath, HomeDir: tmp}, true)
+	if err != nil {
+		t.Fatalf("edited starter tunnel config failed validation: %v", err)
+	}
+	if !editedCfg.SSH.Enabled || !editedCfg.TunnelEnabled() {
+		t.Fatalf("expected edited starter config with launch_mode=tunnel to auto-enable SSH, got enabled=%v tunnel=%v", editedCfg.SSH.Enabled, editedCfg.TunnelEnabled())
 	}
 
 	// Tunnel mode without explicit ssh.enabled must automatically enable SSH.
@@ -432,5 +465,344 @@ func TestDefaultConfigAndStateDirsSeparated(t *testing.T) {
 	customPaths := ResolvePaths(cfg, customHome, filepath.Join(customHome, "config.json"), Overrides{})
 	if customPaths.RunDir != filepath.Join(customHome, "run") {
 		t.Fatalf("expected custom home RunDir self-contained, got %q", customPaths.RunDir)
+	}
+}
+
+func TestRejectUnexpectedNulls(t *testing.T) {
+	tmp := t.TempDir()
+	badCases := []struct {
+		name string
+		json string
+	}{
+		{"hub_port_null", `{"hub_port": null}`},
+		{"launch_mode_null", `{"launch_mode": null}`},
+		{"ssh_enabled_null", `{"ssh": {"enabled": null}}`},
+		{"sync_enabled_null", `{"sync": {"enabled": null}}`},
+		{"sync_db_path_null", `{"sync": {"db_path": null}}`},
+		{"hub_section_null", `{"hub": null}`},
+		{"hub_env_null", `{"hub": {"env": null}}`},
+		{"add_dirs_elem_null", `{"hub": {"add_dirs": ["a", null]}}`},
+		{"extra_args_elem_null", `{"hub": {"extra_args": [null]}}`},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(tmp, tc.name+".json")
+			if err := os.WriteFile(p, []byte(tc.json), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, _, err := Load(Overrides{ConfigFile: p}, true)
+			if err == nil {
+				t.Fatalf("expected null rejection for %s", tc.name)
+			}
+			var ve *ValidationError
+			if !errors.As(err, &ve) {
+				t.Fatalf("expected *ValidationError, got %T: %v", err, err)
+			}
+		})
+	}
+
+	// Map values inside hub.env ARE allowed to be null.
+	okPath := filepath.Join(tmp, "hub_env_value_null.json")
+	if err := os.WriteFile(okPath, []byte(`{"hub": {"env": {"UNSET_ME": null, "KEEP_ME": "1"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err := Load(Overrides{ConfigFile: okPath}, true)
+	if err != nil {
+		t.Fatalf("expected hub.env null value to be allowed, got: %v", err)
+	}
+	if val, ok := cfg.Hub.Env["UNSET_ME"]; !ok || val != nil {
+		t.Fatalf("expected UNSET_ME=nil in Hub.Env, got %v (present=%v)", val, ok)
+	}
+}
+
+func TestRawControlCharsAndQuotesExtended(t *testing.T) {
+	tmp := t.TempDir()
+	cases := []struct {
+		name string
+		json string
+	}{
+		{"launch_mode_nl", `{"launch_mode": "local\n"}`},
+		{"hub_host_cr", `{"hub_host": "127.0.0.1\r"}`},
+		{"proxy_host_nl", `{"proxy_host": "127.0.0.1\n"}`},
+		{"logging_level_nl", `{"logging": {"level": "info\n"}}`},
+		{"hub_perm_mode_cr", `{"hub": {"permission_mode": "default\r"}}`},
+		{"hub_server_mode_nl", `{"hub": {"server_mode": "default\n"}}`},
+		{"probe_method_nl", `{"network_probe": {"method": "HEAD\n"}}`},
+		{"probe_on_timeout_cr", `{"network_probe": {"on_timeout": "proceed\r"}}`},
+		{"ssh_host_nl", `{"ssh": {"host": "example.com\n"}}`},
+		{"ssh_user_cr", `{"ssh": {"user": "tunnel\r"}}`},
+		{"ssh_host_key_nl", `{"ssh": {"host_key": "ssh-ed25519 AAAA\n"}}`},
+		{"ssh_ciphers_nl", `{"ssh": {"ciphers": "aes128-gcm@openssh.com\n"}}`},
+		{"ssh_key_path_nl", `{"ssh": {"key_path": "id_ed25519\n"}}`},
+		{"ssh_known_hosts_cr", `{"ssh": {"known_hosts_path": "kh\r"}}`},
+		{"ssh_key_path_quote", `{"ssh": {"key_path": "bad\"key"}}`},
+		{"ssh_known_hosts_quote", `{"ssh": {"known_hosts_path": "bad\"kh"}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(tmp, tc.name+".json")
+			if err := os.WriteFile(p, []byte(tc.json), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, _, err := Load(Overrides{ConfigFile: p}, true)
+			if err == nil {
+				t.Fatalf("expected rejection for %s", tc.name)
+			}
+			var ve *ValidationError
+			if !errors.As(err, &ve) {
+				t.Fatalf("expected *ValidationError, got %T: %v", err, err)
+			}
+		})
+	}
+}
+
+func TestStrictEnvPortValidation(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.json")
+	if err := SaveStarter(cfgPath); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, bad := range []string{"abc", "0", "-1", "65536"} {
+		t.Run("hub_port_"+bad, func(t *testing.T) {
+			t.Setenv("AGY_HUB_PORT", bad)
+			_, _, err := Load(Overrides{ConfigFile: cfgPath, HomeDir: tmp}, true)
+			if err == nil {
+				t.Fatalf("expected ValidationError for AGY_HUB_PORT=%q", bad)
+			}
+			var ve *ValidationError
+			if !errors.As(err, &ve) {
+				t.Fatalf("expected *ValidationError, got %T: %v", err, err)
+			}
+		})
+		t.Run("proxy_port_"+bad, func(t *testing.T) {
+			t.Setenv("AGY_HUB_PROXY_PORT", bad)
+			_, _, err := Load(Overrides{ConfigFile: cfgPath, HomeDir: tmp}, true)
+			if err == nil {
+				t.Fatalf("expected ValidationError for AGY_HUB_PROXY_PORT=%q", bad)
+			}
+			var ve *ValidationError
+			if !errors.As(err, &ve) {
+				t.Fatalf("expected *ValidationError, got %T: %v", err, err)
+			}
+		})
+	}
+
+	t.Setenv("AGY_HUB_PORT", "4550")
+	t.Setenv("AGY_HUB_PROXY_PORT", "4551")
+	cfg, _, err := Load(Overrides{ConfigFile: cfgPath, HomeDir: tmp}, true)
+	if err != nil {
+		t.Fatalf("expected valid env ports to succeed: %v", err)
+	}
+	if cfg.HubPort != 4550 || cfg.ProxyPort != 4551 {
+		t.Fatalf("expected env ports 4550/4551, got %d/%d", cfg.HubPort, cfg.ProxyPort)
+	}
+}
+
+func TestEnsureFileValidatesExistingConfig(t *testing.T) {
+	tmp := t.TempDir()
+	badPath := filepath.Join(tmp, "bad.json")
+	badJSON := `{"hub_port": 99999}`
+	if err := os.WriteFile(badPath, []byte(badJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, created, err := EnsureFile(badPath)
+	if err == nil || created {
+		t.Fatalf("expected EnsureFile to reject existing invalid config (created=%v, err=%v)", created, err)
+	}
+	var ve *ValidationError
+	if !errors.As(err, &ve) {
+		t.Fatalf("expected *ValidationError, got %T: %v", err, err)
+	}
+	raw, _ := os.ReadFile(badPath)
+	if string(raw) != badJSON {
+		t.Fatalf("EnsureFile must not overwrite existing invalid file")
+	}
+}
+
+func TestExpandPathTildeUser(t *testing.T) {
+	// Unknown user must be preserved safely without prepending baseDir.
+	unknown := "~agy_nonexistent_user_987654/sub/dir"
+	gotUnknown := ExpandPath(unknown, filepath.Join(t.TempDir(), "base"))
+	if gotUnknown != filepath.Clean(unknown) {
+		t.Fatalf("expected unknown ~user path preserved as %q, got %q", filepath.Clean(unknown), gotUnknown)
+	}
+
+	cur, err := user.Current()
+	if err != nil || cur.HomeDir == "" {
+		t.Skip("user.Current() unavailable in environment")
+	}
+	// On Windows user.Current().Username may include DOMAIN\; test short name if lookup succeeds.
+	lookupName := cur.Username
+	if idx := strings.LastIndexAny(lookupName, `\/`); idx >= 0 {
+		short := lookupName[idx+1:]
+		if u, err := user.Lookup(short); err == nil && u.HomeDir != "" {
+			lookupName = short
+		}
+	}
+	if u, err := user.Lookup(lookupName); err == nil && u.HomeDir != "" && !strings.ContainsAny(lookupName, `/\`) {
+		gotUser := ExpandPath("~"+lookupName+"/sub/file.txt", "")
+		wantUser := filepath.Join(u.HomeDir, "sub", "file.txt")
+		if gotUser != wantUser {
+			t.Fatalf("ExpandPath(~user/...) mismatch: want %q, got %q", wantUser, gotUser)
+		}
+		gotOnly := ExpandPath("~"+lookupName, "")
+		if gotOnly != filepath.Clean(u.HomeDir) {
+			t.Fatalf("ExpandPath(~user) mismatch: want %q, got %q", filepath.Clean(u.HomeDir), gotOnly)
+		}
+	}
+}
+
+func TestLoadForValidateControlCharsAndCollectsAllTunnelErrors(t *testing.T) {
+	tmp := t.TempDir()
+
+	// 1) Raw control character in launch_mode must be caught BEFORE normalizeConfig trims it.
+	ctrlPath := filepath.Join(tmp, "ctrl.json")
+	if err := os.WriteFile(ctrlPath, []byte(`{"launch_mode": "local\n"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, _, errs := LoadForValidate(ctrlPath, true, Overrides{HomeDir: tmp})
+	if len(errs) == 0 {
+		t.Fatal("expected LoadForValidate to reject raw control character in launch_mode")
+	}
+	joined := errors.Join(errs...).Error()
+	if !strings.Contains(joined, "launch_mode") || !strings.Contains(joined, "control characters") {
+		t.Fatalf("expected launch_mode control character error, got: %v", errs)
+	}
+	for _, e := range errs {
+		var ve *ValidationError
+		if !errors.As(e, &ve) {
+			t.Fatalf("expected every error to be *ValidationError, got %T: %v", e, e)
+		}
+	}
+
+	// 2) Missing/invalid tunnel fields must ALL be collected together rather than stopping at first failure.
+	tunPath := filepath.Join(tmp, "tunnel_missing_all.json")
+	if err := os.WriteFile(tunPath, []byte(`{
+		"launch_mode": "tunnel",
+		"ssh": {
+			"port": 0,
+			"remote_port": 0,
+			"keepalive_interval": 0,
+			"connect_timeout": 0,
+			"ciphers": "-bad"
+		}
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, _, tunErrs := LoadForValidate(tunPath, true, Overrides{HomeDir: tmp})
+	if len(tunErrs) < 6 {
+		t.Fatalf("expected all tunnel errors to be collected together, got %d: %v", len(tunErrs), tunErrs)
+	}
+	tunMsg := errors.Join(tunErrs...).Error()
+	for _, want := range []string{
+		"public_url",
+		"ssh.port",
+		"ssh.remote_port",
+		"ssh.keepalive_interval",
+		"ssh.connect_timeout",
+		"ssh.host and ssh.user",
+		"ssh.host_key",
+		"ssh.ciphers",
+	} {
+		if !strings.Contains(tunMsg, want) {
+			t.Fatalf("expected collected validation errors to include %q, got:\n%s", want, tunMsg)
+		}
+	}
+	for _, e := range tunErrs {
+		var ve *ValidationError
+		if !errors.As(e, &ve) {
+			t.Fatalf("expected *ValidationError, got %T: %v", e, e)
+		}
+	}
+}
+
+func TestNoProbeOverrideSkipsProbeURLValidation(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "bad_probe.json")
+	if err := os.WriteFile(cfgPath, []byte(`{
+		"launch_mode": "local",
+		"network_probe": {
+			"enabled": true,
+			"url": "ftp://invalid.example.com/"
+		}
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Without NoProbe, validation fails.
+	if _, _, err := Load(Overrides{HomeDir: tmp, ConfigFile: cfgPath}, true); err == nil {
+		t.Fatal("expected invalid network_probe.url to fail without NoProbe")
+	}
+
+	// With NoProbe: true, network_probe.enabled is forced false before Validate().
+	cfg, _, err := Load(Overrides{HomeDir: tmp, ConfigFile: cfgPath, NoProbe: true}, true)
+	if err != nil {
+		t.Fatalf("expected NoProbe override to allow loading config with invalid probe URL, got: %v", err)
+	}
+	if cfg.NetworkProbe.Enabled {
+		t.Fatal("expected cfg.NetworkProbe.Enabled to be false when Overrides.NoProbe is true")
+	}
+	if _, _, errs := LoadForValidate(cfgPath, true, Overrides{HomeDir: tmp, NoProbe: true}); len(errs) != 0 {
+		t.Fatalf("expected LoadForValidate with NoProbe=true to succeed, got: %v", errs)
+	}
+}
+
+func TestRejectUnexpectedNullsCaseInsensitiveHubEnv(t *testing.T) {
+	tmp := t.TempDir()
+	okPath := filepath.Join(tmp, "case_hub_env.json")
+	if err := os.WriteFile(okPath, []byte(`{"Hub": {"Env": {"FOO": null, "BAR": "1"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err := Load(Overrides{HomeDir: tmp, ConfigFile: okPath}, true)
+	if err != nil {
+		t.Fatalf("expected case-insensitive Hub.Env null value to be accepted, got: %v", err)
+	}
+	if v, ok := cfg.Hub.Env["FOO"]; !ok || v != nil {
+		t.Fatalf("expected FOO=nil in Hub.Env, got %v (present=%v)", v, ok)
+	}
+	if v := cfg.Hub.Env["BAR"]; v == nil || *v != "1" {
+		t.Fatalf("expected BAR=1 in Hub.Env, got %v", v)
+	}
+}
+
+func TestValidationErrorsRedactURLSecretsAndRejectLegacySSHFields(t *testing.T) {
+	tmp := t.TempDir()
+
+	// public_url and network_probe.url errors must redact credentials.
+	badURLPath := filepath.Join(tmp, "bad_urls.json")
+	if err := os.WriteFile(badURLPath, []byte(`{
+		"launch_mode": "local",
+		"public_url": "ftp://alice:supersecret@public.example.com/",
+		"network_probe": {
+			"enabled": true,
+			"url": "ftp://bob:anothersecret@probe.example.com/"
+		}
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, _, errs := LoadForValidate(badURLPath, true, Overrides{HomeDir: tmp})
+	if len(errs) < 2 {
+		t.Fatalf("expected both public_url and network_probe.url errors, got: %v", errs)
+	}
+	msg := errors.Join(errs...).Error()
+	for _, secret := range []string{"supersecret", "anothersecret"} {
+		if strings.Contains(msg, secret) {
+			t.Fatalf("validation error leaked secret %q: %s", secret, msg)
+		}
+	}
+	if !strings.Contains(msg, "[REDACTED]") {
+		t.Fatalf("expected [REDACTED] in validation error, got: %s", msg)
+	}
+
+	// Scheme A: legacy ssh.backend and ssh.executable must be rejected as unknown fields.
+	for _, field := range []string{`{"ssh":{"backend":"openssh"}}`, `{"ssh":{"executable":"/usr/bin/ssh"}}`} {
+		p := filepath.Join(tmp, "legacy_ssh.json")
+		if err := os.WriteFile(p, []byte(field), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := Load(Overrides{HomeDir: tmp, ConfigFile: p}, true); err == nil {
+			t.Fatalf("expected legacy ssh field %s to be rejected under Scheme A", field)
+		}
 	}
 }

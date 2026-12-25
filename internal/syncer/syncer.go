@@ -911,6 +911,35 @@ func (s *Supervisor) rpcPost(ctx context.Context, method string, payload map[str
 	return out, resp.StatusCode, nil
 }
 
+// rpcPostDiscard posts an RPC request and streams/discards the response body without JSON decoding.
+// Used for pre-warming large conversations (>16MB) so they never trigger truncation errors or memory spikes.
+func (s *Supervisor) rpcPostDiscard(ctx context.Context, method string, payload map[string]any, session string, timeout time.Duration) (int, error) {
+	hp := config.FormatHostPort(config.DialHost(s.cfg.HubHost), s.cfg.HubPort)
+	u := fmt.Sprintf("http://%s/exa.language_server_pb.LanguageServerService/%s", hp, method)
+	body, _ := json.Marshal(payload)
+	rctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(rctx, http.MethodPost, u, bytes.NewReader(body))
+	if err != nil {
+		return 0, err
+	}
+	req.Host = fmt.Sprintf("localhost:%d", s.cfg.HubPort)
+	req.Header.Set("Origin", fmt.Sprintf("http://localhost:%d", s.cfg.HubPort))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-codeium-csrf-token", session)
+
+	resp, err := s.localClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode >= 400 {
+		return resp.StatusCode, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return resp.StatusCode, nil
+}
+
 func (s *Supervisor) queryCandidates() ([]candidateRow, bool, error) {
 	s.lastQueryImmutable = false
 	s.lastDBSteps = map[string]dbStepInfo{}
@@ -1275,7 +1304,7 @@ func (s *Supervisor) syncOnceLocked(ctx context.Context, force bool) int {
 			break
 		}
 		s.attempted[c.cid] = attemptRecord{rawTS: c.rawTS, at: time.Now()}
-		_, code, err := s.rpcPost(ctx, "GetCascadeTrajectory", map[string]any{"cascadeId": c.cid}, liveSess, 8*time.Second)
+		code, err := s.rpcPostDiscard(ctx, "GetCascadeTrajectory", map[string]any{"cascadeId": c.cid}, liveSess, 8*time.Second)
 		if err != nil {
 			lastBatchErr = classifyRPCErr(code, err)
 			if code == 401 || code == 403 {

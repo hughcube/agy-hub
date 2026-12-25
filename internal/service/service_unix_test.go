@@ -3,9 +3,32 @@
 package service
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
+
+func TestIsLockHeldRejectsFIFO(t *testing.T) {
+	fifo := filepath.Join(t.TempDir(), "named.pipe")
+	if err := unix.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan bool, 1)
+	go func() {
+		done <- IsLockHeld(fifo)
+	}()
+	select {
+	case held := <-done:
+		if held {
+			t.Fatal("expected IsLockHeld=false for FIFO")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("IsLockHeld hung on FIFO")
+	}
+}
 
 func TestEscapeSystemdArg(t *testing.T) {
 	for _, bad := range []string{"foo\nbar", "foo\rbar", "foo\x00bar"} {

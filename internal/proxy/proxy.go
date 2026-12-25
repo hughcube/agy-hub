@@ -129,9 +129,15 @@ type Server struct {
 	probeTimeMu    sync.Mutex
 	probeStartedAt time.Time
 	prefetchOnce   sync.Once
+	warnedMainJS   sync.Map
 
 	httpSrv       *http.Server
 	ln            net.Listener
+	stopCtx       context.Context
+	stopCancel    context.CancelFunc
+	wsMu          sync.Mutex
+	wsStopped     bool
+	activeWS      map[net.Conn]struct{}
 }
 
 func NewServer(cfg *config.Config, paths *config.ResolvedPaths, auth *AuthStore, hooks Hooks) *Server {
@@ -171,6 +177,7 @@ func NewServer(cfg *config.Config, paths *config.ResolvedPaths, auth *AuthStore,
 	favRaw, _ := assets.FaviconSVG()
 	manRaw, _ := assets.ManifestJSON()
 
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 	s := &Server{
 		cfg:          cfg,
 		paths:        paths,
@@ -193,8 +200,51 @@ func NewServer(cfg *config.Config, paths *config.ResolvedPaths, auth *AuthStore,
 				return http.ErrUseLastResponse
 			},
 		},
+		stopCtx:    stopCtx,
+		stopCancel: stopCancel,
+		activeWS:   make(map[net.Conn]struct{}),
 	}
 	return s
+}
+
+func (s *Server) registerWSConn(c net.Conn) bool {
+	if c == nil {
+		return false
+	}
+	s.wsMu.Lock()
+	if s.wsStopped {
+		s.wsMu.Unlock()
+		_ = c.Close()
+		return false
+	}
+	if s.activeWS != nil {
+		s.activeWS[c] = struct{}{}
+	}
+	s.wsMu.Unlock()
+	return true
+}
+
+func (s *Server) unregisterWSConn(c net.Conn) {
+	if c == nil {
+		return
+	}
+	s.wsMu.Lock()
+	delete(s.activeWS, c)
+	s.wsMu.Unlock()
+}
+
+func (s *Server) closeAllWS() {
+	s.wsMu.Lock()
+	s.wsStopped = true
+	conns := make([]net.Conn, 0, len(s.activeWS))
+	for c := range s.activeWS {
+		conns = append(conns, c)
+	}
+	s.activeWS = make(map[net.Conn]struct{})
+	s.wsMu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
 }
 
 // TriggerPrefetch asynchronously pre-warms localized external assets once.
@@ -242,6 +292,9 @@ func (s *Server) Start() error {
 		Handler:           s,
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       120 * time.Second,
+		BaseContext: func(net.Listener) context.Context {
+			return s.stopCtx
+		},
 	}
 	go func() {
 		if err := s.httpSrv.Serve(s.ln); err != nil && err != http.ErrServerClosed {
@@ -253,8 +306,16 @@ func (s *Server) Start() error {
 }
 
 func (s *Server) Stop(ctx context.Context) {
+	// Cancel BaseContext first so long-lived SSE upstream requests unblock immediately,
+	// and close all hijacked WebSocket connections which http.Server.Shutdown does not track.
+	if s.stopCancel != nil {
+		s.stopCancel()
+	}
+	s.closeAllWS()
 	if s.httpSrv != nil {
-		_ = s.httpSrv.Shutdown(ctx)
+		if err := s.httpSrv.Shutdown(ctx); err != nil {
+			_ = s.httpSrv.Close()
+		}
 	}
 	if s.upstreamTr != nil {
 		s.upstreamTr.CloseIdleConnections()
@@ -410,6 +471,7 @@ func writePlain(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Content-Length", strconv.Itoa(len(b)))
 	w.WriteHeader(status)
 	_, _ = w.Write(b)
@@ -473,6 +535,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writePlain(w, http.StatusMethodNotAllowed, "Method Not Allowed")
 		return
 	}
+	if strings.HasPrefix(r.URL.Path, "//") || strings.HasPrefix(r.URL.Path, `/\`) {
+		writePlain(w, http.StatusBadRequest, "Invalid Request Path")
+		return
+	}
 	if len(r.Header.Values("Origin")) > 1 {
 		writePlain(w, http.StatusBadRequest, "Duplicate Origin Header")
 		return
@@ -481,6 +547,33 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if reqHost == "" || !s.allowedHosts[reqHost] {
 		writePlain(w, http.StatusForbidden, "Forbidden Host")
 		return
+	}
+	if r.URL.IsAbs() {
+		urlHost := strings.ToLower(r.URL.Hostname())
+		urlPort := r.URL.Port()
+		if urlHost == "" || !strings.EqualFold(urlHost, reqHost) {
+			writePlain(w, http.StatusForbidden, "Forbidden Host")
+			return
+		}
+		if urlPort != "" && reqPort != "" {
+			if urlPort != reqPort {
+				writePlain(w, http.StatusForbidden, "Forbidden Host")
+				return
+			}
+		} else if urlPort != reqPort {
+			defPort := "80"
+			if strings.EqualFold(r.URL.Scheme, "https") {
+				defPort = "443"
+			}
+			effURLPort := urlPort
+			if effURLPort == "" {
+				effURLPort = defPort
+			}
+			if (reqPort != "" && effURLPort != reqPort) || (reqPort == "" && urlPort != "" && urlPort != defPort) {
+				writePlain(w, http.StatusForbidden, "Forbidden Host")
+				return
+			}
+		}
 	}
 
 	isWrite := r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions
@@ -519,6 +612,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case p == "/favicon.ico" || p == "/apple-touch-icon.png" || p == "/apple-touch-icon-precomposed.png":
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
 			writePlain(w, http.StatusMethodNotAllowed, "Method Not Allowed")
 			return
 		}
@@ -527,6 +621,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case p == "/favicon.svg":
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
 			writePlain(w, http.StatusMethodNotAllowed, "Method Not Allowed")
 			return
 		}
@@ -535,6 +630,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case p == "/__agy_assets/noop" || strings.HasPrefix(p, "/__agy_assets/noop/"):
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.WriteHeader(http.StatusNoContent)
 		return
 	case p == "/__agy_assets/privacy_guard.js":
@@ -551,6 +647,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case p == "/__agy_health/refresh":
 		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", "POST")
 			writePlain(w, http.StatusMethodNotAllowed, "Method Not Allowed")
 			return
 		}
@@ -843,13 +940,19 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request, reqHost, r
 		"probe":         probeMap,
 	}
 	b, _ := json.Marshal(payload)
+	bodyOut, compressed := MaybeGzipResponseBody(b, "application/json; charset=utf-8", ClientAcceptsGzip(r.Header.Get("Accept-Encoding")))
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	appendVaryHeader(w.Header(), "Accept-Encoding")
+	if compressed {
+		w.Header().Set("Content-Encoding", "gzip")
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(bodyOut)))
 	w.WriteHeader(status)
 	if r.Method != http.MethodHead {
-		_, _ = w.Write(b)
+		_, _ = w.Write(bodyOut)
 	}
 }
 
@@ -870,6 +973,7 @@ func (s *Server) handleProjects(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	appendVaryHeader(w.Header(), "Accept-Encoding")
 	payload := raw
 	if len(gz) > 0 && ClientAcceptsGzip(r.Header.Get("Accept-Encoding")) {
@@ -1029,18 +1133,25 @@ func (s *Server) handleSyncStatus(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	b, _ := json.Marshal(res)
+	bodyOut, compressed := MaybeGzipResponseBody(b, "application/json; charset=utf-8", ClientAcceptsGzip(r.Header.Get("Accept-Encoding")))
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	appendVaryHeader(w.Header(), "Accept-Encoding")
+	if compressed {
+		w.Header().Set("Content-Encoding", "gzip")
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(bodyOut)))
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
-		_, _ = w.Write(b)
+		_, _ = w.Write(bodyOut)
 	}
 }
 
 func (s *Server) checkFiveGateJSON(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
 	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
 		writePlain(w, http.StatusMethodNotAllowed, "Method Not Allowed")
 		return nil, false
 	}
@@ -1129,14 +1240,21 @@ func (s *Server) handleTakeoverInspect(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_takeover_payload"})
 		return
 	}
-	cid, isStr := raw["cid"].(string)
+	cidRaw, isStr := raw["cid"].(string)
+	cid := strings.TrimSpace(cidRaw)
 	if !isStr || len(cid) == 0 || len(cid) > 128 || !safeSyncCIDRe.MatchString(cid) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_takeover_payload"})
 		return
 	}
 	status, payload := s.hooks.TakeoverInspect(r.Context(), cid)
 	if status == http.StatusTooManyRequests {
-		w.Header().Set("Retry-After", "1")
+		ra := 1
+		if cd, ok := payload["cooldown_remaining_secs"].(float64); ok && cd > 0 {
+			if r := int(cd + 0.5); r > ra {
+				ra = r
+			}
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(ra))
 	}
 	writeJSON(w, status, payload)
 }
@@ -1165,7 +1283,7 @@ func (s *Server) handleTakeoverExecute(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_takeover_payload"})
 				return
 			}
-			cid = sVal
+			cid = strings.TrimSpace(sVal)
 		case "confirm_token":
 			sVal, ok := v.(string)
 			if !ok {
@@ -1223,6 +1341,7 @@ func (s *Server) handleBlockedTelemetryRPC(w http.ResponseWriter, r *http.Reques
 	reqCT := strings.ToLower(r.Header.Get("Content-Type"))
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	var ct string
 	var body []byte
 	if strings.Contains(reqCT, "connect+") {
@@ -1270,7 +1389,7 @@ func (s *Server) writeWaitingPage(w http.ResponseWriter, r *http.Request, reqHos
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Retry-After", "3")
-	w.Header().Set("X-Agy-Hub-State", hubState)
+	w.Header().Set("X-Agy-Hub-State", SanitizeHubStateHeader(hubState))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	appendVaryHeader(w.Header(), "Accept-Encoding")
@@ -1298,21 +1417,37 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	upAddr := config.FormatHostPort(config.DialHost(s.cfg.HubHost), s.cfg.HubPort)
-	upConn, err := net.DialTimeout("tcp", upAddr, 5*time.Second)
+	wsDialer := &net.Dialer{Timeout: 5 * time.Second}
+	upConn, err := wsDialer.DialContext(r.Context(), "tcp", upAddr)
 	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
 		s.writeWaitingPage(w, r, reqHost, reqPort)
 		return
 	}
 	if tc, ok := upConn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
-	defer upConn.Close()
+	if !s.registerWSConn(upConn) {
+		return
+	}
+	defer func() {
+		s.unregisterWSConn(upConn)
+		_ = upConn.Close()
+	}()
 
 	clientConn, clientRW, err := hj.Hijack()
 	if err != nil {
 		return
 	}
-	defer clientConn.Close()
+	if !s.registerWSConn(clientConn) {
+		return
+	}
+	defer func() {
+		s.unregisterWSConn(clientConn)
+		_ = clientConn.Close()
+	}()
 	if tc, ok := clientConn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
@@ -1327,7 +1462,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	reqBuf.WriteString("Connection: Upgrade\r\n")
 	for k, vals := range r.Header {
 		lk := strings.ToLower(k)
-		if strippedUpstreamReqHeaders[lk] || lk == "content-length" || lk == "transfer-encoding" || lk == "connection" {
+		if strippedUpstreamReqHeaders[lk] || lk == "content-length" || lk == "transfer-encoding" || lk == "connection" || lk == "keep-alive" {
 			continue
 		}
 		if reqConnTokens[lk] && lk != "upgrade" {
@@ -1383,7 +1518,12 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			outHdr.Set("Content-Security-Policy", "sandbox; default-src 'none'")
 			outHdr.Set("X-Content-Type-Options", "nosniff")
 		}
-		outHdr.Set("Content-Length", strconv.Itoa(len(wsBody)))
+		if upResp.StatusCode >= 200 && upResp.StatusCode != http.StatusNoContent && upResp.StatusCode != http.StatusNotModified {
+			outHdr.Set("Content-Length", strconv.Itoa(len(wsBody)))
+		} else {
+			outHdr.Del("Content-Length")
+			wsBody = nil
+		}
 		outHdr.Set("Connection", "close")
 
 		statusText := upResp.Status
@@ -1394,10 +1534,12 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(&respBuf, "HTTP/1.1 %s\r\n", statusText)
 		_ = outHdr.Write(&respBuf)
 		respBuf.WriteString("\r\n")
+		_ = clientConn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 		_, _ = clientConn.Write(respBuf.Bytes())
 		if len(wsBody) > 0 {
 			_, _ = clientConn.Write(wsBody)
 		}
+		_ = clientConn.SetWriteDeadline(time.Time{})
 		return
 	}
 
@@ -1420,19 +1562,24 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	respBuf.WriteString("\r\n")
+	_ = clientConn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	if _, err := clientConn.Write(respBuf.Bytes()); err != nil {
 		return
 	}
 
 	if n := upBR.Buffered(); n > 0 {
+		_ = clientConn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 		if _, err := io.CopyN(clientConn, upBR, int64(n)); err != nil {
 			return
 		}
 	}
+	_ = clientConn.SetWriteDeadline(time.Time{})
 	if n := clientRW.Reader.Buffered(); n > 0 {
+		_ = upConn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 		if _, err := io.CopyN(upConn, clientRW.Reader, int64(n)); err != nil {
 			return
 		}
+		_ = upConn.SetWriteDeadline(time.Time{})
 	}
 
 	relaySide := func(dst net.Conn, src net.Conn) {
@@ -1492,9 +1639,16 @@ func writeRawHTTPPlain(conn net.Conn, status int, msg string) {
 
 var errBypassCache = errors.New("bypass_static_cache")
 
+func isSupportedUpstreamCE(ce string) bool {
+	return ce == "" || ce == "identity" || ce == "gzip" || ce == "x-gzip" || ce == "deflate"
+}
+
 func readDecodedLimit(body io.Reader, ce string, limit int64) ([]byte, error) {
-	if ce == "gzip" {
+	switch ce {
+	case "gzip", "x-gzip":
 		return ReadBoundedGzipBody(body, limit, limit)
+	case "deflate":
+		return ReadBoundedDeflateBody(body, limit, limit)
 	}
 	b, err := io.ReadAll(io.LimitReader(body, limit+1))
 	if err != nil {
@@ -1515,7 +1669,9 @@ func (s *Server) buildUpstreamStaticReq(ctx context.Context, origReq *http.Reque
 	if origReq != nil {
 		for k, vals := range origReq.Header {
 			lk := strings.ToLower(k)
-			if strippedUpstreamReqHeaders[lk] || lk == "accept-encoding" || lk == "content-length" || lk == "transfer-encoding" {
+			if strippedUpstreamReqHeaders[lk] ||
+				lk == "accept-encoding" || lk == "content-length" || lk == "transfer-encoding" ||
+				lk == "if-none-match" || lk == "if-modified-since" || lk == "if-match" || lk == "if-unmodified-since" || lk == "range" {
 				continue
 			}
 			for _, v := range vals {
@@ -1527,6 +1683,16 @@ func (s *Server) buildUpstreamStaticReq(ctx context.Context, origReq *http.Reque
 	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
 	req.Header.Set("Accept-Encoding", "gzip")
 	return req, nil
+}
+
+func (s *Server) patchAndLogMainJS(reqPath, cacheKey string, raw []byte) []byte {
+	patched := PatchMainJS(raw)
+	if reqPath == "/main.js" && bytes.Equal(patched, raw) {
+		if _, loaded := s.warnedMainJS.LoadOrStore(cacheKey, true); !loaded {
+			slog.Warn("main.js matched 0 patch patterns; upstream format may have changed", "key", cacheKey, "bytes", len(raw))
+		}
+	}
+	return patched
 }
 
 func (s *Server) proxyToHub(w http.ResponseWriter, r *http.Request, reqHost, reqPort string) {
@@ -1544,30 +1710,31 @@ func (s *Server) proxyToHub(w http.ResponseWriter, r *http.Request, reqHost, req
 	isPatchedJS := (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
 		(r.URL.Path == "/main.js" || r.URL.Path == "/prism_bundle.js") &&
 		strings.TrimSpace(r.URL.Query().Get("v")) != ""
-	var jsCacheKey, hubVer string
+	var jsCacheKey, jsMemKey, hubVer string
 	if isPatchedJS {
 		vVal := r.URL.Query().Get("v")
 		jsCacheKey = r.URL.Path + "?v=" + vVal
 		if s.hooks.HubVersionProvider != nil {
 			hubVer = s.hooks.HubVersionProvider()
 		}
-		if ent := s.jsCache.Get(jsCacheKey); ent != nil {
+		jsMemKey = hubVer + "|" + jsCacheKey
+		if ent := s.jsCache.Get(jsMemKey); ent != nil {
 			s.serveStaticBytes(w, r, ent.ct, "public, max-age=31536000, immutable", ent.raw, ent.gz, false)
 			return
 		}
 		if r.Method == http.MethodHead {
 			if raw, gz, ok := s.jsCache.LoadDiskUnpacked(hubVer, jsCacheKey); ok {
-				ent := s.jsCache.Put(jsCacheKey, "text/javascript; charset=utf-8", raw, gz)
+				ent := s.jsCache.Put(jsMemKey, "text/javascript; charset=utf-8", raw, gz)
 				s.serveStaticBytes(w, r, ent.ct, "public, max-age=31536000, immutable", ent.raw, ent.gz, false)
 				return
 			}
 		} else {
-			v, sfErr := s.jsSF.Do(jsCacheKey, func() (any, error) {
-				if ent := s.jsCache.Get(jsCacheKey); ent != nil {
+			v, sfErr := s.jsSF.Do(jsMemKey, func() (any, error) {
+				if ent := s.jsCache.Get(jsMemKey); ent != nil {
 					return ent, nil
 				}
 				if raw, gz, ok := s.jsCache.LoadDiskUnpacked(hubVer, jsCacheKey); ok {
-					ent := s.jsCache.Put(jsCacheKey, "text/javascript; charset=utf-8", raw, gz)
+					ent := s.jsCache.Put(jsMemKey, "text/javascript; charset=utf-8", raw, gz)
 					return ent, nil
 				}
 				sfCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1585,7 +1752,7 @@ func (s *Server) proxyToHub(w http.ResponseWriter, r *http.Request, reqHost, req
 				ct := resp.Header.Get("Content-Type")
 				pm := primaryMime(ct)
 				upCE := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
-				if resp.StatusCode != http.StatusOK || (upCE != "" && upCE != "identity" && upCE != "gzip") ||
+				if resp.StatusCode != http.StatusOK || !isSupportedUpstreamCE(upCE) ||
 					(pm != "text/javascript" && pm != "application/javascript" && pm != "application/x-javascript") {
 					return nil, errBypassCache
 				}
@@ -1593,9 +1760,9 @@ func (s *Server) proxyToHub(w http.ResponseWriter, r *http.Request, reqHost, req
 				if err != nil {
 					return nil, err
 				}
-				patched := PatchMainJS(raw)
+				patched := s.patchAndLogMainJS(r.URL.Path, jsCacheKey, raw)
 				gz := assets.GzipBest(patched)
-				ent := s.jsCache.Put(jsCacheKey, ct, patched, gz)
+				ent := s.jsCache.Put(jsMemKey, ct, patched, gz)
 				s.jsCache.SaveDiskGZ(hubVer, jsCacheKey, gz)
 				return ent, nil
 			})
@@ -1647,7 +1814,7 @@ func (s *Server) proxyToHub(w http.ResponseWriter, r *http.Request, reqHost, req
 					pm := primaryMime(ct)
 					upCE := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
 					mimeOK := (isStaticCSS && pm == "text/css") || (isStaticI18n && cachedI18nAllowedMimes[pm])
-					if resp.StatusCode != http.StatusOK || (upCE != "" && upCE != "identity" && upCE != "gzip") || !mimeOK {
+					if resp.StatusCode != http.StatusOK || !isSupportedUpstreamCE(upCE) || !mimeOK {
 						return nil, errBypassCache
 					}
 					raw, err := readDecodedLimit(resp.Body, upCE, GzipMaxPassthroughBytes)
@@ -1688,6 +1855,8 @@ func (s *Server) proxyToHub(w http.ResponseWriter, r *http.Request, reqHost, req
 		if RequestHasBody(r) {
 			raw, errStatus, errCode := ReadBoundedBody(r, MaxReqGzipWireBytes, MaxReqGzipRawBytes)
 			if errStatus != 0 {
+				// Drain up to 64KB of unread client body before closing to prevent Windows TCP RST from wiping the JSON error.
+				_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 64*1024))
 				w.Header().Set("Connection", "close")
 				writeJSON(w, errStatus, map[string]any{"error": errCode})
 				return
@@ -1744,21 +1913,11 @@ func (s *Server) proxyToHub(w http.ResponseWriter, r *http.Request, reqHost, req
 	ct := upResp.Header.Get("Content-Type")
 	pm := primaryMime(ct)
 	upCE := strings.ToLower(strings.TrimSpace(upResp.Header.Get("Content-Encoding")))
-	canDecodeUpCE := upCE == "" || upCE == "identity" || upCE == "gzip"
+	canDecodeUpCE := isSupportedUpstreamCE(upCE)
 
-	// Helper to decode gzipped upstream response safely up to limit
+	// Helper to decode compressed upstream response safely up to limit
 	readDecodedUpstream := func(limit int64) ([]byte, error) {
-		if upCE == "gzip" {
-			return ReadBoundedGzipBody(upResp.Body, limit, limit)
-		}
-		b, err := io.ReadAll(io.LimitReader(upResp.Body, limit+1))
-		if err != nil {
-			return nil, err
-		}
-		if int64(len(b)) > limit {
-			return nil, errWireTooLarge
-		}
-		return b, nil
+		return readDecodedLimit(upResp.Body, upCE, limit)
 	}
 
 	// Branch A: Patched /main.js & /prism_bundle.js (ONLY populate cache on GET, never on HEAD!)
@@ -1768,9 +1927,9 @@ func (s *Server) proxyToHub(w http.ResponseWriter, r *http.Request, reqHost, req
 			writePlain(w, http.StatusBadGateway, "Upstream JS Decode Failed")
 			return
 		}
-		patched := PatchMainJS(raw)
+		patched := s.patchAndLogMainJS(r.URL.Path, jsCacheKey, raw)
 		gz := assets.GzipBest(patched)
-		s.jsCache.Put(jsCacheKey, ct, patched, gz)
+		s.jsCache.Put(jsMemKey, ct, patched, gz)
 		s.jsCache.SaveDiskGZ(hubVer, jsCacheKey, gz)
 		s.serveStaticBytes(w, r, ct, "public, max-age=31536000, immutable", patched, gz, false)
 		return
@@ -1808,7 +1967,7 @@ func (s *Server) proxyToHub(w http.ResponseWriter, r *http.Request, reqHost, req
 		}
 		if sess == "" && s.hooks.ReadinessProvider != nil {
 			st, _ := s.hooks.ReadinessProvider()
-			if st == "starting" || st == "soft_restarting" || st == "restarting" {
+			if st == "starting" || st == "soft_restarting" || st == "restarting" || st == "running" {
 				for i := 0; i < 10 && sess == ""; i++ {
 					time.Sleep(100 * time.Millisecond)
 					sess = s.auth.GetSession()
@@ -1929,6 +2088,7 @@ func (s *Server) proxyToHub(w http.ResponseWriter, r *http.Request, reqHost, req
 	if canGzip && upResp.ContentLength >= GzipMinBytes && upResp.ContentLength <= GzipMaxPassthroughBytes {
 		raw, err := io.ReadAll(io.LimitReader(upResp.Body, GzipMaxPassthroughBytes+1))
 		if err != nil {
+			clear(w.Header())
 			writePlain(w, http.StatusBadGateway, "Upstream Read Failed")
 			return
 		}
@@ -1949,6 +2109,7 @@ func (s *Server) proxyToHub(w http.ResponseWriter, r *http.Request, reqHost, req
 	if canGzip && upResp.ContentLength < 0 && IsNonStreamingChunkedCandidate(ct, r.URL.Path) {
 		probed, complete, rest, err := ProbeBodyBoundedOrSpill(upResp.Body, ChunkedProbeMaxBytes, ChunkedProbeMaxDuration)
 		if err != nil {
+			clear(w.Header())
 			writePlain(w, http.StatusBadGateway, "Upstream Chunked Read Failed")
 			return
 		}
@@ -2101,9 +2262,19 @@ func copySanitizedHeaders(dst, src http.Header, isHTML, isSVG bool, hubPort int)
 }
 
 func sanitizeRelativeRedirectPath(rel string) string {
-	// Collapse any leading combination of '/' and '\' (defends against //evil.com and /\evil.com WHATWG redirects).
-	trimmed := strings.TrimLeft(rel, `/\`)
-	return "/" + trimmed
+	// Collapse any leading combination of '/', '\', encoded '%5c', and ASCII tabs/CR/LF
+	// (defends against //evil.com, /\evil.com, /%5Cevil.com, and /\t/evil.com WHATWG redirects).
+	s := rel
+	for {
+		next := strings.TrimLeft(s, "/\\\t\r\n")
+		if len(next) >= 3 && strings.EqualFold(next[:3], "%5c") {
+			s = next[3:]
+			continue
+		}
+		s = next
+		break
+	}
+	return "/" + s
 }
 
 func rewriteUpstreamLocation(loc string, hubPort int) string {
@@ -2114,9 +2285,10 @@ func rewriteUpstreamLocation(loc string, hubPort int) string {
 	if idx := strings.Index(strings.ToLower(s), "#t="); idx != -1 {
 		s = s[:idx]
 	}
-	// Guard protocol-relative or backslash-relative redirects (e.g. //evil.com, /\evil.com, \\evil.com)
-	if strings.HasPrefix(s, "//") || strings.HasPrefix(s, `/\`) || strings.HasPrefix(s, `\`) {
-		return sanitizeRelativeRedirectPath(s)
+	// Guard protocol-relative, backslash-relative, or tab-obfuscated redirects (e.g. //evil.com, /\evil.com, /\t/evil.com)
+	strippedTabs := strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(s)
+	if strings.HasPrefix(strippedTabs, "//") || strings.HasPrefix(strippedTabs, `/\`) || strings.HasPrefix(strippedTabs, `\`) {
+		return sanitizeRelativeRedirectPath(strippedTabs)
 	}
 	u, err := url.Parse(s)
 	if err != nil {
@@ -2125,9 +2297,16 @@ func rewriteUpstreamLocation(loc string, hubPort int) string {
 	h := strings.ToLower(u.Hostname())
 	if (u.Scheme == "http" || u.Scheme == "https") && (h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "0.0.0.0" || h == "::") {
 		if u.Port() == "" || u.Port() == strconv.Itoa(hubPort) {
-			rel := sanitizeRelativeRedirectPath(u.Path)
+			escPath := u.EscapedPath()
+			if escPath == "" {
+				escPath = "/"
+			}
+			rel := sanitizeRelativeRedirectPath(escPath)
 			if u.RawQuery != "" {
 				rel += "?" + u.RawQuery
+			}
+			if u.Fragment != "" {
+				rel += "#" + u.Fragment
 			}
 			return rel
 		}
