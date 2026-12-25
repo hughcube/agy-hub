@@ -158,6 +158,21 @@ agy-hub restart
 
 ---
 
+## 低延迟四级缓存架构（浏览器 + 边缘 Nginx）
+
+原生 `agy --hub` 面向 `localhost` 设计：只要静态资源 URL 未携带与自身 ETag 前缀匹配的 `?v=`（例如 `/audio_processor.js?v=`、`/diff_worker.js?v=`、`/workers/shiki_worker.js?v=`、`/prism/components/*`、`/symbols-icons/*` 及提示音 `.mp3`），上游一律降级返回 `Cache-Control: no-cache` + `ETag`。在「公网 HTTPS + SSH 反向隧道」链路下，纯靠 `ETag`（`304`）只省带宽不省延迟——每次请求仍需穿过隧道跑完一次完整 RTT，且 Nginx 默认拒绝将 `no-cache` 响应写入磁盘缓存。
+
+`agy-hub` 通过 **四级缓存策略** 在保证 `agy` 升级零旧缓存风险的前提下将静态请求延迟降至最低：
+
+| 层级 | 覆盖资源 | 缓存策略 | 为什么既快又安全 |
+|---|---|---|---|
+| **1. 天然带哈希核心包** | `/main.js?v=...`、`/prism_bundle.js?v=...`、`/jetbox.css?v=...`、`/compiled_tailwind.css?v=...`、`/i18n/*.json?v=...`、`/__agy_assets/*?v=...`、`/__agy_ext_raw/*` | `public, max-age=31536000, immutable`（图标/外链资源 `7d`） | 内容变哈希必变；浏览器本地 `0ms` 命中，新设备由边缘 Nginx 零隧道回源命中。 |
+| **2. 与 `main.js` 耦合的 Worker 脚本** | `/audio_processor.js`、`/diff_worker.js`、`/workers/shiki_worker.js` | `PatchIndexHTML` 仅当 `window.__APP_CONFIG__.appVersion` 为空时，自动注入实时捕获的 `agy --hub` 版本号（如 `2.43.0`），让 `?v=` 自动变为 `?v=2.43.0`；反代对带非空 `?v=` 的 Worker 下发 `public, max-age=31536000, immutable` | `agy` 升级后 URL 自动换新版本号，**0% 概率撞旧缓存**；同版本内全程 `0 RTT`、不穿隧道。 |
+| **3. 无版本号纯静态素材** | `/symbols-icons/*`（同时将非标 `image/svg` 规范化为 `image/svg+xml` 并补齐 SVG 沙箱头）、`/prism/components/*`、`/voices/*`、`/antigravity*.mp3` | 保留上游 `ETag` / `Last-Modified`，下发 `public, max-age=86400, stale-while-revalidate=604800` | 配合 Nginx 开启 `proxy_cache_revalidate on;` + `proxy_cache_background_update on;`（见 [`deploy/nginx.conf.example`](deploy/nginx.conf.example)）：24h 内零回源；过期后先秒回旧缓存、后台异步 `304` 校验续期，**用户侧零等待**。 |
+| **4. 动态入口与私人附件（安全红线）** | `/`、`/c/*`、`/__agy_*`、`/static/artifacts/*?csrf=...` | HTML 保持 `no-store`；`/static/artifacts/` **绝不进入 Nginx 共享磁盘缓存** | 确保每次打开页面永远获取最新 `csrfToken`、`appVersion` 与资源哈希，杜绝私人对话截图跨会话泄露或落盘。 |
+
+---
+
 ## 常用命令参考
 
 ```bash

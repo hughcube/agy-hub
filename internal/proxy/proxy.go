@@ -1384,7 +1384,11 @@ func (s *Server) proxyToHub(w http.ResponseWriter, r *http.Request, reqHost, req
 			return
 		}
 		_, _, sha12 := s.guardCache.Get()
-		patched := PatchIndexHTML(raw, sess, sha12)
+		hubVerHTML := ""
+		if s.hooks.HubVersionProvider != nil {
+			hubVerHTML = s.hooks.HubVersionProvider()
+		}
+		patched := PatchIndexHTML(raw, sess, sha12, hubVerHTML)
 		bodyOut, compressed := MaybeGzipResponseBody(patched, ct, acceptGzip)
 		copySanitizedHeaders(w.Header(), upResp.Header, true, false, s.cfg.HubPort)
 		w.Header().Del("Content-Encoding")
@@ -1431,11 +1435,27 @@ func (s *Server) proxyToHub(w http.ResponseWriter, r *http.Request, reqHost, req
 	}
 
 	// Branch E: General passthrough (with downstream gzip for eligible responses + bounded spill-to-stream for chunked)
+	normCT := NormalizeContentType(ct)
+	if normCT != ct {
+		ct = normCT
+		pm = primaryMime(ct)
+	}
 	isSVG := pm == "image/svg+xml"
 	copySanitizedHeaders(w.Header(), upResp.Header, false, isSVG, s.cfg.HubPort)
+	if normCT != "" {
+		w.Header().Set("Content-Type", normCT)
+	}
 	if isPatchedJS {
 		// Patched JS fell through unpatched; never allow immutable caching.
 		w.Header().Set("Cache-Control", "no-store")
+	} else if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		liveHubVer := ""
+		if s.hooks.HubVersionProvider != nil {
+			liveHubVer = s.hooks.HubVersionProvider()
+		}
+		if cc := PassthroughStaticCacheControl(r.URL.Path, r.URL.RawQuery, upResp.StatusCode, liveHubVer); cc != "" {
+			w.Header().Set("Cache-Control", cc)
+		}
 	}
 
 	// Decide whether downstream compression is allowed.

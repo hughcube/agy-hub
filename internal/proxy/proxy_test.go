@@ -455,3 +455,93 @@ func TestProjectsResourceFolderURIAndPathDecoding(t *testing.T) {
 		t.Fatalf("unexpected posix path: %q", got["proj-git"]["path"])
 	}
 }
+
+func TestTieredCachingAppVersionInjectionAndSVGNormalization(t *testing.T) {
+	// 1. Empty appVersion in window.__APP_CONFIG__ is populated with live hub version; non-empty is preserved.
+	htmlEmpty := []byte(`<!doctype html><html><head><script>window.__APP_CONFIG__={"csrfToken":null,"appVersion":""};</script></head><body></body></html>`)
+	patched := PatchIndexHTML(htmlEmpty, "sess-123", "abcd1234ef56", "2.43.0")
+	if !strings.Contains(string(patched), `appVersion:"2.43.0"`) && !strings.Contains(string(patched), `"appVersion":"2.43.0"`) {
+		t.Fatalf("expected appVersion 2.43.0 injected into HTML: %s", string(patched))
+	}
+
+	htmlPreset := []byte(`<!doctype html><html><head><script>window.__APP_CONFIG__={"csrfToken":null,"appVersion":"9.9.9"};</script></head><body></body></html>`)
+	patchedPreset := PatchIndexHTML(htmlPreset, "sess-123", "abcd1234ef56", "2.43.0")
+	if !strings.Contains(string(patchedPreset), `9.9.9`) || strings.Contains(string(patchedPreset), `2.43.0`) {
+		t.Fatalf("existing non-empty appVersion must not be overwritten: %s", string(patchedPreset))
+	}
+
+	// 2. Passthrough static Cache-Control tiers + /static/artifacts/ never cached
+	if got := PassthroughStaticCacheControl("/workers/shiki_worker.js", "v=2.43.0", 200, "2.43.0"); got != "public, max-age=31536000, immutable" {
+		t.Fatalf("unexpected versioned worker cc: %q", got)
+	}
+	if got := PassthroughStaticCacheControl("/workers/shiki_worker.js", "v=stale", 200, "2.43.0"); got != "public, max-age=3600, stale-while-revalidate=86400" {
+		t.Fatalf("mismatched worker ?v= must not get immutable: %q", got)
+	}
+	if got := PassthroughStaticCacheControl("/audio_processor.js", "v=", 200, "2.43.0"); got != "public, max-age=3600, stale-while-revalidate=86400" {
+		t.Fatalf("unexpected unversioned worker cc: %q", got)
+	}
+	if got := PassthroughStaticCacheControl("/symbols-icons/icons/files/go.svg", "", 200, "2.43.0"); got != "public, max-age=86400, stale-while-revalidate=604800" {
+		t.Fatalf("unexpected symbols-icons cc: %q", got)
+	}
+	if got := PassthroughStaticCacheControl("/prism/components/prism-php.min.js", "", 200, "2.43.0"); got != "public, max-age=86400, stale-while-revalidate=604800" {
+		t.Fatalf("unexpected prism cc: %q", got)
+	}
+	if got := PassthroughStaticCacheControl("/antigravityCascadeDone.mp3", "", 200, "2.43.0"); got != "public, max-age=86400, stale-while-revalidate=604800" {
+		t.Fatalf("unexpected mp3 cc: %q", got)
+	}
+	if got := PassthroughStaticCacheControl("/static/artifacts/abc/pic.png", "csrf=tok", 200, "2.43.0"); got != "" {
+		t.Fatalf("private artifact must never be rewritten as public cacheable: %q", got)
+	}
+
+	// 3. End-to-end proxy test: upstream image/svg + no-cache -> normalized image/svg+xml + CSP sandbox + SWR Cache-Control + preserved ETag
+	srv, _, _ := newTestProxyServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/symbols-icons/icons/files/go.svg":
+			w.Header().Set("Content-Type", "image/svg")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("ETag", `W/"go-svg-1"`)
+			w.Header().Set("Content-Encoding", "gzip")
+			_, _ = w.Write(gzipBytes([]byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg>`)))
+		case "/audio_processor.js":
+			w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("ETag", `W/"ap-1"`)
+			w.Header().Set("Content-Encoding", "gzip")
+			_, _ = w.Write(gzipBytes([]byte(`console.log("ok");`)))
+		default:
+			w.WriteHeader(404)
+		}
+	})
+
+	srv.hooks.HubVersionProvider = func() string { return "2.43.0" }
+
+	reqSVG := httptest.NewRequest("GET", "http://127.0.0.1:4401/symbols-icons/icons/files/go.svg", nil)
+	reqSVG.Host = "127.0.0.1:4401"
+	reqSVG.Header.Set("Accept-Encoding", "gzip")
+	recSVG := httptest.NewRecorder()
+	srv.ServeHTTP(recSVG, reqSVG)
+	if recSVG.Code != 200 {
+		t.Fatalf("expected 200 svg, got %d", recSVG.Code)
+	}
+	if recSVG.Header().Get("Content-Type") != "image/svg+xml" {
+		t.Fatalf("expected normalized image/svg+xml, got %q", recSVG.Header().Get("Content-Type"))
+	}
+	if recSVG.Header().Get("Content-Security-Policy") != "sandbox; default-src 'none'" {
+		t.Fatalf("expected SVG sandbox CSP, got %q", recSVG.Header().Get("Content-Security-Policy"))
+	}
+	if recSVG.Header().Get("Cache-Control") != "public, max-age=86400, stale-while-revalidate=604800" {
+		t.Fatalf("unexpected svg Cache-Control: %q", recSVG.Header().Get("Cache-Control"))
+	}
+	if recSVG.Header().Get("ETag") != `W/"go-svg-1"` {
+		t.Fatalf("expected ETag preserved for Nginx background revalidation, got %q", recSVG.Header().Get("ETag"))
+	}
+
+	reqWorker := httptest.NewRequest("GET", "http://127.0.0.1:4401/audio_processor.js?v=2.43.0", nil)
+	reqWorker.Host = "127.0.0.1:4401"
+	reqWorker.Header.Set("Accept-Encoding", "gzip")
+	recWorker := httptest.NewRecorder()
+	srv.ServeHTTP(recWorker, reqWorker)
+	if recWorker.Code != 200 || recWorker.Header().Get("Cache-Control") != "public, max-age=31536000, immutable" {
+		t.Fatalf("expected immutable worker response, got %d cc=%q", recWorker.Code, recWorker.Header().Get("Cache-Control"))
+	}
+}

@@ -159,6 +159,21 @@ See [`config.example.json`](config.example.json) for all available fields.
 
 ---
 
+## Low-Latency Caching Architecture (Browser + Edge Nginx)
+
+Upstream `agy --hub` is designed for `localhost` and falls back to `Cache-Control: no-cache` + `ETag` whenever a static file has no `?v=<etag-prefix>` query parameter (including `/audio_processor.js?v=`, `/diff_worker.js?v=`, `/workers/shiki_worker.js?v=`, `/prism/components/*`, `/symbols-icons/*`, and notification `.mp3` files). Over a public HTTPS + SSH reverse tunnel, relying solely on `ETag` (`304`) still pays a full tunnel round-trip on every request and prevents Nginx from caching those files on disk.
+
+`agy-hub` applies a **4-tier caching strategy** that minimizes latency without risking stale assets across `agy` upgrades:
+
+| Tier | Assets | Cache Policy | Why It Is Safe & Fast |
+|---|---|---|---|
+| **1. Hash-versioned bundles** | `/main.js?v=...`, `/prism_bundle.js?v=...`, `/jetbox.css?v=...`, `/compiled_tailwind.css?v=...`, `/i18n/*.json?v=...`, `/__agy_assets/*?v=...`, `/__agy_ext_raw/*` | `public, max-age=31536000, immutable` (or `7d` for icons/external assets) | Content hash changes on every update; 0ms browser hits & 0-tunnel-RTT edge Nginx hits. |
+| **2. Coupled Worker scripts** | `/audio_processor.js`, `/diff_worker.js`, `/workers/shiki_worker.js` | `PatchIndexHTML` automatically injects the live `agy --hub` server version (e.g. `2.43.0`) into `window.__APP_CONFIG__.appVersion` when empty, turning `?v=` into `?v=2.43.0`; non-empty `?v=` gets `public, max-age=31536000, immutable` | Upgrading `agy` automatically changes `?v=` so old workers are never served to a new `main.js`, while staying 0-RTT within a version. |
+| **3. Unversioned read-only assets** | `/symbols-icons/*` (also normalizes `image/svg` → `image/svg+xml` with CSP sandbox), `/prism/components/*`, `/voices/*`, `/antigravity*.mp3` | `public, max-age=86400, stale-while-revalidate=604800` with upstream `ETag` / `Last-Modified` preserved | Pair with Nginx `proxy_cache_revalidate on` + `proxy_cache_background_update on` (see [`deploy/nginx.conf.example`](deploy/nginx.conf.example)): 0ms hits for 24h, and expired entries serve immediately while renewing asynchronously via `304` in the background. |
+| **4. Dynamic HTML & private uploads** | `/`, `/c/*`, `/__agy_*`, `/static/artifacts/*?csrf=...` | HTML stays `no-store`; `/static/artifacts/` is **never** edge-cached | Guarantees fresh `csrfToken` & `appVersion` on every load and prevents private conversation media from leaking into shared edge disk caches. |
+
+---
+
 ## CLI Reference
 
 ```bash

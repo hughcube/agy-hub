@@ -27,6 +27,7 @@ const (
 
 var (
 	csrfJSONRe           = regexp.MustCompile(`("csrfToken"\s*:\s*)(?:"(?:\\.|[^"\\])*"|null)`)
+	appVersionEmptyRe    = regexp.MustCompile(`("appVersion"\s*:\s*)(?:""|null)`)
 	googleFontsCSSURLRe  = regexp.MustCompile(`(?:https?:)?//fonts\.googleapis\.com/css2?\?`)
 	cspReportDirectiveRe = regexp.MustCompile(`(?i)(?:^|;\s*)(?:report-uri|report-to)\s+[^;]*`)
 
@@ -233,9 +234,117 @@ func findBalancedBraceEnd(data []byte, start int) int {
 	return -1
 }
 
-// PatchIndexHTML performs CSRF injection, viewport-fit cleanup, external hint removal, icon/PWA tags, and privacy_guard.js injection.
-func PatchIndexHTML(body []byte, sess, guardSHA12 string) []byte {
+// InjectAppVersionHTML fills an empty/null appVersion inside window.__APP_CONFIG__
+// with the live agy --hub server version so worker scripts (?v=<appVersion>) get
+// versioned cache-busting URLs without risking stale caches across Hub upgrades.
+func InjectAppVersionHTML(body []byte, appVer string) []byte {
+	ver := strings.TrimSpace(appVer)
+	if ver == "" {
+		return body
+	}
+	jb, _ := json.Marshal(ver)
+	jb = bytes.ReplaceAll(jb, []byte("</"), []byte(`<\/`))
+
+	marker := []byte("window.__APP_CONFIG__")
+	idx := bytes.Index(body, marker)
+	if idx == -1 {
+		return body
+	}
+	braceStart := bytes.IndexByte(body[idx:], '{')
+	if braceStart == -1 {
+		return body
+	}
+	absStart := idx + braceStart
+	absEnd := findBalancedBraceEnd(body, absStart)
+	if absEnd <= absStart {
+		return body
+	}
+	block := body[absStart:absEnd]
+	loc := appVersionEmptyRe.FindSubmatchIndex(block)
+	if loc == nil || len(loc) < 4 {
+		return body
+	}
+	var out bytes.Buffer
+	out.Grow(len(body) + len(jb))
+	out.Write(body[:absStart])
+	out.Write(block[:loc[3]])
+	out.Write(jb)
+	out.Write(block[loc[1]:])
+	out.Write(body[absEnd:])
+	return out.Bytes()
+}
+
+// NormalizeContentType converts non-standard upstream "image/svg" into standard "image/svg+xml".
+func NormalizeContentType(ct string) string {
+	trimmed := strings.TrimSpace(ct)
+	low := strings.ToLower(trimmed)
+	if low == "image/svg" {
+		return "image/svg+xml"
+	}
+	if strings.HasPrefix(low, "image/svg;") {
+		return "image/svg+xml" + trimmed[len("image/svg"):]
+	}
+	return ct
+}
+
+// PassthroughStaticCacheControl returns a safe Cache-Control policy for read-only static assets
+// served through the passthrough branch (never touching HTML, RPCs, or /static/artifacts/).
+// Worker scripts receive immutable caching only when ?v= matches the live hubVer (anti-cache-poisoning).
+func PassthroughStaticCacheControl(reqPath, rawQuery string, status int, hubVer string) string {
+	if status != 200 || reqPath == "" || strings.Contains(reqPath, `\`) {
+		return ""
+	}
+	if strings.HasPrefix(reqPath, "/static/artifacts/") {
+		return ""
+	}
+	decoded := reqPath
+	for round := 0; round < 3; round++ {
+		for _, seg := range strings.Split(decoded, "/") {
+			if seg == ".." {
+				return ""
+			}
+		}
+		next, err := url.PathUnescape(decoded)
+		if err != nil || next == decoded {
+			break
+		}
+		decoded = next
+	}
+	if strings.HasPrefix(decoded, "/static/artifacts/") {
+		return ""
+	}
+
+	// Tier 2: Worker scripts coupled to main.js (?v=<appVersion> injected from live hub version).
+	switch reqPath {
+	case "/audio_processor.js", "/diff_worker.js", "/workers/shiki_worker.js":
+		hv := strings.TrimSpace(hubVer)
+		if qs, err := url.ParseQuery(rawQuery); err == nil {
+			v := strings.TrimSpace(qs.Get("v"))
+			if v != "" && hv != "" && v == hv {
+				return "public, max-age=31536000, immutable"
+			}
+		}
+		return "public, max-age=3600, stale-while-revalidate=86400"
+	}
+
+	// Tier 3: Unversioned read-only icons, Prism grammars, and bundled notification audio.
+	// Preserves upstream ETag/Last-Modified so edge Nginx can renew asynchronously via 304.
+	if strings.HasPrefix(reqPath, "/symbols-icons/") ||
+		strings.HasPrefix(reqPath, "/prism/") ||
+		strings.HasPrefix(reqPath, "/voices/") ||
+		(strings.HasPrefix(reqPath, "/antigravity") && strings.HasSuffix(strings.ToLower(reqPath), ".mp3")) {
+		return "public, max-age=86400, stale-while-revalidate=604800"
+	}
+	return ""
+}
+
+// PatchIndexHTML performs CSRF injection, appVersion injection, viewport-fit cleanup,
+// external hint removal, icon/PWA tags, and privacy_guard.js injection.
+func PatchIndexHTML(body []byte, sess, guardSHA12 string, hubVer ...string) []byte {
 	patched, injected := InjectCSRFTokenHTML(body, sess)
+	if len(hubVer) > 0 && strings.TrimSpace(hubVer[0]) != "" {
+		patched = InjectAppVersionHTML(patched, hubVer[0])
+	}
 
 	var hashLiteral string
 	if sess == "" {
