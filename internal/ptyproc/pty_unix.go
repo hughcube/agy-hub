@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"runtime"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/creack/pty"
@@ -21,7 +20,6 @@ type PTYProcess struct {
 	pid      int
 	cmd      *exec.Cmd
 	master   *os.File
-	slave    *os.File // Retained on Darwin until teardown so XNU does not flush t_outq on slave close.
 	masterFD int
 
 	mu          sync.Mutex
@@ -49,50 +47,20 @@ func SpawnPTY(args []string, env []string, cwd string) (*PTYProcess, error) {
 	if cwd != "" {
 		cmd.Dir = cwd
 	}
-	ptmx, tty, err := pty.Open()
+	// Preserve 512x40 winsize so long `#t=<bootstrapToken>` banners do not wrap.
+	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: 40, Cols: 512})
 	if err != nil {
 		return nil, fmt.Errorf("pty.StartWithSize: %w", err)
 	}
-	// Preserve 512x40 winsize so long `#t=<bootstrapToken>` banners do not wrap.
-	if err := pty.Setsize(ptmx, &pty.Winsize{Rows: 40, Cols: 512}); err != nil {
-		_ = tty.Close()
-		_ = ptmx.Close()
-		return nil, fmt.Errorf("pty.StartWithSize: %w", err)
-	}
-	cmd.Stdin = tty
-	cmd.Stdout = tty
-	cmd.Stderr = tty
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Setsid:  true,
-		Setctty: true,
-	}
-	if err := cmd.Start(); err != nil {
-		_ = tty.Close()
-		_ = ptmx.Close()
-		return nil, fmt.Errorf("pty.StartWithSize: %w", err)
-	}
-	// On macOS (Darwin), closing the last slave fd triggers XNU ptsclose() -> ttyclose() ->
-	// ttyflush(FREAD|FWRITE), discarding unread bytes in t_outq if the child exits before the
-	// parent drains them. Keeping our slave reference open until teardown preserves buffered
-	// output across fast child exits; ReadChunk relies on p.exited + non-blocking reads so it
-	// never hangs after exit. On Linux, closing tty immediately gives instant POLLHUP wakeups
-	// while keeping buffered bytes readable.
-	var retainedSlave *os.File
-	if runtime.GOOS == "darwin" {
-		retainedSlave = tty
-	} else {
-		_ = tty.Close()
-	}
 	// Extract the raw fd once and switch it to non-blocking mode. Calling ptmx.Fd()
 	// repeatedly resets O_NONBLOCK to blocking in Go's os package; keeping it
-	// non-blocking lets ReadChunk safely drain remaining bytes without ever hanging.
+	// non-blocking lets ReadChunk safely drain remaining bytes on POLLHUP without hanging.
 	masterFD := int(ptmx.Fd())
 	_ = unix.SetNonblock(masterFD, true)
 	p := &PTYProcess{
 		pid:      cmd.Process.Pid,
 		cmd:      cmd,
 		master:   ptmx,
-		slave:    retainedSlave,
 		masterFD: masterFD,
 		waitDone: make(chan struct{}),
 		termDone: make(chan struct{}),
@@ -176,21 +144,16 @@ func (p *PTYProcess) ReadChunk(size int) []byte {
 	p.mu.Unlock()
 
 	defer func() {
-		var closeMaster, closeSlave *os.File
+		var closeMaster *os.File
 		p.mu.Lock()
 		p.activeReads--
 		if p.activeReads == 0 && p.wantClose {
 			closeMaster = p.master
 			p.master = nil
-			closeSlave = p.slave
-			p.slave = nil
 		}
 		p.mu.Unlock()
 		if closeMaster != nil {
 			_ = closeMaster.Close()
-		}
-		if closeSlave != nil {
-			_ = closeSlave.Close()
 		}
 		runtime.KeepAlive(f)
 	}()
@@ -317,20 +280,15 @@ func (p *PTYProcess) TerminateTree(grace time.Duration) {
 		_ = unix.Kill(-pid, unix.SIGKILL)
 	}
 	p.wantClose = true
-	var closeMaster, closeSlave *os.File
+	var closeMaster *os.File
 	if p.activeReads == 0 {
 		closeMaster = p.master
 		p.master = nil
-		closeSlave = p.slave
-		p.slave = nil
 	}
 	p.mu.Unlock()
 
 	if closeMaster != nil {
 		_ = closeMaster.Close()
-	}
-	if closeSlave != nil {
-		_ = closeSlave.Close()
 	}
 	select {
 	case <-p.waitDone:

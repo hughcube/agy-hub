@@ -353,8 +353,11 @@ func TestPTYDrainAfterExit(t *testing.T) {
 
 	var out strings.Builder
 	drainDone := make(chan struct{})
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
 		// On Windows ConPTY, conhost keeps rOut open until ClosePseudoConsole in TerminateTree.
+		// On macOS (Darwin), XNU session-leader exit invokes VNOP_REVOKE -> ttyclose() ->
+		// ttyflush(FREAD|FWRITE), discarding unread t_outq bytes before exit completes unless
+		// an active reader drains the master PTY concurrently (as Supervisor.runOnce does).
 		go func() {
 			defer close(drainDone)
 			for {
@@ -381,11 +384,27 @@ func TestPTYDrainAfterExit(t *testing.T) {
 		t.Fatal("child process did not exit in time")
 	}
 
-	if runtime.GOOS == "windows" {
+	switch runtime.GOOS {
+	case "windows":
 		proc.TerminateTree(100 * time.Millisecond)
 		<-drainDone
-	} else {
-		// On POSIX, ReadChunk after child exit must drain remaining buffered bytes and return nil cleanly.
+	case "darwin":
+		// On Darwin, the active reader must finish draining and observe EOF cleanly
+		// after child exit even before TerminateTree is called.
+		select {
+		case <-drainDone:
+		case <-time.After(3 * time.Second):
+			proc.TerminateTree(100 * time.Millisecond)
+			t.Fatal("darwin ReadChunk did not finish cleanly after child exit")
+		}
+		if chunk := proc.ReadChunk(4096); len(chunk) != 0 {
+			proc.TerminateTree(100 * time.Millisecond)
+			t.Fatalf("expected nil ReadChunk after EOF on darwin, got %q", string(chunk))
+		}
+		proc.TerminateTree(100 * time.Millisecond)
+	default:
+		// On Linux, unread bytes remain buffered after slave close; ReadChunk after exit
+		// must drain them and return nil cleanly.
 		for {
 			chunk := proc.ReadChunk(4096)
 			if len(chunk) == 0 {
