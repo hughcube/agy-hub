@@ -30,15 +30,16 @@ var (
 	googleFontsCSSURLRe  = regexp.MustCompile(`(?:https?:)?//fonts\.googleapis\.com/css2?\?`)
 	cspReportDirectiveRe = regexp.MustCompile(`(?i)(?:^|;\s*)(?:report-uri|report-to)\s+[^;]*`)
 
-	htmlHeadOpenRe       = regexp.MustCompile(`(?is)<!--.*?-->|<head\b[^>]*>`)
-	htmlHeadCloseRe      = regexp.MustCompile(`(?is)<!--.*?-->|<script\b[^>]*>.*?</script>|<style\b[^>]*>.*?</style>|</head>`)
-	htmlFaviconRe        = regexp.MustCompile(`(?is)<!--.*?-->|<link\b[^>]*\brel\s*=\s*(?:"(?:shortcut\s+)?icon"|'(?:shortcut\s+)?icon'|icon\b)[^>]*>`)
-	htmlCharsetRe        = regexp.MustCompile(`(?is)<!--.*?-->|<script\b|<meta\b[^>]*\bcharset\s*=[^>]*>`)
-	htmlViewportMetaRe   = regexp.MustCompile(`(?is)<meta\b[^>]*\bname\s*=\s*(?:"viewport"|'viewport'|viewport\b)[^>]*>`)
-	htmlAnyLinkTagRe     = regexp.MustCompile(`(?is)<link\b[^>]*>`)
-	htmlHintRelRe        = regexp.MustCompile(`(?is)\brel\s*=\s*(?:"(?:preconnect|dns-prefetch|preload|prefetch)"|'(?:preconnect|dns-prefetch|preload|prefetch)'|(?:preconnect|dns-prefetch|preload|prefetch)\b)`)
-	htmlExtHrefRe        = regexp.MustCompile(`(?is)\bhref\s*=\s*(?:"(?:https?:)?//[^"]*"|'(?:https?:)?//[^']*'|(?:https?:)?//[^\s>]+)`)
-	htmlDoctypeRootRe    = regexp.MustCompile(`(?is)^(?:\xef\xbb\xbf|\s|<!--.*?-->|<!DOCTYPE\b[^>]*>|<html\b[^>]*>)*`)
+	// Quote-aware HTML attribute span so '>' inside quoted values (like inline SVG data URIs) never truncates a tag.
+	htmlHeadOpenRe     = regexp.MustCompile(`(?is)<!--.*?-->|<head\b(?:"[^"]*"|'[^']*'|[^>"'])*>`)
+	htmlHeadCloseRe    = regexp.MustCompile(`(?is)<!--.*?-->|<script\b[^>]*>.*?</script>|<style\b[^>]*>.*?</style>|</head>`)
+	htmlFaviconRe      = regexp.MustCompile(`(?is)<!--.*?-->|<link\b(?:"[^"]*"|'[^']*'|[^>"'])*\brel\s*=\s*(?:"(?:shortcut\s+)?icon"|'(?:shortcut\s+)?icon'|icon\b)(?:"[^"]*"|'[^']*'|[^>"'])*>`)
+	htmlCharsetRe      = regexp.MustCompile(`(?is)<!--.*?-->|<script\b|<meta\b(?:"[^"]*"|'[^']*'|[^>"'])*\bcharset\s*=(?:"[^"]*"|'[^']*'|[^>"'])*>`)
+	htmlViewportMetaRe = regexp.MustCompile(`(?is)<meta\b(?:"[^"]*"|'[^']*'|[^>"'])*\bname\s*=\s*(?:"viewport"|'viewport'|viewport\b)(?:"[^"]*"|'[^']*'|[^>"'])*>`)
+	htmlAnyLinkTagRe   = regexp.MustCompile(`(?is)<link\b(?:"[^"]*"|'[^']*'|[^>"'])*>`)
+	htmlHintRelRe      = regexp.MustCompile(`(?is)\brel\s*=\s*(?:"(?:preconnect|dns-prefetch|preload|prefetch)"|'(?:preconnect|dns-prefetch|preload|prefetch)'|(?:preconnect|dns-prefetch|preload|prefetch)\b)`)
+	htmlExtHrefRe      = regexp.MustCompile(`(?is)\bhref\s*=\s*(?:"(?:https?:)?//[^"]*"|'(?:https?:)?//[^']*'|(?:https?:)?//[^\s>]+)`)
+	htmlDoctypeRootRe  = regexp.MustCompile(`(?is)^(?:\xef\xbb\xbf|\s|<!--.*?-->|<!DOCTYPE\b[^>]*>|<html\b[^>]*>)*`)
 
 	mainJSTelemetryPatches = [][2][]byte{
 		{[]byte("REPORTING_ENABLED:!0"), []byte("REPORTING_ENABLED:!1")},

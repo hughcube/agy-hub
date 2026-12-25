@@ -190,7 +190,7 @@ func TestMainJSPatchingAndHTMLInjection(t *testing.T) {
 		t.Fatalf("PatchMainJS missing localized replacements: %s", patched)
 	}
 
-	rawHTML := `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,viewport-fit=cover"><link rel="preconnect" href="https://fonts.googleapis.com"><link rel="icon" href="/old.ico"><script>window.__APP_CONFIG__={"csrfToken":null,"foo":"bar"};</script></head><body>hi</body></html>`
+	rawHTML := `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,viewport-fit=cover"><link rel="preconnect" href="https://fonts.googleapis.com"><link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎁</text></svg>" /><script>window.__APP_CONFIG__={"csrfToken":null,"foo":"bar"};</script></head><body>hi</body></html>`
 	outHTML := string(PatchIndexHTML([]byte(rawHTML), "my-secret-sess", "abc123def456"))
 	if !strings.Contains(outHTML, `csrfToken:"my-secret-sess"`) && !strings.Contains(outHTML, `"csrfToken":"my-secret-sess"`) {
 		t.Fatalf("CSRF token not injected into __APP_CONFIG__: %s", outHTML)
@@ -198,8 +198,8 @@ func TestMainJSPatchingAndHTMLInjection(t *testing.T) {
 	if !strings.Contains(outHTML, `/__agy_assets/privacy_guard.js?v=abc123def456`) {
 		t.Fatalf("privacy_guard.js script tag missing: %s", outHTML)
 	}
-	if strings.Contains(outHTML, "fonts.googleapis.com") || strings.Contains(outHTML, "viewport-fit=cover") || strings.Contains(outHTML, "/old.ico") {
-		t.Fatalf("external hint, old icon, or viewport-fit=cover not stripped: %s", outHTML)
+	if strings.Contains(outHTML, "fonts.googleapis.com") || strings.Contains(outHTML, "viewport-fit=cover") || strings.Contains(outHTML, "🎁") || strings.Contains(outHTML, "font-size='90'") {
+		t.Fatalf("external hint, inline SVG icon tail, or viewport-fit=cover leaked: %s", outHTML)
 	}
 }
 

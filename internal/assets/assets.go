@@ -7,10 +7,6 @@ import (
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
-	"image"
-	"image/color"
-	"image/png"
-	"math"
 	"os"
 	"strings"
 	"sync"
@@ -28,6 +24,12 @@ var embeddedPrivacyGuardJS []byte
 
 //go:embed favicon.svg
 var embeddedFaviconSVG []byte
+
+//go:embed apple-touch-icon.png
+var embeddedAppleTouchPNG []byte
+
+//go:embed antigravity-logo.png
+var embeddedLogoPNG []byte
 
 // FallbackIconSVG is returned when an external icon asset cannot be fetched.
 const FallbackIconSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#8ab4f8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M8 12h8M12 8v8"/></svg>`
@@ -157,108 +159,13 @@ func shaHex(b []byte, n int) string {
 	return h[:n]
 }
 
-// generateOriginalHubIconPNG deterministically renders an original open-source geometric Hub icon PNG (no copyrighted assets).
-func generateOriginalHubIconPNG(size int) []byte {
-	img := image.NewNRGBA(image.Rect(0, 0, size, size))
-	cx := float64(size) / 2.0
-	cy := float64(size) / 2.0
-	rOuter := float64(size) * 0.44
-	rRing := float64(size) * 0.28
-	rDot := float64(size) * 0.11
-	cornerR := float64(size) * 0.22
-
-	for y := 0; y < size; y++ {
-		for x := 0; x < size; x++ {
-			fx := float64(x) + 0.5
-			fy := float64(y) + 0.5
-
-			// Rounded square mask
-			dxBox := math.Max(math.Abs(fx-cx)-(cx-cornerR), 0)
-			dyBox := math.Max(math.Abs(fy-cy)-(cy-cornerR), 0)
-			dBox := math.Hypot(dxBox, dyBox) - cornerR
-			if dBox > 1.0 {
-				continue
-			}
-			alpha := 1.0
-			if dBox > 0 {
-				alpha = 1.0 - dBox
-			}
-
-			// Deep obsidian-to-indigo radial gradient background
-			t := (fx + fy) / (2.0 * float64(size))
-			bgR := 17.0 + t*15.0
-			bgG := 20.0 + t*24.0
-			bgB := 34.0 + t*44.0
-
-			dist := math.Hypot(fx-cx, fy-cy)
-			// Soft indigo halo
-			if dist < rOuter {
-				glow := (1.0 - dist/rOuter) * 0.35
-				bgR += glow * 47.0
-				bgG += glow * 113.0
-				bgB += glow * 227.0
-			}
-
-			// Geometric orbital ring
-			ringThickness := float64(size) * 0.055
-			dRing := math.Abs(dist - rRing)
-			if dRing < ringThickness {
-				k := 1.0 - dRing/ringThickness
-				bgR = bgR*(1-k) + (96.0+t*40.0)*k
-				bgG = bgG*(1-k) + (165.0+t*30.0)*k
-				bgB = bgB*(1-k) + 250.0*k
-			}
-
-			// Center core node
-			if dist < rDot {
-				k := math.Min(1.0, (rDot-dist)*0.8)
-				bgR = bgR*(1-k) + 240.0*k
-				bgG = bgG*(1-k) + 246.0*k
-				bgB = bgB*(1-k) + 255.0*k
-			}
-
-			// Satellite node at top-right on orbit
-			sx := cx + rRing*math.Cos(-math.Pi/4)
-			sy := cy + rRing*math.Sin(-math.Pi/4)
-			sDist := math.Hypot(fx-sx, fy-sy)
-			sRad := float64(size) * 0.075
-			if sDist < sRad {
-				k := math.Min(1.0, (sRad-sDist)*0.8)
-				bgR = bgR*(1-k) + 56.0*k
-				bgG = bgG*(1-k) + 217.0*k
-				bgB = bgB*(1-k) + 169.0*k
-			}
-
-			clamp := func(v float64) uint8 {
-				if v < 0 {
-					return 0
-				}
-				if v > 255 {
-					return 255
-				}
-				return uint8(v)
-			}
-			img.SetNRGBA(x, y, color.NRGBA{
-				R: clamp(bgR),
-				G: clamp(bgG),
-				B: clamp(bgB),
-				A: clamp(alpha * 255.0),
-			})
-		}
-	}
-
-	var buf bytes.Buffer
-	_ = png.Encode(&buf, img)
-	return buf.Bytes()
-}
-
 func initIcons() {
 	iconOnce.Do(func() {
 		faviconMinSVG = MinifySVG(embeddedFaviconSVG)
 		faviconHash8 = shaHex(faviconMinSVG, 8)
-		appleIconPNG = generateOriginalHubIconPNG(180)
+		appleIconPNG = embeddedAppleTouchPNG
 		appleIconHash8 = shaHex(appleIconPNG, 8)
-		logoIconPNG = generateOriginalHubIconPNG(192)
+		logoIconPNG = embeddedLogoPNG
 		logoIconHash8 = shaHex(logoIconPNG, 8)
 
 		manifest := map[string]any{
