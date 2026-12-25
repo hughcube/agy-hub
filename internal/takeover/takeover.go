@@ -179,8 +179,16 @@ func (c *Coordinator) scanCLIDaemonFiles() []daemonFileInfo {
 			continue
 		}
 		csrf, _ := raw["csrfToken"].(string)
+		if strings.TrimSpace(csrf) == "" {
+			csrf, _ = raw["csrf_token"].(string)
+		}
+		csrf = strings.TrimSpace(csrf)
 		subType, _ := raw["subclientType"].(string)
-		ver, _ := raw["cliVersion"].(string)
+		ver, _ := raw["lsVersion"].(string)
+		if strings.TrimSpace(ver) == "" {
+			ver, _ = raw["cliVersion"].(string)
+		}
+		ver = strings.TrimSpace(ver)
 		out = append(out, daemonFileInfo{
 			File:          full,
 			PID:           pid,
@@ -619,8 +627,20 @@ func (c *Coordinator) buildHubImpact(cid string, targetStepCount *int) map[strin
 		staleSteps = snap.CurrentStaleSteps
 		hubBusy = snap.HubBusyCount
 	}
-	if loaded && hubStep != nil && targetStepCount != nil && *targetStepCount > *hubStep {
-		if diff := *targetStepCount - *hubStep; diff > staleSteps {
+	var targetStepMax *int
+	dbSteps := syncer.ReadConvDBStepCount(filepath.Join(c.convsDir, cid+".db"))
+	if targetStepCount != nil && dbSteps != nil {
+		v := max(*targetStepCount, *dbSteps)
+		targetStepMax = &v
+	} else if targetStepCount != nil {
+		v := *targetStepCount
+		targetStepMax = &v
+	} else if dbSteps != nil {
+		v := *dbSteps
+		targetStepMax = &v
+	}
+	if hubStep != nil && targetStepMax != nil && *targetStepMax > *hubStep {
+		if diff := *targetStepMax - *hubStep; diff > staleSteps {
 			staleSteps = diff
 		}
 	}
@@ -633,11 +653,100 @@ func (c *Coordinator) buildHubImpact(cid string, targetStepCount *int) map[strin
 		"hub_loaded_cid":          loaded,
 		"hub_step_count":          hubStep,
 		"hub_stale_steps":         staleSteps,
-		"requires_hub_restart":    loaded && staleSteps > 0,
+		"requires_hub_restart":    staleSteps > 0,
 		"hub_busy_count":          hubBusy,
 		"reloading":               reloading,
 		"cooldown_remaining_secs": cooldown,
 	}
+}
+
+type cliSessionAnalysis struct {
+	HasTarget        bool
+	TargetSummary    map[string]any
+	TargetStatus     string
+	TargetSteps      *int
+	UnrelatedCount   int
+	SubagentCIDs     []string
+	RunningSubagents []string
+}
+
+func isDescendantTrajectory(sums map[string]any, candidateCID, rootCID string) bool {
+	if candidateCID == "" || candidateCID == rootCID {
+		return false
+	}
+	visited := map[string]bool{candidateCID: true}
+	cur := candidateCID
+	for depth := 0; depth < 16; depth++ {
+		rawSum, ok := sums[cur].(map[string]any)
+		if !ok {
+			return false
+		}
+		meta, ok := rawSum["trajectoryMetadata"].(map[string]any)
+		if !ok {
+			return false
+		}
+		if rID, _ := meta["rootConversationId"].(string); strings.TrimSpace(rID) == rootCID {
+			return true
+		}
+		pID, _ := meta["parentConversationId"].(string)
+		pID = strings.TrimSpace(pID)
+		if pID == "" {
+			return false
+		}
+		if pID == rootCID {
+			return true
+		}
+		if visited[pID] {
+			return false
+		}
+		visited[pID] = true
+		cur = pID
+	}
+	return false
+}
+
+// classifyCLISessions enforces the single-root-session invariant while allowing a standalone CLI
+// that spawned descendant subagent trajectories belonging to the same target root conversation.
+// Any unrelated conversation in trajectorySummaries is counted in UnrelatedCount and blocks takeover.
+func classifyCLISessions(sums map[string]any, targetCID string) cliSessionAnalysis {
+	var out cliSessionAnalysis
+	if sums == nil {
+		return out
+	}
+	rawTarget, ok := sums[targetCID].(map[string]any)
+	if !ok {
+		return out
+	}
+	out.HasTarget = true
+	out.TargetSummary = rawTarget
+	if st, ok := rawTarget["status"].(string); ok {
+		out.TargetStatus = strings.TrimSpace(st)
+	}
+	out.TargetSteps = syncer.ParseSummaryStepCount(rawTarget)
+
+	for k, v := range sums {
+		if k == targetCID {
+			continue
+		}
+		if !isDescendantTrajectory(sums, k, targetCID) {
+			out.UnrelatedCount++
+			continue
+		}
+		out.SubagentCIDs = append(out.SubagentCIDs, k)
+		subMap, _ := v.(map[string]any)
+		subStatus := ""
+		if subMap != nil {
+			if st, ok := subMap["status"].(string); ok {
+				subStatus = strings.TrimSpace(st)
+			}
+		}
+		if subStatus != "CASCADE_RUN_STATUS_IDLE" {
+			out.RunningSubagents = append(out.RunningSubagents, k)
+		}
+	}
+	sort.Strings(out.SubagentCIDs)
+	sort.Strings(out.RunningSubagents)
+	return out
 }
 
 // Inspect executes Phase 1 of the takeover state machine.
@@ -727,18 +836,6 @@ func (c *Coordinator) inspectInner(ctx context.Context, cid string, epochBefore 
 	var targetPID int
 	var targetDaemon *daemonFileInfo
 	if osSupported {
-		if len(extOwners) > 1 {
-			return 200, map[string]any{
-				"ok":           true,
-				"cid":          cid,
-				"lock_held":    true,
-				"can_takeover": false,
-				"owner_kind":   "ambiguous_multi_owner",
-				"block_reason": "multiple external processes hold this lock",
-				"risk_level":   "blocked",
-				"hub_impact":   c.buildHubImpact(cid, nil),
-			}
-		}
 		if len(extOwners) == 0 {
 			return 200, map[string]any{
 				"ok":           true,
@@ -751,8 +848,32 @@ func (c *Coordinator) inspectInner(ctx context.Context, cid string, epochBefore 
 				"hub_impact":   c.buildHubImpact(cid, nil),
 			}
 		}
-		targetPID = extOwners[0]
-		targetDaemon = byPID[targetPID]
+		// Prefer matching CLI daemon PIDs so transient AV/indexer handles on the lock file do not trigger false multi-owner blocks.
+		var matchedCLIPIDs []int
+		for _, p := range extOwners {
+			if byPID[p] != nil {
+				matchedCLIPIDs = append(matchedCLIPIDs, p)
+			}
+		}
+		if len(matchedCLIPIDs) > 1 {
+			return 200, map[string]any{
+				"ok":           true,
+				"cid":          cid,
+				"lock_held":    true,
+				"can_takeover": false,
+				"owner_kind":   "ambiguous_multi_owner",
+				"block_reason": "multiple CLI processes hold this lock",
+				"risk_level":   "blocked",
+				"hub_impact":   c.buildHubImpact(cid, nil),
+			}
+		}
+		if len(matchedCLIPIDs) == 1 {
+			targetPID = matchedCLIPIDs[0]
+			targetDaemon = byPID[targetPID]
+		} else {
+			targetPID = extOwners[0]
+			targetDaemon = byPID[targetPID]
+		}
 	} else {
 		// Fallback when OS owner query is unsupported: probe live CLI daemons for cid ownership.
 		var matches []*daemonFileInfo
@@ -829,8 +950,8 @@ func (c *Coordinator) inspectInner(ctx context.Context, cid string, epochBefore 
 			"hub_impact": c.buildHubImpact(cid, nil),
 		}
 	}
-	rawTarget, hasCID := sums[cid]
-	if !hasCID {
+	analysis := classifyCLISessions(sums, cid)
+	if !analysis.HasTarget {
 		return 200, map[string]any{
 			"ok": true, "cid": cid, "lock_held": true, "can_takeover": false,
 			"owner_kind": "cli_rpc_unreachable", "block_reason": "target CLI does not host this conversation",
@@ -838,20 +959,29 @@ func (c *Coordinator) inspectInner(ctx context.Context, cid string, epochBefore 
 			"hub_impact": c.buildHubImpact(cid, nil),
 		}
 	}
-	if len(sums) != 1 {
+	if analysis.UnrelatedCount > 0 {
+		totalRootSessions := 1 + analysis.UnrelatedCount
 		return 200, map[string]any{
 			"ok": true, "cid": cid, "lock_held": true, "can_takeover": false,
-			"owner_kind": "cli_multi_session", "block_reason": fmt.Sprintf("target CLI hosts %d sessions (only single-session CLI may be taken over)", len(sums)),
-			"risk_level": "blocked", "target_cli": map[string]any{"pid": targetPID, "process_name": ident.ExeName},
-			"hub_impact": c.buildHubImpact(cid, nil),
+			"owner_kind": "cli_multi_session", "block_reason": fmt.Sprintf("target CLI hosts %d independent sessions (only single-session CLI may be taken over)", totalRootSessions),
+			"risk_level": "blocked",
+			"target_cli": map[string]any{
+				"pid":            targetPID,
+				"process_name":   ident.ExeName,
+				"cli_version":    targetDaemon.CLIVersion,
+				"total_sessions": totalRootSessions,
+			},
+			"hub_impact": c.buildHubImpact(cid, analysis.TargetSteps),
 		}
 	}
 
-	targetSummary, _ := rawTarget.(map[string]any)
-	targetStatus, _ := targetSummary["status"].(string)
-	targetStatus = strings.TrimSpace(targetStatus)
-	isIdle := targetStatus == "CASCADE_RUN_STATUS_IDLE"
-	targetSteps := syncer.ParseSummaryStepCount(targetSummary)
+	targetStatus := analysis.TargetStatus
+	isIdle := targetStatus == "CASCADE_RUN_STATUS_IDLE" && len(analysis.RunningSubagents) == 0
+	effectiveStatus := targetStatus
+	if targetStatus == "CASCADE_RUN_STATUS_IDLE" && len(analysis.RunningSubagents) > 0 {
+		effectiveStatus = "CASCADE_RUN_STATUS_RUNNING"
+	}
+	targetSteps := analysis.TargetSteps
 	riskLevel := "high"
 	if isIdle {
 		riskLevel = "low"
@@ -880,7 +1010,7 @@ func (c *Coordinator) inspectInner(ctx context.Context, cid string, epochBefore 
 		HTTPPort:      targetDaemon.HTTPPort,
 		DaemonFile:    targetDaemon.File,
 		CSRFToken:     targetDaemon.CSRFToken,
-		Status:        targetStatus,
+		Status:        effectiveStatus,
 		StepCount:     targetSteps,
 		TotalSessions: 1,
 		HubLoadedCID:  hubLoaded,
@@ -924,7 +1054,8 @@ func (c *Coordinator) inspectInner(ctx context.Context, cid string, epochBefore 
 			"process_name":      ident.ExeName,
 			"cli_version":       targetDaemon.CLIVersion,
 			"total_sessions":    1,
-			"target_status":     targetStatus,
+			"subagent_count":    len(analysis.SubagentCIDs),
+			"target_status":     effectiveStatus,
 			"target_step_count": targetSteps,
 			"is_idle":           isIdle,
 		},
@@ -1082,12 +1213,13 @@ func (c *Coordinator) Execute(ctx context.Context, cid, confirmToken string, all
 	if c.cb.SyncStatusSnapshot != nil {
 		curSnapStale = c.cb.SyncStatusSnapshot(cidS).CurrentStaleSteps
 	}
-	// Fail-Closed restart decision: restart if forced, if disk steps exceed hub steps, if inspect/sync observed stale steps,
-	// or if hub already loaded the CID and we could not prove freshness (dbSteps == nil or RefreshAndInspect failed).
+	// Fail-Closed restart decision: restart if forced, if disk steps exceed hub steps, if inspect/sync observed stale steps
+	// for this conversation, or if hub already loaded the CID and we could not prove freshness.
 	stepsStale := hubLoaded && dbSteps != nil && (hubStep == nil || *dbSteps > *hubStep)
-	knownStale := (hubLoaded || entry.HubLoadedCID) && (entry.HubStaleSteps > 0 || curSnapStale > 0 || refreshStaleCount > 0)
+	knownStale := (hubLoaded || entry.HubLoadedCID) && (entry.HubStaleSteps > 0 || curSnapStale > 0)
 	unverifiableFresh := hubLoaded && (dbSteps == nil || refreshFailed)
 	needRestart := forceHubRestart || stepsStale || knownStale || unverifiableFresh
+	_ = refreshStaleCount
 
 	if !needRestart || c.cb.RequestHubRestart == nil {
 		c.recordCIDCooldown(cidS)
@@ -1175,19 +1307,19 @@ func (c *Coordinator) finalVerifyAndQuiesce(ctx context.Context, entry *confirmE
 		return false, "cli_rpc_unreachable", map[string]any{"detail": err.Error()}
 	}
 	sums, _ := resp["trajectorySummaries"].(map[string]any)
-	if len(sums) != 1 {
-		return false, "state_drifted", map[string]any{"detail": "target CLI session count drifted"}
-	}
-	rawSum, ok := sums[entry.CID].(map[string]any)
-	if !ok {
+	analysis := classifyCLISessions(sums, entry.CID)
+	if !analysis.HasTarget {
 		return false, "state_drifted", map[string]any{"detail": "target CLI no longer holds conversation"}
 	}
-	actualStatus := strings.TrimSpace(fmt.Sprint(rawSum["status"]))
-	if actualStatus == "<nil>" {
-		actualStatus = ""
+	if analysis.UnrelatedCount > 0 {
+		return false, "state_drifted", map[string]any{"detail": "target CLI session count drifted"}
 	}
-	actualSteps := syncer.ParseSummaryStepCount(rawSum)
-	isIdle := actualStatus == "CASCADE_RUN_STATUS_IDLE"
+	actualStatus := analysis.TargetStatus
+	if actualStatus == "CASCADE_RUN_STATUS_IDLE" && len(analysis.RunningSubagents) > 0 {
+		actualStatus = "CASCADE_RUN_STATUS_RUNNING"
+	}
+	actualSteps := analysis.TargetSteps
+	isIdle := analysis.TargetStatus == "CASCADE_RUN_STATUS_IDLE" && len(analysis.RunningSubagents) == 0
 
 	if actualSteps == nil && entry.StepCount != nil {
 		return false, "state_drifted", map[string]any{"detail": "step count became unverifiable"}
@@ -1214,8 +1346,15 @@ func (c *Coordinator) finalVerifyAndQuiesce(ctx context.Context, entry *confirmE
 		if !allowCancelRunning {
 			return false, "cli_running_requires_cancel", map[string]any{"actual_status": actualStatus}
 		}
-		if _, err := c.cliRPCPost(ctx, entry.HTTPPort, entry.CSRFToken, "CancelCascadeInvocation", map[string]any{"cascadeId": entry.CID}); err != nil {
-			return false, "cancel_rpc_failed", map[string]any{"detail": err.Error()}
+		var toCancel []string
+		if analysis.TargetStatus != "CASCADE_RUN_STATUS_IDLE" {
+			toCancel = append(toCancel, entry.CID)
+		}
+		toCancel = append(toCancel, analysis.RunningSubagents...)
+		for _, cidToCancel := range toCancel {
+			if _, err := c.cliRPCPost(ctx, entry.HTTPPort, entry.CSRFToken, "CancelCascadeInvocation", map[string]any{"cascadeId": cidToCancel}); err != nil {
+				return false, "cancel_rpc_failed", map[string]any{"detail": err.Error()}
+			}
 		}
 		deadline := time.Now().Add(CancelWaitTimeout)
 		idleReached := false
@@ -1227,17 +1366,16 @@ func (c *Coordinator) finalVerifyAndQuiesce(ctx context.Context, entry *confirmE
 				continue
 			}
 			s2, _ := r2["trajectorySummaries"].(map[string]any)
-			if len(s2) != 1 {
-				return false, "state_drifted", map[string]any{"detail": "target CLI session count changed during cancel"}
-			}
-			sm2, ok := s2[entry.CID].(map[string]any)
-			if !ok {
+			a2 := classifyCLISessions(s2, entry.CID)
+			if !a2.HasTarget {
 				return false, "state_drifted", map[string]any{"detail": "target conversation disappeared during cancel"}
 			}
-			st2 := strings.TrimSpace(fmt.Sprint(sm2["status"]))
-			if st2 == "CASCADE_RUN_STATUS_IDLE" {
+			if a2.UnrelatedCount > 0 {
+				return false, "state_drifted", map[string]any{"detail": "target CLI session count changed during cancel"}
+			}
+			if a2.TargetStatus == "CASCADE_RUN_STATUS_IDLE" && len(a2.RunningSubagents) == 0 {
 				idleReached = true
-				lastSteps = syncer.ParseSummaryStepCount(sm2)
+				lastSteps = a2.TargetSteps
 				break
 			}
 		}
@@ -1251,18 +1389,17 @@ func (c *Coordinator) finalVerifyAndQuiesce(ctx context.Context, entry *confirmE
 			return false, "state_drifted", map[string]any{"detail": "post-cancel quiet verification RPC failed: " + err.Error()}
 		}
 		s3, _ := r3["trajectorySummaries"].(map[string]any)
-		if len(s3) != 1 {
-			return false, "state_drifted", map[string]any{"detail": "target CLI session count drifted during quiet window"}
-		}
-		sm3, ok := s3[entry.CID].(map[string]any)
-		if !ok {
+		a3 := classifyCLISessions(s3, entry.CID)
+		if !a3.HasTarget {
 			return false, "state_drifted", map[string]any{"detail": "target conversation missing during quiet window"}
 		}
-		st3 := strings.TrimSpace(fmt.Sprint(sm3["status"]))
-		if st3 != "CASCADE_RUN_STATUS_IDLE" {
+		if a3.UnrelatedCount > 0 {
+			return false, "state_drifted", map[string]any{"detail": "target CLI session count drifted during quiet window"}
+		}
+		if a3.TargetStatus != "CASCADE_RUN_STATUS_IDLE" || len(a3.RunningSubagents) > 0 {
 			return false, "cli_busy_timeout", map[string]any{"detail": "CLI resumed activity during quiet window"}
 		}
-		st3Steps := syncer.ParseSummaryStepCount(sm3)
+		st3Steps := a3.TargetSteps
 		if lastSteps != nil && (st3Steps == nil || *st3Steps != *lastSteps) {
 			return false, "state_drifted", map[string]any{"detail": "step count changed during quiet window"}
 		}

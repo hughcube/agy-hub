@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -394,5 +397,61 @@ func TestCSRFTokenDollarLiteralAndOpenRedirectAndWebSocketGates(t *testing.T) {
 	srv.ServeHTTP(recNoCSRF, reqNoCSRF)
 	if recNoCSRF.Code != 403 {
 		t.Fatalf("expected 403 for missing CSRF token, got %d", recNoCSRF.Code)
+	}
+}
+
+func TestProjectsResourceFolderURIAndPathDecoding(t *testing.T) {
+	srv, _, _ := newTestProxyServer(t, func(w http.ResponseWriter, r *http.Request) {})
+	projDir := t.TempDir()
+	srv.paths.ProjectsDir = projDir
+
+	winProj := `{
+		"id": "proj-win",
+		"name": "agy-hub",
+		"projectResources": {
+			"resources": [
+				{"folderUri": "file:///c%3A/Users/dev/my%20repo/%E9%A1%B9%E7%9B%AE"}
+			]
+		}
+	}`
+	gitOnlyProj := `{
+		"id": "proj-git",
+		"name": "linux-app",
+		"projectResources": {
+			"resources": [
+				{"gitFolder": {"folderUri": "file:///home/dev/linux%20app"}}
+			]
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(projDir, "proj-win.json"), []byte(winProj), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "proj-git.json"), []byte(gitOnlyProj), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest("GET", "http://127.0.0.1:4401/__agy_projects", nil)
+	req.Host = "127.0.0.1:4401"
+	req.Header.Set("x-codeium-csrf-token", "test-session-token-123456")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("expected 200 for /__agy_projects, got %d", rec.Code)
+	}
+	var got map[string]map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("invalid projects json: %v", err)
+	}
+	if got["proj-win"]["uri"] != "file:///c%3A/Users/dev/my%20repo/%E9%A1%B9%E7%9B%AE" {
+		t.Fatalf("unexpected win uri: %+v", got["proj-win"])
+	}
+	if got["proj-win"]["path"] != `c:\Users\dev\my repo\项目` {
+		t.Fatalf("unexpected win path: %q", got["proj-win"]["path"])
+	}
+	if got["proj-git"]["uri"] != "file:///home/dev/linux%20app" {
+		t.Fatalf("unexpected gitFolder uri: %+v", got["proj-git"])
+	}
+	if got["proj-git"]["path"] != "/home/dev/linux app" {
+		t.Fatalf("unexpected posix path: %q", got["proj-git"]["path"])
 	}
 }

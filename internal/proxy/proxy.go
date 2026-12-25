@@ -728,6 +728,55 @@ func (s *Server) handleProjects(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+var winDriveURIPathRe = regexp.MustCompile(`^/[A-Za-z]:`)
+
+// folderURIToPath converts a file:// URI (including percent-encoded Windows drive letters
+// such as file:///c%3A/Users/...) into a local display path while preserving POSIX paths.
+func folderURIToPath(uri string) string {
+	u, err := url.Parse(uri)
+	if err != nil {
+		return uri
+	}
+	raw := uri
+	if strings.EqualFold(u.Scheme, "file") {
+		raw = u.Path
+		if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+			raw = "//" + u.Host + raw
+		}
+	}
+	if winDriveURIPathRe.MatchString(raw) {
+		return strings.ReplaceAll(raw[1:], "/", `\`)
+	}
+	return raw
+}
+
+// extractProjectURI extracts the primary folderUri from projectResources.resources
+// (falling back to gitFolder.folderUri or top-level uri).
+func extractProjectURI(raw map[string]any) string {
+	if pr, ok := raw["projectResources"].(map[string]any); ok {
+		if resources, ok := pr["resources"].([]any); ok {
+			for _, item := range resources {
+				res, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				if u, ok := res["folderUri"].(string); ok && strings.TrimSpace(u) != "" {
+					return strings.TrimSpace(u)
+				}
+				if gf, ok := res["gitFolder"].(map[string]any); ok {
+					if u, ok := gf["folderUri"].(string); ok && strings.TrimSpace(u) != "" {
+						return strings.TrimSpace(u)
+					}
+				}
+			}
+		}
+	}
+	if u, ok := raw["uri"].(string); ok && strings.TrimSpace(u) != "" {
+		return strings.TrimSpace(u)
+	}
+	return ""
+}
+
 func (s *Server) loadProjectsCached() ([]byte, []byte) {
 	s.projects.mu.Lock()
 	if s.projects.raw != nil && time.Now().Before(s.projects.expires) {
@@ -763,15 +812,20 @@ func (s *Server) loadProjectsCached() ([]byte, []byte) {
 				id = strings.TrimSpace(v)
 			}
 			name, _ := raw["name"].(string)
-			pth, _ := raw["path"].(string)
-			uri, _ := raw["uri"].(string)
-			if pth == "" && uri != "" {
-				if u, err := url.Parse(uri); err == nil && u.Scheme == "file" {
-					pth = u.Path
-				}
+			uri := extractProjectURI(raw)
+			pth := ""
+			if uri != "" {
+				pth = folderURIToPath(uri)
+			} else if v, ok := raw["path"].(string); ok {
+				pth = v
 			}
 			if name == "" && pth != "" {
-				name = filepath.Base(pth)
+				clean := strings.TrimRight(strings.ReplaceAll(pth, `\`, "/"), "/")
+				if idx := strings.LastIndex(clean, "/"); idx >= 0 && idx+1 < len(clean) {
+					name = clean[idx+1:]
+				} else {
+					name = clean
+				}
 			}
 			out[id] = map[string]string{"name": name, "path": pth, "uri": uri}
 		}
