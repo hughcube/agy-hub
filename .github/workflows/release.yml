@@ -69,7 +69,7 @@ jobs:
             cp "${OUT}" "${STAGE}/agy-hub${EXT}"
             cp LICENSE README.md config.example.json "${STAGE}/"
             if [ "$GOOS" = "windows" ]; then
-              (cd "${STAGE}" && zip -q "../agy-hub-${VERSION}-${GOOS}-${GOARCH}.zip" .)
+              (cd "${STAGE}" && zip -qr "../agy-hub-${VERSION}-${GOOS}-${GOARCH}.zip" .)
             else
               tar -czf "dist/agy-hub-${VERSION}-${GOOS}-${GOARCH}.tar.gz" -C "${STAGE}" .
             fi
