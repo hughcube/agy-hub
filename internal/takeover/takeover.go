@@ -523,6 +523,32 @@ func splitCmdlineArgs(cmdline string) []string {
 	return args
 }
 
+// isBenignExtraOwner reports whether a non-CLI extra handle returned by Windows Restart Manager
+// is safe to ignore (strictly fail-closed: rejects nil identity, empty cmdline, any agy process,
+// or any IDE/Electron/shared-server process).
+func isBenignExtraOwner(ident *procutil.ProcessIdentity, cliServerPIDs map[int]bool) bool {
+	if ident == nil {
+		return false
+	}
+	if cliServerPIDs[ident.PID] {
+		return false
+	}
+	if ident.ExeName == "" || ident.ExeName == "agy" || ident.ExeName == "agy.exe" {
+		return false
+	}
+	cmd := strings.TrimSpace(ident.Cmdline)
+	if cmd == "" {
+		return false
+	}
+	low := strings.ToLower(cmd)
+	for _, h := range []string{"--hub", "--server", "cli-server", "--type=", "electron", "antigravity.exe", "antigravity.app", "code.exe", "vscode"} {
+		if strings.Contains(low, h) {
+			return false
+		}
+	}
+	return true
+}
+
 func cmdlineHasSubcommand(cmdline, sub string) bool {
 	fields := splitCmdlineArgs(cmdline)
 	for i := 1; i < len(fields); i++ {
@@ -848,11 +874,16 @@ func (c *Coordinator) inspectInner(ctx context.Context, cid string, epochBefore 
 				"hub_impact":   c.buildHubImpact(cid, nil),
 			}
 		}
-		// Prefer matching CLI daemon PIDs so transient AV/indexer handles on the lock file do not trigger false multi-owner blocks.
+		// On POSIX (/proc/locks, lsof), any multiple external lock owners must fail-closed.
+		// On Windows (Restart Manager), a transient antivirus/indexer handle may appear alongside the CLI;
+		// inspect every non-CLI PID and fail-closed if any extra owner is unverifiable, agy, or an IDE.
 		var matchedCLIPIDs []int
+		var extraNonCLIPIDs []int
 		for _, p := range extOwners {
 			if byPID[p] != nil {
 				matchedCLIPIDs = append(matchedCLIPIDs, p)
+			} else {
+				extraNonCLIPIDs = append(extraNonCLIPIDs, p)
 			}
 		}
 		if len(matchedCLIPIDs) > 1 {
@@ -868,9 +899,51 @@ func (c *Coordinator) inspectInner(ctx context.Context, cid string, epochBefore 
 			}
 		}
 		if len(matchedCLIPIDs) == 1 {
+			if len(extraNonCLIPIDs) > 0 {
+				if runtime.GOOS != "windows" {
+					return 200, map[string]any{
+						"ok":           true,
+						"cid":          cid,
+						"lock_held":    true,
+						"can_takeover": false,
+						"owner_kind":   "ambiguous_multi_owner",
+						"block_reason": "multiple external processes hold this lock",
+						"risk_level":   "blocked",
+						"hub_impact":   c.buildHubImpact(cid, nil),
+					}
+				}
+				cliSrvPIDs := c.getCLIServerPIDs()
+				for _, otherPID := range extraNonCLIPIDs {
+					otherIdent := procutil.GetProcessIdentity(otherPID)
+					if !isBenignExtraOwner(otherIdent, cliSrvPIDs) {
+						return 200, map[string]any{
+							"ok":           true,
+							"cid":          cid,
+							"lock_held":    true,
+							"can_takeover": false,
+							"owner_kind":   "ambiguous_multi_owner",
+							"block_reason": "multiple external processes (including another agy/IDE or unverifiable process) hold this lock",
+							"risk_level":   "blocked",
+							"hub_impact":   c.buildHubImpact(cid, nil),
+						}
+					}
+				}
+			}
 			targetPID = matchedCLIPIDs[0]
 			targetDaemon = byPID[targetPID]
 		} else {
+			if len(extOwners) > 1 {
+				return 200, map[string]any{
+					"ok":           true,
+					"cid":          cid,
+					"lock_held":    true,
+					"can_takeover": false,
+					"owner_kind":   "ambiguous_multi_owner",
+					"block_reason": "multiple external processes hold this lock",
+					"risk_level":   "blocked",
+					"hub_impact":   c.buildHubImpact(cid, nil),
+				}
+			}
 			targetPID = extOwners[0]
 			targetDaemon = byPID[targetPID]
 		}

@@ -196,7 +196,7 @@ func (s *Supervisor) buildOpenSSHCmd(sshExe string) []string {
 		"-o", "ExitOnForwardFailure=yes",
 		"-o", "TCPKeepAlive=yes",
 		"-o", fmt.Sprintf("ConnectTimeout=%d", sc.ConnectTimeout),
-		"-o", "LogLevel=VERBOSE",
+		"-o", "LogLevel=DEBUG1",
 	}
 	if sc.Ciphers != "" {
 		args = append(args, "-o", "Ciphers="+sc.Ciphers)

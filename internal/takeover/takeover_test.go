@@ -298,3 +298,21 @@ func TestScanCLIDaemonFilesReadsLSVersionAndFinalVerifyCancelsSubagent(t *testin
 		t.Fatalf("expected subagent %s to be canceled, got %v", subCID, canceled)
 	}
 }
+
+func TestIsBenignExtraOwnerFailClosed(t *testing.T) {
+	if isBenignExtraOwner(nil, nil) {
+		t.Fatal("nil identity must fail-closed")
+	}
+	if isBenignExtraOwner(&procutil.ProcessIdentity{PID: 10, ExeName: "agy.exe", Cmdline: "agy.exe --hub"}, nil) {
+		t.Fatal("agy process must never be treated as benign extra owner")
+	}
+	if isBenignExtraOwner(&procutil.ProcessIdentity{PID: 11, ExeName: "antigravity.exe", Cmdline: "antigravity.exe --type=renderer"}, nil) {
+		t.Fatal("IDE process must never be treated as benign extra owner")
+	}
+	if isBenignExtraOwner(&procutil.ProcessIdentity{PID: 12, ExeName: "msmpeng.exe", Cmdline: ""}, nil) {
+		t.Fatal("unverifiable empty cmdline must fail-closed")
+	}
+	if !isBenignExtraOwner(&procutil.ProcessIdentity{PID: 13, ExeName: "msmpeng.exe", Cmdline: `"C:\ProgramData\Defender\MsMpEng.exe"`}, nil) {
+		t.Fatal("verified antivirus scanner handle should be tolerated")
+	}
+}
