@@ -17,9 +17,10 @@ import (
 
 // PTYProcess abstracts a POSIX PTY-attached child process with session/process-group cleanup.
 type PTYProcess struct {
-	pid    int
-	cmd    *exec.Cmd
-	master *os.File
+	pid      int
+	cmd      *exec.Cmd
+	master   *os.File
+	masterFD int
 
 	mu          sync.Mutex
 	activeReads int
@@ -51,10 +52,17 @@ func SpawnPTY(args []string, env []string, cwd string) (*PTYProcess, error) {
 	if err != nil {
 		return nil, fmt.Errorf("pty.StartWithSize: %w", err)
 	}
+	// Extract the raw fd once and switch it to non-blocking mode. Calling ptmx.Fd()
+	// repeatedly resets O_NONBLOCK to blocking in Go's os package; keeping it
+	// non-blocking lets ReadChunk safely drain remaining bytes on POLLHUP (macOS
+	// Darwin sets POLLHUP without POLLIN once the slave closes) without ever hanging.
+	masterFD := int(ptmx.Fd())
+	_ = unix.SetNonblock(masterFD, true)
 	p := &PTYProcess{
 		pid:      cmd.Process.Pid,
 		cmd:      cmd,
 		master:   ptmx,
+		masterFD: masterFD,
 		waitDone: make(chan struct{}),
 		termDone: make(chan struct{}),
 	}
@@ -102,6 +110,26 @@ func (p *PTYProcess) Poll() (int, bool) {
 	return 0, false
 }
 
+func readNonBlocking(fd int, buf []byte) (data []byte, eof bool, wouldBlock bool) {
+	for {
+		n, err := unix.Read(fd, buf)
+		if n > 0 {
+			return buf[:n], false, false
+		}
+		if err == nil {
+			return nil, true, false
+		}
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
+			return nil, false, true
+		}
+		// EIO / EBADF / other terminal read errors signify slave hangup/EOF.
+		return nil, true, false
+	}
+}
+
 func (p *PTYProcess) ReadChunk(size int) []byte {
 	if size <= 0 {
 		size = 4096
@@ -113,7 +141,7 @@ func (p *PTYProcess) ReadChunk(size int) []byte {
 		return nil
 	}
 	p.activeReads++
-	fd := int(f.Fd())
+	fd := p.masterFD
 	p.mu.Unlock()
 
 	defer func() {
@@ -161,18 +189,9 @@ func (p *PTYProcess) ReadChunk(size int) []byte {
 				return nil
 			}
 			if exited || nowExited {
-				// One last non-blocking check if process transitioned to exited during Poll.
-				if !exited {
-					pollFds[0].Revents = 0
-					if nr2, err2 := unix.Poll(pollFds, 0); err2 == nil && nr2 > 0 && pollFds[0].Revents&unix.POLLIN != 0 {
-						n, rerr := f.Read(buf)
-						if n > 0 {
-							return buf[:n]
-						}
-						if rerr != nil {
-							return nil
-						}
-					}
+				// One final non-blocking read to drain any kernel-buffered bytes after exit.
+				if data, _, _ := readNonBlocking(fd, buf); len(data) > 0 {
+					return data
 				}
 				return nil
 			}
@@ -180,17 +199,23 @@ func (p *PTYProcess) ReadChunk(size int) []byte {
 		}
 
 		rev := pollFds[0].Revents
-		if rev&unix.POLLIN != 0 {
-			n, rerr := f.Read(buf)
-			if n > 0 {
-				return buf[:n]
+		if rev&(unix.POLLIN|unix.POLLHUP) != 0 {
+			// Always attempt a non-blocking drain even on POLLHUP without POLLIN:
+			// on macOS (Darwin), closing the last slave fd sets POLLHUP alone even
+			// while unread bytes remain in the PTY master buffer.
+			data, eof, wouldBlock := readNonBlocking(fd, buf)
+			if len(data) > 0 {
+				return data
 			}
-			if rerr != nil {
+			if eof || rev&unix.POLLHUP != 0 || exited {
 				return nil
+			}
+			if wouldBlock {
+				continue
 			}
 			return nil
 		}
-		if rev&(unix.POLLHUP|unix.POLLERR|unix.POLLNVAL) != 0 {
+		if rev&(unix.POLLERR|unix.POLLNVAL) != 0 {
 			return nil
 		}
 	}
