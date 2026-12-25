@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -32,7 +31,7 @@ func TestSelectBackend(t *testing.T) {
 	}
 }
 
-func TestBuildOpenSSHCmdUsesVerboseLogLevel(t *testing.T) {
+func TestBuildOpenSSHCmdUsesDebug1ForForwardReadiness(t *testing.T) {
 	cfg := config.Default()
 	cfg.SSH.Host = "tunnel.example.com"
 	cfg.SSH.User = "tunnel"
@@ -43,13 +42,8 @@ func TestBuildOpenSSHCmdUsesVerboseLogLevel(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmd := sup.buildOpenSSHCmd("ssh")
-	if !slices.Contains(cmd, "LogLevel=VERBOSE") {
-		t.Fatalf("expected LogLevel=VERBOSE in cmd: %v", cmd)
-	}
-	for _, a := range cmd {
-		if strings.Contains(a, "DEBUG1") {
-			t.Fatalf("unexpected DEBUG1 in cmd: %v", cmd)
-		}
+	if !slices.Contains(cmd, "LogLevel=DEBUG1") {
+		t.Fatalf("expected LogLevel=DEBUG1 in cmd for OpenSSH remote forward readiness detection: %v", cmd)
 	}
 }
 

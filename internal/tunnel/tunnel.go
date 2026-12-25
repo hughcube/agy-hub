@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -104,8 +105,8 @@ type Supervisor struct {
 	onStateChange func()
 
 	mu            sync.Mutex
-	cmd           *exec.Cmd
-	pid           int
+	activeCmd     *exec.Cmd
+	activePID     int
 	pidCreateTime string
 	state         string
 	reconnects    int
@@ -137,7 +138,7 @@ func (s *Supervisor) Backend() string { return s.backend }
 func (s *Supervisor) PID() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.pid
+	return s.activePID
 }
 
 func (s *Supervisor) PIDCreateTime() string {
@@ -196,7 +197,8 @@ func (s *Supervisor) buildOpenSSHCmd(sshExe string) []string {
 		"-o", "ExitOnForwardFailure=yes",
 		"-o", "TCPKeepAlive=yes",
 		"-o", fmt.Sprintf("ConnectTimeout=%d", sc.ConnectTimeout),
-		"-o", "LogLevel=VERBOSE",
+		// Windows OpenSSH only emits "remote forward success" at DEBUG1+; routine debug1 lines are downgraded to slog.Debug.
+		"-o", "LogLevel=DEBUG1",
 	}
 	if sc.Ciphers != "" {
 		args = append(args, "-o", "Ciphers="+sc.Ciphers)
@@ -238,8 +240,8 @@ func (s *Supervisor) runOpenSSHOnce(ctx context.Context) (int, time.Duration) {
 	ctime := procutil.GetPIDCreateTime(pid)
 
 	s.mu.Lock()
-	s.cmd = cmd
-	s.pid = pid
+	s.activeCmd = cmd
+	s.activePID = pid
 	s.pidCreateTime = ctime
 	s.mu.Unlock()
 	s.setState("connecting")
@@ -315,10 +317,10 @@ loop:
 	for {
 		select {
 		case <-ctx.Done():
-			killTimer := s.terminateCmd(cmd)
+			cancelTimer := s.terminateCmd(cmd, ctime)
 			<-waitCh
-			if killTimer != nil {
-				killTimer.Stop()
+			if cancelTimer != nil {
+				cancelTimer()
 			}
 			break loop
 		case err := <-waitCh:
@@ -361,26 +363,79 @@ loop:
 	case <-time.After(2 * time.Second):
 	}
 	s.mu.Lock()
-	s.cmd = nil
-	s.pid = 0
+	s.activeCmd = nil
+	s.activePID = 0
 	s.pidCreateTime = ""
 	s.mu.Unlock()
 	return rc, time.Since(started)
 }
 
-func (s *Supervisor) terminateCmd(cmd *exec.Cmd) *time.Timer {
+func (s *Supervisor) terminateCmd(cmd *exec.Cmd, ctime string) func() {
 	if cmd == nil || cmd.Process == nil {
+		return func() {}
+	}
+	return terminateSSHProcess(cmd, ctime)
+}
+
+// knownHostsAlgorithms extracts unique host key algorithms from known_hosts matching dialHost / [dialHost]:port.
+func knownHostsAlgorithms(knownHostsPath, dialHost string, port int) []string {
+	data, err := os.ReadFile(knownHostsPath)
+	if err != nil || len(data) == 0 {
 		return nil
 	}
-	pid := cmd.Process.Pid
-	if runtime.GOOS == "windows" {
-		procutil.KillProcessTree(pid)
+	cleanHost := strings.Trim(strings.TrimSpace(dialHost), "[]")
+	if cleanHost == "" {
 		return nil
 	}
-	_ = cmd.Process.Signal(os.Interrupt)
-	return time.AfterFunc(3*time.Second, func() {
-		procutil.KillProcessTree(pid)
-	})
+	bracketed := fmt.Sprintf("[%s]:%d", cleanHost, port)
+	normalized := knownhosts.Normalize(net.JoinHostPort(cleanHost, strconv.Itoa(port)))
+
+	seen := make(map[string]bool)
+	var algos []string
+	addAlgo := func(a string) {
+		if a != "" && !seen[a] {
+			seen[a] = true
+			algos = append(algos, a)
+		}
+	}
+
+	rest := data
+	for len(rest) > 0 {
+		marker, hosts, pubKey, _, next, perr := ssh.ParseKnownHosts(rest)
+		if perr != nil {
+			if errors.Is(perr, io.EOF) {
+				break
+			}
+			if nl := bytes.IndexByte(rest, '\n'); nl >= 0 {
+				rest = rest[nl+1:]
+				continue
+			}
+			break
+		}
+		rest = next
+		if marker == "@revoked" || pubKey == nil {
+			continue
+		}
+		matched := false
+		for _, h := range hosts {
+			if strings.EqualFold(h, cleanHost) || strings.EqualFold(h, bracketed) || strings.EqualFold(h, normalized) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		kt := pubKey.Type()
+		if kt == ssh.KeyAlgoRSA {
+			addAlgo(ssh.KeyAlgoRSASHA512)
+			addAlgo(ssh.KeyAlgoRSASHA256)
+			addAlgo(ssh.KeyAlgoRSA)
+		} else {
+			addAlgo(kt)
+		}
+	}
+	return algos
 }
 
 func filterSupportedGoSSHCiphers(raw string) []string {
@@ -430,6 +485,9 @@ func (s *Supervisor) runGoSSHOnce(ctx context.Context) (int, time.Duration) {
 		Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer)},
 		HostKeyCallback: hostKeyCb,
 		Timeout:         time.Duration(sc.ConnectTimeout) * time.Second,
+	}
+	if algos := knownHostsAlgorithms(s.paths.SSHKnownHostsPath, sc.Host, sc.Port); len(algos) > 0 {
+		sshCfg.HostKeyAlgorithms = algos
 	}
 	if ciph := filterSupportedGoSSHCiphers(sc.Ciphers); len(ciph) > 0 {
 		sshCfg.Config.Ciphers = ciph
@@ -557,7 +615,7 @@ func (s *Supervisor) runGoSSHOnce(ctx context.Context) (int, time.Duration) {
 		}
 		go func(rc net.Conn) {
 			defer rc.Close()
-			lc, err := net.DialTimeout("tcp", localTarget, 5*time.Second)
+			lc, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(connCtx, "tcp", localTarget)
 			if err != nil {
 				return
 			}
@@ -647,19 +705,37 @@ func sleepCtx(ctx context.Context, d time.Duration) {
 
 func (s *Supervisor) Start(parent context.Context) {
 	ctx, cancel := context.WithCancel(parent)
+	doneCh := make(chan struct{})
+	s.mu.Lock()
 	s.cancel = cancel
-	s.doneCh = make(chan struct{})
+	s.doneCh = doneCh
+	s.mu.Unlock()
 	go s.runLoop(ctx)
 }
 
 func (s *Supervisor) Stop() {
-	if s.cancel != nil {
-		s.cancel()
+	s.mu.Lock()
+	cancel := s.cancel
+	doneCh := s.doneCh
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
-	if s.doneCh != nil {
+	if doneCh != nil {
 		select {
-		case <-s.doneCh:
+		case <-doneCh:
 		case <-time.After(5 * time.Second):
+			s.mu.Lock()
+			pid := s.activePID
+			ctime := s.pidCreateTime
+			s.mu.Unlock()
+			if pid > 0 && (ctime == "" || procutil.PIDMatchesCreateTime(pid, ctime)) {
+				procutil.KillProcessTree(pid)
+			}
+			select {
+			case <-doneCh:
+			case <-time.After(2 * time.Second):
+			}
 		}
 	}
 }
