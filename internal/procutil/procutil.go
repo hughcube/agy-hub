@@ -1,7 +1,7 @@
 package procutil
 
 import (
-	"path/filepath"
+	"path"
 	"strings"
 )
 
@@ -11,7 +11,12 @@ func normalizeExeName(exePath string) string {
 	if s == "" {
 		return ""
 	}
-	return strings.ToLower(filepath.Base(s))
+	s = strings.ReplaceAll(s, `\`, `/`)
+	base := path.Base(s)
+	if base == "." || base == "/" {
+		return ""
+	}
+	return strings.ToLower(base)
 }
 
 // ProcessIdentity captures immutable identity attributes of an OS process for PID-reuse-safe checks.
