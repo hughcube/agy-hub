@@ -3,8 +3,11 @@
 package ptyproc
 
 import (
+	"context"
 	"fmt"
 	"os/exec"
+	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,6 +57,8 @@ type PTYProcess struct {
 	terminating   bool
 	terminated    bool
 	handlesClosed bool
+	lastExitCode  int
+	hasExitCode   bool
 	termDone      chan struct{}
 }
 
@@ -69,12 +74,29 @@ func buildWinCmdline(args []string) string {
 	return strings.Join(parts, " ")
 }
 
+func envEntryUpperKey(kv string) string {
+	if k, _, ok := strings.Cut(kv, "="); ok {
+		return strings.ToUpper(k)
+	}
+	return strings.ToUpper(kv)
+}
+
 func buildWinEnvBlock(env []string) []uint16 {
-	var out []uint16
+	// Win32 CreateProcessW with CREATE_UNICODE_ENVIRONMENT requires keys sorted
+	// case-insensitively in ascending lexical order.
+	sorted := make([]string, 0, len(env))
 	for _, kv := range env {
 		if kv == "" {
 			continue
 		}
+		sorted = append(sorted, kv)
+	}
+	sort.SliceStable(sorted, func(i, j int) bool {
+		return envEntryUpperKey(sorted[i]) < envEntryUpperKey(sorted[j])
+	})
+
+	var out []uint16
+	for _, kv := range sorted {
 		u, err := windows.UTF16FromString(kv)
 		if err != nil {
 			continue
@@ -118,6 +140,12 @@ func SpawnPTY(args []string, env []string, cwd string) (*PTYProcess, error) {
 
 	var attrSize uintptr
 	_, _, _ = procInitializeProcThreadAttrList.Call(0, 1, 0, uintptr(unsafe.Pointer(&attrSize)))
+	if attrSize == 0 {
+		_, _, _ = procClosePseudoConsole.Call(hpc)
+		_ = windows.CloseHandle(wIn)
+		_ = windows.CloseHandle(rOut)
+		return nil, fmt.Errorf("InitializeProcThreadAttributeList returned zero attribute size")
+	}
 	attrBuf := make([]byte, attrSize)
 	attrPtr := uintptr(unsafe.Pointer(&attrBuf[0]))
 	okInit, _, errInit := procInitializeProcThreadAttrList.Call(attrPtr, 1, 0, uintptr(unsafe.Pointer(&attrSize)))
@@ -141,6 +169,9 @@ func SpawnPTY(args []string, env []string, cwd string) (*PTYProcess, error) {
 
 	var si startupInfoEx
 	si.StartupInfo.Cb = uint32(unsafe.Sizeof(si))
+	// Set STARTF_USESTDHANDLES while leaving StdInput/StdOutput/StdError at 0 so the child
+	// does not inherit redirected parent pipe handles instead of binding to ConPTY.
+	si.StartupInfo.Flags = startfUseStdHandles
 	si.AttributeList = attrPtr
 
 	cmdline, err := windows.UTF16PtrFromString(buildWinCmdline(args))
@@ -158,7 +189,9 @@ func SpawnPTY(args []string, env []string, cwd string) (*PTYProcess, error) {
 	var envBlock []uint16
 	if len(env) > 0 {
 		envBlock = buildWinEnvBlock(env)
-		envPtr = &envBlock[0]
+		if len(envBlock) > 0 {
+			envPtr = &envBlock[0]
+		}
 	}
 
 	var pi windows.ProcessInformation
@@ -175,6 +208,8 @@ func SpawnPTY(args []string, env []string, cwd string) (*PTYProcess, error) {
 		&si.StartupInfo,
 		&pi,
 	)
+	runtime.KeepAlive(attrBuf)
+	runtime.KeepAlive(envBlock)
 	if err != nil {
 		_, _, _ = procClosePseudoConsole.Call(hpc)
 		_ = windows.CloseHandle(wIn)
@@ -215,10 +250,13 @@ func SpawnPTY(args []string, env []string, cwd string) (*PTYProcess, error) {
 func (p *PTYProcess) PID() int { return p.pid }
 
 func (p *PTYProcess) isAliveRaw() bool {
-	if p.hProc == 0 {
+	p.mu.Lock()
+	h := p.hProc
+	p.mu.Unlock()
+	if h == 0 {
 		return false
 	}
-	ev, _ := windows.WaitForSingleObject(p.hProc, 0)
+	ev, _ := windows.WaitForSingleObject(h, 0)
 	return ev == uint32(windows.WAIT_TIMEOUT)
 }
 
@@ -226,7 +264,13 @@ func (p *PTYProcess) isAliveRaw() bool {
 func (p *PTYProcess) Poll() (int, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.hProc == 0 {
+	if p.hProc == 0 || p.handlesClosed {
+		if p.hasExitCode {
+			return p.lastExitCode, true
+		}
+		if p.handlesClosed {
+			return 0, true
+		}
 		return -1, true
 	}
 	ev, _ := windows.WaitForSingleObject(p.hProc, 0)
@@ -235,9 +279,14 @@ func (p *PTYProcess) Poll() (int, bool) {
 	}
 	var code uint32
 	if err := windows.GetExitCodeProcess(p.hProc, &code); err != nil {
+		if p.hasExitCode {
+			return p.lastExitCode, true
+		}
 		return -1, true
 	}
-	return int(int32(code)), true
+	p.lastExitCode = int(int32(code))
+	p.hasExitCode = true
+	return p.lastExitCode, true
 }
 
 // ReadChunk reads up to size bytes from the ConPTY output pipe. Returns nil on EOF/shutdown.
@@ -306,7 +355,7 @@ func (p *PTYProcess) TerminateTree(grace time.Duration) {
 	}()
 
 	// 1. Send Ctrl+C and wait up to grace while output pipe continues draining.
-	if wIn != 0 && p.isAliveRaw() {
+	if wIn != 0 && grace > 0 && p.isAliveRaw() {
 		var written uint32
 		_ = windows.WriteFile(wIn, []byte{0x03}, &written, nil)
 		deadline := time.Now().Add(grace)
@@ -327,9 +376,11 @@ func (p *PTYProcess) TerminateTree(grace time.Duration) {
 		p.mu.Unlock()
 	}
 	if hProc != 0 && p.isAliveRaw() {
-		cmd := exec.Command("taskkill", "/F", "/T", "/PID", strconv.Itoa(pid))
+		tkCtx, tkCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cmd := exec.CommandContext(tkCtx, "taskkill", "/F", "/T", "/PID", strconv.Itoa(pid))
 		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
 		_ = cmd.Run()
+		tkCancel()
 		if p.isAliveRaw() {
 			_ = windows.TerminateProcess(hProc, 1)
 			_, _ = windows.WaitForSingleObject(hProc, 2000)
@@ -349,27 +400,36 @@ func (p *PTYProcess) TerminateTree(grace time.Duration) {
 		}
 	}
 
-	// 4. Stop drain, cancel any pending ReadFile, wait for readers, then release handles.
+	// 4. Stop drain, cancel any pending ReadFile, wait for readers via p.cond, then release handles.
 	p.mu.Lock()
 	p.stopDrain = true
-	rOut := p.rOut
-	p.mu.Unlock()
-
 	deadline := time.Now().Add(2 * time.Second)
-	for {
-		p.mu.Lock()
-		ar := p.activeReads
-		p.mu.Unlock()
-		if ar == 0 || time.Now().After(deadline) {
-			break
+	stopRetry := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(50 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopRetry:
+				return
+			case <-ticker.C:
+				p.mu.Lock()
+				if p.activeReads > 0 && p.rOut != 0 {
+					_ = windows.CancelIoEx(p.rOut, nil)
+				}
+				p.cond.Broadcast()
+				p.mu.Unlock()
+			}
 		}
-		if rOut != 0 {
-			_ = windows.CancelIoEx(rOut, nil)
+	}()
+	for p.activeReads > 0 && time.Now().Before(deadline) {
+		if p.rOut != 0 {
+			_ = windows.CancelIoEx(p.rOut, nil)
 		}
-		time.Sleep(25 * time.Millisecond)
+		p.cond.Wait()
 	}
+	close(stopRetry)
 
-	p.mu.Lock()
 	if !p.handlesClosed {
 		p.handlesClosed = true
 		if p.wIn != 0 {
@@ -386,6 +446,16 @@ func (p *PTYProcess) TerminateTree(grace time.Duration) {
 			}
 		}
 		if p.hProc != 0 {
+			if !p.hasExitCode {
+				ev, _ := windows.WaitForSingleObject(p.hProc, 0)
+				if ev != uint32(windows.WAIT_TIMEOUT) {
+					var code uint32
+					if windows.GetExitCodeProcess(p.hProc, &code) == nil {
+						p.lastExitCode = int(int32(code))
+						p.hasExitCode = true
+					}
+				}
+			}
 			_ = windows.CloseHandle(p.hProc)
 			p.hProc = 0
 		}

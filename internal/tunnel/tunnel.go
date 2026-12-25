@@ -196,7 +196,7 @@ func (s *Supervisor) buildOpenSSHCmd(sshExe string) []string {
 		"-o", "ExitOnForwardFailure=yes",
 		"-o", "TCPKeepAlive=yes",
 		"-o", fmt.Sprintf("ConnectTimeout=%d", sc.ConnectTimeout),
-		"-o", "LogLevel=DEBUG1",
+		"-o", "LogLevel=VERBOSE",
 	}
 	if sc.Ciphers != "" {
 		args = append(args, "-o", "Ciphers="+sc.Ciphers)
@@ -251,7 +251,7 @@ func (s *Supervisor) runOpenSSHOnce(ctx context.Context) (int, time.Duration) {
 	go func() {
 		defer close(errDone)
 		sc := bufio.NewScanner(stderr)
-		sc.Buffer(make([]byte, 4096), 64*1024)
+		sc.Buffer(make([]byte, 4096), 512*1024)
 		for sc.Scan() {
 			line := strings.TrimSpace(sc.Text())
 			if line == "" {
@@ -333,11 +333,22 @@ loop:
 		case <-fatalCh:
 			fatalSeen = true
 		case <-connectedCh:
+			// Give fatalCh strict priority if both channels become ready simultaneously.
+			select {
+			case <-fatalCh:
+				fatalSeen = true
+			default:
+			}
 			if !confirmed && !fatalSeen {
 				confirmed = true
 				s.setState("connected")
 			}
 		case <-fallbackTimer.C:
+			select {
+			case <-fatalCh:
+				fatalSeen = true
+			default:
+			}
 			if !confirmed && !fatalSeen {
 				confirmed = true
 				s.setState("connected")
@@ -372,6 +383,25 @@ func (s *Supervisor) terminateCmd(cmd *exec.Cmd) *time.Timer {
 	})
 }
 
+func filterSupportedGoSSHCiphers(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	algos := ssh.SupportedAlgorithms()
+	supported := make(map[string]bool, len(algos.Ciphers))
+	for _, c := range algos.Ciphers {
+		supported[c] = true
+	}
+	var out []string
+	for _, c := range strings.Split(raw, ",") {
+		ct := strings.TrimSpace(c)
+		if ct != "" && supported[ct] {
+			out = append(out, ct)
+		}
+	}
+	return out
+}
+
 func (s *Supervisor) runGoSSHOnce(ctx context.Context) (int, time.Duration) {
 	sc := &s.cfg.SSH
 	started := time.Now()
@@ -401,16 +431,8 @@ func (s *Supervisor) runGoSSHOnce(ctx context.Context) (int, time.Duration) {
 		HostKeyCallback: hostKeyCb,
 		Timeout:         time.Duration(sc.ConnectTimeout) * time.Second,
 	}
-	if sc.Ciphers != "" {
-		var ciph []string
-		for _, c := range strings.Split(sc.Ciphers, ",") {
-			if ct := strings.TrimSpace(c); ct != "" {
-				ciph = append(ciph, ct)
-			}
-		}
-		if len(ciph) > 0 {
-			sshCfg.Config.Ciphers = ciph
-		}
+	if ciph := filterSupportedGoSSHCiphers(sc.Ciphers); len(ciph) > 0 {
+		sshCfg.Config.Ciphers = ciph
 	}
 
 	dialer := &net.Dialer{
@@ -420,6 +442,9 @@ func (s *Supervisor) runGoSSHOnce(ctx context.Context) (int, time.Duration) {
 	addr := config.FormatHostPort(sc.Host, sc.Port)
 	rawConn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
+		if ctx.Err() != nil {
+			return 0, time.Since(started)
+		}
 		slog.Warn("gossh dial failed", "error", config.RedactSecrets(err.Error()))
 		return -1, time.Since(started)
 	}
@@ -427,9 +452,23 @@ func (s *Supervisor) runGoSSHOnce(ctx context.Context) (int, time.Duration) {
 		_ = tc.SetNoDelay(true)
 	}
 
+	// Abort the SSH handshake/listen immediately when ctx is canceled instead of blocking on ConnectTimeout.
+	preConnDone := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = rawConn.Close()
+		case <-preConnDone:
+		}
+	}()
+
 	cconn, chans, reqs, err := ssh.NewClientConn(rawConn, addr, sshCfg)
 	if err != nil {
+		close(preConnDone)
 		_ = rawConn.Close()
+		if ctx.Err() != nil {
+			return 0, time.Since(started)
+		}
 		slog.Warn("gossh handshake failed", "error", config.RedactSecrets(err.Error()))
 		return -1, time.Since(started)
 	}
@@ -437,7 +476,11 @@ func (s *Supervisor) runGoSSHOnce(ctx context.Context) (int, time.Duration) {
 	defer client.Close()
 
 	ln, err := client.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", sc.RemotePort))
+	close(preConnDone)
 	if err != nil {
+		if ctx.Err() != nil {
+			return 0, time.Since(started)
+		}
 		slog.Warn("gossh remote port forward failed", "remote_port", sc.RemotePort, "error", err)
 		return -1, time.Since(started)
 	}

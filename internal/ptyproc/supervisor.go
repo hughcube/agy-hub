@@ -74,6 +74,7 @@ func ResolveAgyExecutable(configuredBin, baseDir string) (string, error) {
 		if home != "" {
 			fallbacks = append(fallbacks, filepath.Join(home, ".local", "bin", "agy"))
 		}
+		fallbacks = append(fallbacks, "/opt/homebrew/bin/agy", "/usr/local/bin/agy")
 	}
 
 	for _, n := range names {
@@ -206,6 +207,7 @@ type Supervisor struct {
 
 	wakeCh chan struct{}
 	doneCh chan struct{}
+	ctx    context.Context
 	cancel context.CancelFunc
 }
 
@@ -331,6 +333,10 @@ func (s *Supervisor) RestartStatus() (bool, float64) {
 // RequestRestart requests a thread-safe controlled soft restart of `agy --hub`.
 func (s *Supervisor) RequestRestart() (bool, string, float64) {
 	s.mu.Lock()
+	if s.ctx != nil && s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return false, "stopping", 0
+	}
 	if s.restartRequested || s.softRestartActive ||
 		s.state == "soft_restarting" || s.state == "starting" || s.state == "restarting" {
 		s.mu.Unlock()
@@ -405,7 +411,7 @@ func (s *Supervisor) buildBannerTokenRe() *regexp.Regexp {
 	return regexp.MustCompile(pat)
 }
 
-func (s *Supervisor) runOnce(ctx context.Context, exe string, env []string) (int, time.Duration) {
+func (s *Supervisor) runOnce(ctx context.Context, exe string, env []string) (int, time.Duration, error) {
 	baseDir := ""
 	if s.paths != nil {
 		baseDir = s.paths.ConfigDir
@@ -427,8 +433,11 @@ func (s *Supervisor) runOnce(ctx context.Context, exe string, env []string) (int
 	proc, err := SpawnPTY(args, env, cwd)
 	if err != nil {
 		runCancel()
+		s.mu.Lock()
+		s.activeRunCancel = nil
+		s.mu.Unlock()
 		slog.Error("spawn agy --hub PTY failed", "error", err)
-		return -1, time.Since(startedAt)
+		return -1, time.Since(startedAt), err
 	}
 	ctime := procutil.GetPIDCreateTime(proc.PID())
 
@@ -565,7 +574,7 @@ loop:
 	s.activeRunCancel = nil
 	s.mu.Unlock()
 
-	return rc, time.Since(startedAt)
+	return rc, time.Since(startedAt), nil
 }
 
 func (s *Supervisor) runLoop(ctx context.Context) {
@@ -641,9 +650,25 @@ func (s *Supervisor) runLoop(ctx context.Context) {
 		s.serverVersion = ""
 		s.mu.Unlock()
 
-		rc, uptime := s.runOnce(ctx, exe, envSlice)
+		rc, uptime, spawnErr := s.runOnce(ctx, exe, envSlice)
 		if ctx.Err() != nil {
 			break
+		}
+		if spawnErr != nil {
+			s.mu.Lock()
+			s.restartRequested = false
+			if s.softRestartActive {
+				s.softRestartActive = false
+				s.lastRestartDone = time.Now()
+			}
+			s.serverVersion = ""
+			s.mu.Unlock()
+			s.auth.Clear()
+			s.setState("error")
+			delay := config.BackoffSteps[min(backoffIdx, len(config.BackoffSteps)-1)]
+			backoffIdx++
+			sleepCtx(ctx, time.Duration(delay)*time.Second)
+			continue
 		}
 
 		s.mu.Lock()
@@ -700,19 +725,26 @@ func sleepCtx(ctx context.Context, d time.Duration) {
 
 func (s *Supervisor) Start(parent context.Context) {
 	ctx, cancel := context.WithCancel(parent)
+	s.mu.Lock()
+	s.ctx = ctx
 	s.cancel = cancel
 	s.doneCh = make(chan struct{})
+	s.mu.Unlock()
 	go s.runLoop(ctx)
 }
 
 func (s *Supervisor) Stop() {
-	if s.cancel != nil {
-		s.cancel()
+	s.mu.Lock()
+	cancel := s.cancel
+	doneCh := s.doneCh
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
 		s.notifyWake()
 	}
-	if s.doneCh != nil {
+	if doneCh != nil {
 		select {
-		case <-s.doneCh:
+		case <-doneCh:
 		case <-time.After(8 * time.Second):
 			s.mu.Lock()
 			proc := s.proc
@@ -721,7 +753,7 @@ func (s *Supervisor) Stop() {
 				proc.TerminateTree(2 * time.Second)
 			}
 			select {
-			case <-s.doneCh:
+			case <-doneCh:
 			case <-time.After(3 * time.Second):
 			}
 		}

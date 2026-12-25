@@ -25,19 +25,21 @@ const DefaultExternalUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit
 
 // Status represents a thread-safe snapshot of the network stability prober.
 type Status struct {
-	Enabled         bool     `json:"enabled"`
-	State           string   `json:"state"`
-	URL             string   `json:"url"`
-	Method          string   `json:"method"`
-	Streak          int      `json:"streak"`
-	Required        int      `json:"required"`
-	Attempts        int      `json:"attempts"`
-	LastStatus      *int     `json:"last_status"`
-	LastLatencyMs   *float64 `json:"last_latency_ms"`
-	LastError       string   `json:"last_error"`
-	LastCheckedAt   *float64 `json:"last_checked_at"`
-	ReadyAt         *float64 `json:"ready_at"`
-	EffectiveProxy  string   `json:"effective_proxy,omitempty"`
+	Enabled        bool     `json:"enabled"`
+	State          string   `json:"state"`
+	URL            string   `json:"url"`
+	Method         string   `json:"method"`
+	Streak         int      `json:"streak"`
+	Required       int      `json:"required"`
+	Attempts       int      `json:"attempts"`
+	LastStatus     *int     `json:"last_status"`
+	LastLatencyMs  *float64 `json:"last_latency_ms"`
+	LastError      string   `json:"last_error"`
+	LastCheckedAt  *float64 `json:"last_checked_at"`
+	StartedAt      *float64 `json:"started_at,omitempty"`
+	ReadyAt        *float64 `json:"ready_at"`
+	ElapsedSecs    float64  `json:"elapsed_secs,omitempty"`
+	EffectiveProxy string   `json:"effective_proxy,omitempty"`
 }
 
 func lowerEnvPreferLower(env map[string]string) map[string]string {
@@ -215,9 +217,13 @@ func BuildExternalHTTPClient(targetURL string, env map[string]string, timeout ti
 			return nil, effProxy, fmt.Errorf("invalid proxy URL %s: %w", config.RedactSecrets(effProxy), err)
 		}
 		if isSOCKSProxy(effProxy) {
+			schemeLow := strings.ToLower(pu.Scheme)
+			if schemeLow == "socks4" || schemeLow == "socks4a" {
+				return nil, effProxy, fmt.Errorf("unsupported proxy scheme %q: built-in pure-Go client supports HTTP/HTTPS/SOCKS5/SOCKS5H, not SOCKS4/SOCKS4A", pu.Scheme)
+			}
 			// Normalize socks5h:// or socks:// to socks5:// for golang.org/x/net/proxy (which sends hostname to proxy).
 			puCopy := *pu
-			if puCopy.Scheme == "socks" || puCopy.Scheme == "socks5h" {
+			if schemeLow == "socks" || schemeLow == "socks5h" {
 				puCopy.Scheme = "socks5"
 			}
 			d, err := xproxy.FromURL(&puCopy, dialer)
@@ -355,10 +361,28 @@ func (p *Prober) WaitUntilStable(ctx context.Context, env map[string]string, onU
 		return true
 	}
 
+	startWall := float64(time.Now().UnixNano()) / 1e9
+	startMono := time.Now()
+	reqStreak := p.cfg.ConsecutiveSuccesses
+	if reqStreak < 1 {
+		reqStreak = 1
+	}
+
 	effProxy := config.RedactSecrets(ResolveEffectiveProxy(p.cfg.URL, env))
 	p.mu.Lock()
+	p.status.Enabled = p.cfg.Enabled
+	p.status.URL = config.RedactSecrets(p.cfg.URL)
+	p.status.Method = p.cfg.Method
+	p.status.Required = reqStreak
 	p.status.State = "probing"
+	p.status.Attempts = 0
 	p.status.Streak = 0
+	p.status.LastStatus = nil
+	p.status.LastLatencyMs = nil
+	p.status.LastCheckedAt = nil
+	p.status.ReadyAt = nil
+	p.status.StartedAt = &startWall
+	p.status.ElapsedSecs = 0
 	p.status.LastError = ""
 	p.status.EffectiveProxy = effProxy
 	snap := p.status
@@ -367,25 +391,37 @@ func (p *Prober) WaitUntilStable(ctx context.Context, env map[string]string, onU
 		onUpdate(snap)
 	}
 
+	markStopped := func() {
+		p.mu.Lock()
+		p.status.State = "stopped"
+		p.status.ElapsedSecs = time.Since(startMono).Seconds()
+		s := p.status
+		p.mu.Unlock()
+		if onUpdate != nil {
+			onUpdate(s)
+		}
+	}
+
 	var deadline time.Time
 	if p.cfg.MaxWaitSecs > 0 {
-		deadline = time.Now().Add(time.Duration(p.cfg.MaxWaitSecs * float64(time.Second)))
+		deadline = startMono.Add(time.Duration(p.cfg.MaxWaitSecs * float64(time.Second)))
 	}
 	timeout := time.Duration(p.cfg.TimeoutSecs * float64(time.Second))
 	succInt := time.Duration(p.cfg.SuccessIntervalSecs * float64(time.Second))
 	failInt := time.Duration(p.cfg.FailIntervalSecs * float64(time.Second))
-	reqStreak := p.cfg.ConsecutiveSuccesses
-	if reqStreak < 1 {
-		reqStreak = 1
-	}
+
+	consecutiveFails := 0
+	lastLoggedErr := ""
 
 	for {
 		if ctx.Err() != nil {
+			markStopped()
 			return false
 		}
 		if !deadline.IsZero() && time.Now().After(deadline) {
 			p.mu.Lock()
 			p.status.State = "timeout"
+			p.status.ElapsedSecs = time.Since(startMono).Seconds()
 			snap = p.status
 			p.mu.Unlock()
 			if onUpdate != nil {
@@ -397,6 +433,7 @@ func (p *Prober) WaitUntilStable(ctx context.Context, env map[string]string, onU
 
 		ok, code, lat, errMsg := Once(ctx, p.cfg.URL, p.cfg.Method, timeout, env)
 		if ctx.Err() != nil {
+			markStopped()
 			return false
 		}
 		now := float64(time.Now().UnixNano()) / 1e9
@@ -405,12 +442,14 @@ func (p *Prober) WaitUntilStable(ctx context.Context, env map[string]string, onU
 		p.status.Attempts++
 		p.status.LastCheckedAt = &now
 		p.status.LastLatencyMs = &lat
+		p.status.ElapsedSecs = time.Since(startMono).Seconds()
 		if code > 0 {
 			c := code
 			p.status.LastStatus = &c
 		} else {
 			p.status.LastStatus = nil
 		}
+		prevStreak := p.status.Streak
 		if ok {
 			p.status.Streak++
 			p.status.LastError = ""
@@ -431,16 +470,31 @@ func (p *Prober) WaitUntilStable(ctx context.Context, env map[string]string, onU
 		}
 
 		if ok {
+			consecutiveFails = 0
+			lastLoggedErr = ""
 			slog.Info("network probe ok", "streak", fmt.Sprintf("%d/%d", streak, reqStreak), "status", code, "latency_ms", fmt.Sprintf("%.0f", lat))
 			if streak >= reqStreak {
 				return true
 			}
 			if !sleepCtx(ctx, succInt) {
+				markStopped()
 				return false
 			}
 		} else {
-			slog.Warn("network probe failed", "error", errMsg, "retry_in", failInt.String())
-			if !sleepCtx(ctx, failInt) {
+			consecutiveFails++
+			waitDur := failInt
+			if waitDur <= 0 {
+				// Prevent tight CPU busy-loop when fail_interval_secs is 0.
+				waitDur = 500 * time.Millisecond
+			}
+			if prevStreak > 0 || consecutiveFails == 1 || errMsg != lastLoggedErr || consecutiveFails%5 == 0 {
+				slog.Warn("network probe failed", "error", errMsg, "consecutive_fails", consecutiveFails, "retry_in", waitDur.String())
+				lastLoggedErr = errMsg
+			} else {
+				slog.Debug("network probe failed", "error", errMsg, "consecutive_fails", consecutiveFails, "retry_in", waitDur.String())
+			}
+			if !sleepCtx(ctx, waitDur) {
+				markStopped()
 				return false
 			}
 		}

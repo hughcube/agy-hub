@@ -56,6 +56,7 @@ func (a *AuthStore) SetBootstrap(token string) bool {
 	}
 	a.bootstrapToken = token
 	a.sessionToken = ""
+	a.lastForceRefresh = time.Time{}
 	a.updatedAt = float64(time.Now().UnixNano()) / 1e9
 	return true
 }
@@ -101,6 +102,7 @@ func (a *AuthStore) Clear() {
 	defer a.mu.Unlock()
 	a.bootstrapToken = ""
 	a.sessionToken = ""
+	a.lastForceRefresh = time.Time{}
 	a.updatedAt = 0
 }
 
@@ -122,6 +124,11 @@ func (a *AuthStore) EnsureSessionTokenEx(forceRefresh, respectCooldown bool) str
 		a.mu.Unlock()
 		return s
 	}
+	if forceRefresh && respectCooldown && a.sessionToken != "" && !a.lastForceRefresh.IsZero() && time.Since(a.lastForceRefresh) < forceRefreshCooldown {
+		s := a.sessionToken
+		a.mu.Unlock()
+		return s
+	}
 	boot := a.bootstrapToken
 	if boot == "" {
 		a.mu.Unlock()
@@ -138,7 +145,7 @@ func (a *AuthStore) EnsureSessionTokenEx(forceRefresh, respectCooldown bool) str
 		a.mu.Unlock()
 		return s
 	}
-	if forceRefresh && respectCooldown && !a.lastForceRefresh.IsZero() && time.Since(a.lastForceRefresh) < forceRefreshCooldown {
+	if forceRefresh && respectCooldown && a.sessionToken != "" && !a.lastForceRefresh.IsZero() && time.Since(a.lastForceRefresh) < forceRefreshCooldown {
 		s := a.sessionToken
 		a.mu.Unlock()
 		return s

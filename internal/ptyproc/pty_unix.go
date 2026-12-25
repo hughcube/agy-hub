@@ -3,14 +3,15 @@
 package ptyproc
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/creack/pty"
+	"golang.org/x/sys/unix"
 )
 
 // PTYProcess abstracts a POSIX PTY-attached child process with session/process-group cleanup.
@@ -41,6 +42,7 @@ func SpawnPTY(args []string, env []string, cwd string) (*PTYProcess, error) {
 	if cwd != "" {
 		cmd.Dir = cwd
 	}
+	// Preserve 512x40 winsize so long `#t=<bootstrapToken>` banners do not wrap.
 	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: 40, Cols: 512})
 	if err != nil {
 		return nil, fmt.Errorf("pty.StartWithSize: %w", err)
@@ -53,10 +55,23 @@ func SpawnPTY(args []string, env []string, cwd string) (*PTYProcess, error) {
 		termDone: make(chan struct{}),
 	}
 	go func() {
+		// Wait for exit without reaping the zombie first so pid/pgid stays pinned
+		// until lingering grandchildren are killed, preventing PID/PGID reuse races.
+		waitedWithoutReap := waitBeforeReap(p.pid)
+		p.mu.Lock()
+		if waitedWithoutReap && !p.pgidCleaned && p.pid > 0 {
+			_ = unix.Kill(-p.pid, unix.SIGKILL)
+		}
+		// Mark pgidCleaned BEFORE cmd.Wait() reaps the PID so TerminateTree can never
+		// signal -pid after the kernel releases p.pid for reuse.
+		p.pgidCleaned = true
+		p.mu.Unlock()
+
 		err := cmd.Wait()
 		code := 0
 		if err != nil {
-			if ee, ok := err.(*exec.ExitError); ok {
+			var ee *exec.ExitError
+			if errors.As(err, &ee) {
 				code = ee.ExitCode()
 			} else {
 				code = -1
@@ -65,10 +80,7 @@ func SpawnPTY(args []string, env []string, cwd string) (*PTYProcess, error) {
 		p.mu.Lock()
 		p.exited = true
 		p.exitCode = code
-		if !p.pgidCleaned && p.pid > 0 {
-			p.pgidCleaned = true
-			_ = syscall.Kill(-p.pid, syscall.SIGKILL)
-		}
+		p.pgidCleaned = true
 		p.mu.Unlock()
 		close(p.waitDone)
 	}()
@@ -123,7 +135,11 @@ func (p *PTYProcess) TerminateTree(grace time.Duration) {
 	}
 	p.terminating = true
 	pid := p.pid
-	exited := p.exited
+	sentTerm := false
+	if !p.exited && !p.pgidCleaned && pid > 0 {
+		_ = unix.Kill(-pid, unix.SIGTERM)
+		sentTerm = true
+	}
 	p.mu.Unlock()
 
 	defer func() {
@@ -134,8 +150,7 @@ func (p *PTYProcess) TerminateTree(grace time.Duration) {
 		p.mu.Unlock()
 	}()
 
-	if !exited && pid > 0 {
-		_ = syscall.Kill(-pid, syscall.SIGTERM)
+	if sentTerm {
 		if grace < 500*time.Millisecond {
 			grace = 500 * time.Millisecond
 		}
@@ -146,9 +161,9 @@ func (p *PTYProcess) TerminateTree(grace time.Duration) {
 	}
 
 	p.mu.Lock()
-	if !p.pgidCleaned && pid > 0 {
+	if !p.pgidCleaned && !p.exited && pid > 0 {
 		p.pgidCleaned = true
-		_ = syscall.Kill(-pid, syscall.SIGKILL)
+		_ = unix.Kill(-pid, unix.SIGKILL)
 	}
 	f := p.master
 	p.master = nil

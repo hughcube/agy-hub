@@ -27,8 +27,8 @@ type Reporter struct {
 func NewReporter(quiet, asJSON bool) *Reporter {
 	isTTY := isatty.IsTerminal(os.Stdout.Fd()) || isatty.IsCygwinTerminal(os.Stdout.Fd())
 	useColor := isTTY && !asJSON && os.Getenv("NO_COLOR") == ""
-	if useColor {
-		service.EnableVTMode()
+	if useColor && !service.EnableVTMode() {
+		useColor = false
 	}
 	return &Reporter{
 		out:   os.Stdout,
@@ -61,7 +61,14 @@ func (r *Reporter) OnProgress(ev service.ProgressEvent) {
 	case "stop_not_running":
 		fmt.Fprintf(r.out, "%s %s agy-hub is not running\n", ts, r.c("33", "•"))
 	case "stop_signal_sent":
-		fmt.Fprintf(r.out, "%s %s stopping agy-hub (PID %v)...\n", ts, r.c("36", "→"), d["pid"])
+		extra := ""
+		if hp, ok := d["hub_pid"].(int); ok && hp > 0 {
+			extra += fmt.Sprintf(", hub=%d", hp)
+		}
+		if sp, ok := d["ssh_pid"].(int); ok && sp > 0 {
+			extra += fmt.Sprintf(", ssh=%d", sp)
+		}
+		fmt.Fprintf(r.out, "%s %s stopping agy-hub (PID %v%s)...\n", ts, r.c("36", "→"), d["pid"], extra)
 	case "stop_force_kill":
 		fmt.Fprintf(r.out, "%s %s graceful stop timed out; force-killing PID %v...\n", ts, r.c("33", "!"), d["pid"])
 	case "stop_done":
@@ -71,7 +78,12 @@ func (r *Reporter) OnProgress(ev service.ProgressEvent) {
 			fmt.Fprintf(r.out, "%s %s stopped PID %v cleanly\n", ts, r.c("32", "✓"), d["pid"])
 		}
 	case "self_restart_queued":
-		fmt.Fprintf(r.out, "%s %s in-tree restart queued; daemon will self-handoff shortly\n", ts, r.c("36", "↻"))
+		logPath, _ := d["log_file"].(string)
+		if logPath != "" {
+			fmt.Fprintf(r.out, "%s %s in-tree restart queued; daemon will self-handoff shortly (log: %s)\n", ts, r.c("36", "↻"), logPath)
+		} else {
+			fmt.Fprintf(r.out, "%s %s in-tree restart queued; daemon will self-handoff shortly\n", ts, r.c("36", "↻"))
+		}
 	case "config_validated":
 		fmt.Fprintf(r.out, "%s %s config validated (mode=%v)\n", ts, r.c("32", "✓"), d["mode"])
 	case "daemon_spawned":
@@ -86,7 +98,11 @@ func (r *Reporter) OnProgress(ev service.ProgressEvent) {
 			fmt.Fprintf(r.out, "%s %s network probe %v/%v\n", ts, r.c("36", "…"), d["streak"], d["required"])
 		}
 	case "probe_passed":
-		fmt.Fprintf(r.out, "%s %s network stable (%v/%v)\n", ts, r.c("32", "✓"), d["streak"], d["required"])
+		if pt, _ := d["proceed_on_timeout"].(bool); pt {
+			fmt.Fprintf(r.out, "%s %s network probe timed out; proceeding per on_timeout=proceed (%v/%v)\n", ts, r.c("33", "!"), d["streak"], d["required"])
+		} else {
+			fmt.Fprintf(r.out, "%s %s network stable (%v/%v)\n", ts, r.c("32", "✓"), d["streak"], d["required"])
+		}
 	case "hub_starting":
 		fmt.Fprintf(r.out, "%s %s starting agy --hub (PID %v)...\n", ts, r.c("36", "→"), d["agy_pid"])
 	case "hub_ready":
@@ -105,34 +121,39 @@ func (r *Reporter) OnProgress(ev service.ProgressEvent) {
 	}
 }
 
+func (r *Reporter) buildStartPayload(cfg *config.Config, paths *config.ResolvedPaths, res *service.StartResult) map[string]any {
+	payload := map[string]any{
+		"action":          "start",
+		"ok":              res.OK,
+		"already_running": res.Already,
+		"daemon_pid":      res.DaemonPID,
+		"elapsed_secs":    round1(res.Elapsed),
+		"launch_mode":     cfg.LaunchMode,
+		"hub_url":         fmt.Sprintf("http://%s/", config.FormatHostPort(cfg.HubHost, cfg.HubPort)),
+		"log_file":        paths.LogFile,
+		"config_file":     paths.ConfigFile,
+	}
+	if cfg.ProxyEnabled() {
+		payload["proxy_url"] = fmt.Sprintf("http://%s/", config.FormatHostPort(cfg.ProxyHost, cfg.ProxyPort))
+	}
+	if cfg.PublicURL != "" {
+		payload["public_url"] = config.RedactSecrets(cfg.PublicURL)
+	}
+	if res.State != nil {
+		payload["state"] = res.State
+	}
+	if !res.OK {
+		payload["error"] = res.Error
+		logs, errLogs := service.ReadDiagnosticLogs(paths)
+		payload["recent_logs"] = logs
+		payload["recent_err_logs"] = errLogs
+	}
+	return payload
+}
+
 func (r *Reporter) RenderStartSummary(cfg *config.Config, paths *config.ResolvedPaths, res *service.StartResult) {
 	if r.asJS {
-		payload := map[string]any{
-			"ok":              res.OK,
-			"already_running": res.Already,
-			"daemon_pid":      res.DaemonPID,
-			"elapsed_secs":    round1(res.Elapsed),
-			"launch_mode":     cfg.LaunchMode,
-			"hub_url":         fmt.Sprintf("http://%s/", config.FormatHostPort(cfg.HubHost, cfg.HubPort)),
-			"log_file":        paths.LogFile,
-			"config_file":     paths.ConfigFile,
-		}
-		if cfg.ProxyEnabled() {
-			payload["proxy_url"] = fmt.Sprintf("http://%s/", config.FormatHostPort(cfg.ProxyHost, cfg.ProxyPort))
-		}
-		if cfg.PublicURL != "" {
-			payload["public_url"] = config.RedactSecrets(cfg.PublicURL)
-		}
-		if res.State != nil {
-			payload["state"] = res.State
-		}
-		if !res.OK {
-			payload["error"] = res.Error
-			logs, errLogs := service.ReadDiagnosticLogs(paths)
-			payload["recent_logs"] = logs
-			payload["recent_err_logs"] = errLogs
-		}
-		b, _ := json.MarshalIndent(payload, "", "  ")
+		b, _ := json.MarshalIndent(r.buildStartPayload(cfg, paths, res), "", "  ")
 		fmt.Fprintln(r.out, string(b))
 		return
 	}
@@ -182,33 +203,89 @@ func (r *Reporter) RenderStartSummary(cfg *config.Config, paths *config.Resolved
 			procs = append(procs, fmt.Sprintf("hub=%d%s", res.State.AgyPID, ver))
 		}
 		if cfg.TunnelEnabled() {
-			procs = append(procs, fmt.Sprintf("ssh=%s(%s)", res.State.SSHBackend, res.State.SSHState))
+			if res.State.SSHPID > 0 {
+				procs = append(procs, fmt.Sprintf("ssh=%d(%s/%s)", res.State.SSHPID, res.State.SSHBackend, res.State.SSHState))
+			} else {
+				procs = append(procs, fmt.Sprintf("ssh=%s(%s)", res.State.SSHBackend, res.State.SSHState))
+			}
 		}
 	}
 	fmt.Fprintf(r.out, "  %-10s %s\n", "Process:", strings.Join(procs, ", "))
-	fmt.Fprintf(r.out, "  %-10s mode=%s, perm=%s, sync=%v\n", "Runtime:", cfg.LaunchMode, cfg.Hub.PermissionMode, cfg.Sync.Enabled)
+	hubMode := cfg.Hub.Mode
+	if hubMode == "" {
+		hubMode = "default"
+	}
+	syncDesc := "off"
+	if cfg.Sync.Enabled && cfg.Sync.IntervalSecs > 0 {
+		syncDesc = fmt.Sprintf("%.1fs", cfg.Sync.IntervalSecs)
+	}
+	fmt.Fprintf(r.out, "  %-10s mode=%s, hub_mode=%s, perm=%s, sync=%s\n", "Runtime:", cfg.LaunchMode, hubMode, cfg.Hub.PermissionMode, syncDesc)
 	fmt.Fprintf(r.out, "  %-10s %s\n", "Config:", paths.ConfigFile)
 	fmt.Fprintf(r.out, "  %-10s %s\n", "Log:", paths.LogFile)
 }
 
+func (r *Reporter) RenderRestartSummary(cfg *config.Config, paths *config.ResolvedPaths, stopRes *service.StopResult, startRes *service.StartResult) {
+	if r.asJS {
+		payload := map[string]any{
+			"action": "restart",
+			"ok":     stopRes.OK && (startRes != nil && startRes.OK),
+			"stop":   stopRes,
+		}
+		if startRes != nil {
+			payload["summary"] = r.buildStartPayload(cfg, paths, startRes)
+			if !startRes.OK && startRes.Error != "" {
+				payload["error"] = startRes.Error
+			}
+		} else if !stopRes.OK && stopRes.Error != "" {
+			payload["error"] = stopRes.Error
+		}
+		b, _ := json.MarshalIndent(payload, "", "  ")
+		fmt.Fprintln(r.out, string(b))
+		return
+	}
+	if !stopRes.OK {
+		r.RenderFailure("restart aborted; stop failed: "+stopRes.Error, paths)
+		return
+	}
+	if startRes != nil {
+		r.RenderStartSummary(cfg, paths, startRes)
+	}
+}
+
 func (r *Reporter) RenderStopSummary(res *service.StopResult) {
 	if r.asJS {
-		b, _ := json.MarshalIndent(res, "", "  ")
+		b, _ := json.MarshalIndent(map[string]any{
+			"action":       "stop",
+			"ok":           res.OK,
+			"was_running":  res.WasRunning,
+			"pid":          res.PID,
+			"force_killed": res.ForceKilled,
+			"elapsed_secs": round1(res.Elapsed),
+			"error":        res.Error,
+		}, "", "  ")
 		fmt.Fprintln(r.out, string(b))
+		return
+	}
+	if !res.OK {
+		fmt.Fprintf(r.errW, "%s stop failed: %s\n", r.c("1;31", "✗"), res.Error)
 		return
 	}
 	if !res.WasRunning {
 		if r.quiet {
 			fmt.Fprintln(r.out, "agy-hub not running")
+		} else {
+			fmt.Fprintf(r.out, "%s agy-hub was not running\n", r.c("33", "•"))
 		}
 		return
 	}
+	mode := "cleanly"
+	if res.ForceKilled {
+		mode = "forced"
+	}
 	if r.quiet {
-		mode := "cleanly"
-		if res.ForceKilled {
-			mode = "forced"
-		}
 		fmt.Fprintf(r.out, "agy-hub stopped %s (PID: %d)\n", mode, res.PID)
+	} else {
+		fmt.Fprintf(r.out, "\n%s agy-hub stopped %s (PID %d, %.1fs)\n", r.c("1;32", "●"), mode, res.PID, res.Elapsed)
 	}
 }
 

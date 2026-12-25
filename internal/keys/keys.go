@@ -29,21 +29,24 @@ func keyComment() string {
 func InitKeys(cfg *config.Config, paths *config.ResolvedPaths, force bool) (pubLine string, generated bool, err error) {
 	keyPath := paths.SSHKeyPath
 	pubPath := paths.SSHPubPath
-	if err := os.MkdirAll(filepath.Dir(keyPath), 0o700); err != nil {
+	keyDir := filepath.Dir(keyPath)
+	if isUnsafeLink(keyDir, false) {
+		return "", false, fmt.Errorf("refusing to use symlink/reparse key directory: %s", keyDir)
+	}
+	if err := os.MkdirAll(keyDir, 0o700); err != nil {
 		return "", false, fmt.Errorf("create key directory: %w", err)
 	}
+	if isUnsafeLink(keyDir, false) {
+		return "", false, fmt.Errorf("refusing to use symlink/reparse key directory: %s", keyDir)
+	}
 	if runtime.GOOS != "windows" {
-		_ = os.Chmod(filepath.Dir(keyPath), 0o700)
+		_ = os.Chmod(keyDir, 0o700)
 	}
 
 	if cfg.SSH.Host != "" && cfg.SSH.HostKey != "" {
 		if _, err := EnsureKnownHosts(cfg, paths); err != nil {
 			return "", false, err
 		}
-	}
-
-	if isUnsafeLink(filepath.Dir(keyPath), false) {
-		return "", false, fmt.Errorf("refusing to use symlink/reparse key directory: %s", filepath.Dir(keyPath))
 	}
 	if fileExists(keyPath) && isUnsafeLink(keyPath, true) {
 		return "", false, fmt.Errorf("refusing to touch symlink/reparse/hardlink private key: %s", keyPath)
@@ -91,11 +94,18 @@ func EnsureKnownHosts(cfg *config.Config, paths *config.ResolvedPaths) (string, 
 		return paths.SSHKnownHostsPath, nil
 	}
 	kh := paths.SSHKnownHostsPath
-	if err := os.MkdirAll(filepath.Dir(kh), 0o700); err != nil {
+	khDir := filepath.Dir(kh)
+	if isUnsafeLink(khDir, false) {
+		return "", fmt.Errorf("refusing to use symlink/reparse known_hosts directory: %s", khDir)
+	}
+	if err := os.MkdirAll(khDir, 0o700); err != nil {
 		return "", err
 	}
+	if isUnsafeLink(khDir, false) {
+		return "", fmt.Errorf("refusing to use symlink/reparse known_hosts directory: %s", khDir)
+	}
 	if runtime.GOOS != "windows" {
-		_ = os.Chmod(filepath.Dir(kh), 0o700)
+		_ = os.Chmod(khDir, 0o700)
 	}
 	if isUnsafeLink(kh, false) {
 		return "", fmt.Errorf("refusing to overwrite symlink/reparse known_hosts: %s", kh)

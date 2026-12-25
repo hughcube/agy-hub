@@ -3,9 +3,11 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 
@@ -24,6 +26,16 @@ type InstanceLock struct {
 }
 
 func AcquireInstanceLock(lockPath string) (*InstanceLock, error) {
+	dir := filepath.Dir(lockPath)
+	if isSymlink(dir) {
+		return nil, fmt.Errorf("refusing to lock under symlink directory: %s", dir)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	if fi, err := os.Lstat(lockPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("refusing to lock symlink: %s", lockPath)
+	}
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
@@ -50,12 +62,38 @@ func (l *InstanceLock) Release() {
 }
 
 func IsLockHeld(lockPath string) bool {
-	lk, err := AcquireInstanceLock(lockPath)
-	if err != nil {
-		return true
+	fi, err := os.Lstat(lockPath)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() {
+		return false
 	}
-	lk.Release()
+	p16, err := windows.UTF16PtrFromString(lockPath)
+	if err != nil {
+		return false
+	}
+	h, err := windows.CreateFile(
+		p16,
+		windows.GENERIC_READ,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		return errors.Is(err, windows.ERROR_SHARING_VIOLATION)
+	}
+	defer windows.CloseHandle(h)
+	// Shared non-blocking lock probe: succeeds when no exclusive daemon lock is held and never contends with other readers.
+	var ov windows.Overlapped
+	if err := windows.LockFileEx(h, windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov); err != nil {
+		return errors.Is(err, windows.ERROR_LOCK_VIOLATION) || errors.Is(err, windows.ERROR_SHARING_VIOLATION)
+	}
+	_ = windows.UnlockFileEx(h, 0, 1, 0, &ov)
 	return false
+}
+
+func openAppendNoFollow(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 }
 
 func startDetachedProcess(exe string, args []string, errLogFile string) (int, error) {
@@ -141,11 +179,15 @@ func quoteCmdPart(s string) string {
 	return syscall.EscapeArg(s)
 }
 
-func EnableVTMode() {
+func EnableVTMode() bool {
+	ok := false
 	for _, h := range []windows.Handle{windows.Stdout, windows.Stderr} {
 		var mode uint32
 		if windows.GetConsoleMode(h, &mode) == nil {
-			_ = windows.SetConsoleMode(h, mode|windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING)
+			if windows.SetConsoleMode(h, mode|windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING) == nil {
+				ok = true
+			}
 		}
 	}
+	return ok
 }

@@ -4,23 +4,36 @@ package procutil
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
+
+func runPS(args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ps", args...).Output()
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
 
 // IsPIDAlive checks whether pid exists and is not a zombie on POSIX.
 func IsPIDAlive(pid int) bool {
 	if pid <= 0 {
 		return false
 	}
-	err := syscall.Kill(pid, 0)
-	if err != nil && err != syscall.EPERM {
+	err := unix.Kill(pid, 0)
+	if err != nil && err != unix.EPERM {
 		return false
 	}
 	if runtime.GOOS == "linux" {
@@ -28,8 +41,16 @@ func IsPIDAlive(pid int) bool {
 			return false
 		}
 	} else if runtime.GOOS == "darwin" {
-		out, err := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
-		if err == nil && strings.HasPrefix(strings.TrimSpace(string(out)), "Z") {
+		out, err := runPS("-o", "stat=", "-p", strconv.Itoa(pid))
+		if err != nil {
+			if errors.Is(err, exec.ErrNotFound) {
+				kerr := unix.Kill(pid, 0)
+				return kerr == nil || kerr == unix.EPERM
+			}
+			return false
+		}
+		st := strings.TrimSpace(out)
+		if st == "" || strings.HasPrefix(st, "Z") {
 			return false
 		}
 	}
@@ -71,11 +92,11 @@ func GetPIDCreateTime(pid int) string {
 		return ""
 	}
 	if runtime.GOOS == "darwin" {
-		out, err := exec.Command("ps", "-o", "lstart=", "-p", strconv.Itoa(pid)).Output()
+		out, err := runPS("-o", "lstart=", "-p", strconv.Itoa(pid))
 		if err != nil {
 			return ""
 		}
-		s := strings.TrimSpace(string(out))
+		s := strings.TrimSpace(out)
 		if s != "" {
 			return "darwin:" + s
 		}
@@ -100,22 +121,37 @@ func GetProcessIdentity(pid int) *ProcessIdentity {
 				args = append(args, string(p))
 			}
 		}
+		if exePath == "" && len(args) > 0 {
+			exePath = strings.TrimSuffix(args[0], " (deleted)")
+		}
 		return &ProcessIdentity{
 			PID:        pid,
 			ExePath:    exePath,
-			ExeName:    strings.ToLower(filepath.Base(exePath)),
+			ExeName:    normalizeExeName(exePath),
 			Cmdline:    strings.Join(args, " "),
 			CreateTime: ctime,
 		}
 	}
-	commOut, _ := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "comm=").Output()
-	argsOut, _ := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "args=").Output()
-	exePath := strings.TrimSpace(string(commOut))
+	commOut, err := runPS("-p", strconv.Itoa(pid), "-o", "comm=")
+	if err != nil {
+		return nil
+	}
+	argsOut, err := runPS("-p", strconv.Itoa(pid), "-o", "args=")
+	if err != nil {
+		return nil
+	}
+	exePath := strings.TrimSpace(commOut)
+	cmdline := strings.TrimSpace(argsOut)
+	if exePath == "" && cmdline != "" {
+		if fields := strings.Fields(cmdline); len(fields) > 0 {
+			exePath = fields[0]
+		}
+	}
 	return &ProcessIdentity{
 		PID:        pid,
 		ExePath:    exePath,
-		ExeName:    strings.ToLower(filepath.Base(exePath)),
-		Cmdline:    strings.TrimSpace(string(argsOut)),
+		ExeName:    normalizeExeName(exePath),
+		Cmdline:    cmdline,
 		CreateTime: ctime,
 	}
 }
@@ -133,11 +169,11 @@ func parentPID(pid int) int {
 		}
 		return 0
 	}
-	out, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "ppid=").Output()
+	out, err := runPS("-p", strconv.Itoa(pid), "-o", "ppid=")
 	if err != nil {
 		return 0
 	}
-	p, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	p, err := strconv.Atoi(strings.TrimSpace(out))
 	if err != nil {
 		return 0
 	}
@@ -174,11 +210,31 @@ func IsInsideProcessTree(targetPIDs ...int) bool {
 	return false
 }
 
-// KillProcessTree terminates pid (and its process group if leader) on POSIX.
+// KillProcessTree safely terminates pid (and its process group only when pid is an isolated group leader).
 func KillProcessTree(pid int) {
 	if pid <= 0 {
 		return
 	}
-	_ = syscall.Kill(-pid, syscall.SIGKILL)
-	_ = syscall.Kill(pid, syscall.SIGKILL)
+	pgid, err := unix.Getpgid(pid)
+	if err != nil {
+		return
+	}
+	selfPgid := unix.Getpgrp()
+	if pgid == pid && pgid != selfPgid {
+		_ = unix.Kill(-pid, unix.SIGTERM)
+		deadline := time.Now().Add(1 * time.Second)
+		for time.Now().Before(deadline) && IsPIDAlive(pid) {
+			time.Sleep(50 * time.Millisecond)
+		}
+		_ = unix.Kill(-pid, unix.SIGKILL)
+		return
+	}
+	_ = unix.Kill(pid, unix.SIGTERM)
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) && IsPIDAlive(pid) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if IsPIDAlive(pid) {
+		_ = unix.Kill(pid, unix.SIGKILL)
+	}
 }

@@ -3,6 +3,8 @@
 package service
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,6 +12,8 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+	"time"
+	"unicode"
 
 	"golang.org/x/sys/unix"
 
@@ -23,10 +27,21 @@ type InstanceLock struct {
 }
 
 func AcquireInstanceLock(lockPath string) (*InstanceLock, error) {
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	dir := filepath.Dir(lockPath)
+	if isSymlink(dir) {
+		return nil, fmt.Errorf("refusing to lock under symlink directory: %s", dir)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	if fi, err := os.Lstat(lockPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("refusing to lock symlink: %s", lockPath)
+	}
+	fd, err := syscall.Open(lockPath, syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
 	if err != nil {
 		return nil, err
 	}
+	f := os.NewFile(uintptr(fd), lockPath)
 	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		_ = f.Close()
 		return nil, fmt.Errorf("instance lock already held: %w", err)
@@ -44,12 +59,29 @@ func (l *InstanceLock) Release() {
 }
 
 func IsLockHeld(lockPath string) bool {
-	lk, err := AcquireInstanceLock(lockPath)
-	if err != nil {
-		return true
+	fi, err := os.Lstat(lockPath)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() {
+		return false
 	}
-	lk.Release()
+	fd, err := syscall.Open(lockPath, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return false
+	}
+	defer syscall.Close(fd)
+	// Use a shared non-blocking lock probe so concurrent readers/status checks never contend with each other.
+	if err := unix.Flock(fd, unix.LOCK_SH|unix.LOCK_NB); err != nil {
+		return errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)
+	}
+	_ = unix.Flock(fd, unix.LOCK_UN)
 	return false
+}
+
+func openAppendNoFollow(path string) (*os.File, error) {
+	fd, err := syscall.Open(path, syscall.O_CREAT|syscall.O_WRONLY|syscall.O_APPEND|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), path), nil
 }
 
 func startDetachedProcess(exe string, args []string, errLogFile string) (int, error) {
@@ -87,16 +119,27 @@ func escapeXML(s string) string {
 	return r.Replace(s)
 }
 
-func escapeSystemdArg(s string) string {
-	s = strings.ReplaceAll(s, `\`, `\\`)
-	s = strings.ReplaceAll(s, `"`, `\"`)
-	s = strings.ReplaceAll(s, `'`, `\'`)
-	s = strings.ReplaceAll(s, `$`, `$$`)
-	s = strings.ReplaceAll(s, `%`, `%%`)
-	if strings.ContainsAny(s, " \t") {
-		return `"` + s + `"`
+func escapeSystemdArg(s string) (string, error) {
+	if strings.ContainsAny(s, "\r\n\x00") {
+		return "", fmt.Errorf("systemd ExecStart argument cannot contain newlines or NUL: %q", s)
 	}
-	return s
+	needsQuote := s == "" || s == ";" || strings.ContainsAny(s, `"'$%`+"`")
+	if !needsQuote {
+		for _, r := range s {
+			if unicode.IsSpace(r) {
+				needsQuote = true
+				break
+			}
+		}
+	}
+	esc := strings.ReplaceAll(s, `\`, `\\`)
+	esc = strings.ReplaceAll(esc, `"`, `\"`)
+	esc = strings.ReplaceAll(esc, `$`, `$$`)
+	esc = strings.ReplaceAll(esc, `%`, `%%`)
+	if needsQuote {
+		return `"` + esc + `"`, nil
+	}
+	return esc, nil
 }
 
 func RegisterAutostart(paths *config.ResolvedPaths, exe string, extraArgs []string) (string, error) {
@@ -142,13 +185,18 @@ func RegisterAutostart(paths *config.ResolvedPaths, exe string, extraArgs []stri
 	}
 
 	// Linux systemd --user
+	rawParts := append([]string{exe}, extraArgs...)
+	parts := make([]string, 0, len(rawParts))
+	for _, a := range rawParts {
+		escaped, err := escapeSystemdArg(a)
+		if err != nil {
+			return "", err
+		}
+		parts = append(parts, escaped)
+	}
 	unitPath := linuxUnitPath(paths)
 	if err := os.MkdirAll(filepath.Dir(unitPath), 0o755); err != nil {
 		return "", err
-	}
-	parts := []string{escapeSystemdArg(exe)}
-	for _, a := range extraArgs {
-		parts = append(parts, escapeSystemdArg(a))
 	}
 	unit := fmt.Sprintf(`[Unit]
 Description=Antigravity Hub Proxy & Tunnel Daemon (%s)
@@ -205,18 +253,41 @@ func GetAutostartStatus(paths *config.ResolvedPaths) (bool, string) {
 	}
 	p := linuxUnitPath(paths)
 	if _, err := os.Stat(p); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, "systemctl", "--user", "is-enabled", paths.LinuxServiceName).Output()
+		state := strings.TrimSpace(string(out))
+		if err == nil && state != "" {
+			return true, fmt.Sprintf("%s (%s)", p, state)
+		}
+		if state != "" {
+			if state == "disabled" || state == "masked" {
+				return false, fmt.Sprintf("%s (%s)", p, state)
+			}
+			return true, fmt.Sprintf("%s (%s)", p, state)
+		}
 		return true, p
 	}
 	return false, ""
 }
 
 func stopManagedAutostartService(paths *config.ResolvedPaths) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	if runtime.GOOS == "darwin" {
-		uid := fmt.Sprintf("%d", os.Getuid())
-		_ = exec.Command("launchctl", "bootout", fmt.Sprintf("gui/%s/%s", uid, paths.MacOSLabel)).Run()
+		plist := macosPlistPath(paths)
+		if fi, err := os.Stat(plist); err == nil && !fi.IsDir() {
+			uid := fmt.Sprintf("%d", os.Getuid())
+			if err := exec.CommandContext(ctx, "launchctl", "bootout", fmt.Sprintf("gui/%s/%s", uid, paths.MacOSLabel)).Run(); err != nil {
+				_ = exec.CommandContext(ctx, "launchctl", "unload", plist).Run()
+			}
+		}
 	} else if runtime.GOOS == "linux" {
-		_ = exec.Command("systemctl", "--user", "stop", paths.LinuxServiceName).Run()
+		unit := linuxUnitPath(paths)
+		if fi, err := os.Stat(unit); err == nil && !fi.IsDir() {
+			_ = exec.CommandContext(ctx, "systemctl", "--user", "stop", paths.LinuxServiceName).Run()
+		}
 	}
 }
 
-func EnableVTMode() {}
+func EnableVTMode() bool { return true }

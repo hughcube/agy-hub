@@ -3,6 +3,7 @@
 package procutil
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -97,7 +99,7 @@ func GetProcessIdentity(pid int) *ProcessIdentity {
 	if windows.QueryFullProcessImageName(h, 0, &buf[0], &sz) == nil {
 		exePath = windows.UTF16ToString(buf[:sz])
 	}
-	exeName := strings.ToLower(filepath.Base(exePath))
+	exeName := normalizeExeName(exePath)
 	cmdline := queryWindowsCmdline(pid, ctime)
 
 	return &ProcessIdentity{
@@ -140,8 +142,15 @@ func queryWindowsCmdline(pid int, ctime string) string {
 			psExe = "powershell"
 		}
 	}
-	script := fmt.Sprintf("(Get-CimInstance Win32_Process -Filter 'ProcessId=%d' -ErrorAction SilentlyContinue).CommandLine", pid)
-	cmd := exec.Command(psExe, "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script)
+	script := fmt.Sprintf(
+		"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "+
+			"$p = Get-CimInstance Win32_Process -Filter 'ProcessId=%d' -ErrorAction SilentlyContinue; "+
+			"if ($p -and $p.CommandLine) { [Console]::Out.Write($p.CommandLine) }",
+		pid,
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, psExe, "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script)
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
 	out, err := cmd.Output()
 	if err != nil {
@@ -217,7 +226,9 @@ func KillProcessTree(pid int) {
 	if pid <= 0 {
 		return
 	}
-	cmd := exec.Command("taskkill", "/F", "/T", "/PID", strconv.Itoa(pid))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "taskkill", "/F", "/T", "/PID", strconv.Itoa(pid))
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
 	_ = cmd.Run()
 }

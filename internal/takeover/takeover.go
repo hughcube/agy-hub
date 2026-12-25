@@ -12,10 +12,12 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -110,6 +112,10 @@ type Coordinator struct {
 	l1CurCache   map[string]l1CurEntry
 	l1Refreshing bool
 	l1Pending    []string
+
+	// Optional test hooks (nil uses production behavior).
+	notifyFn     func(cid string, pid int)
+	l1ScanHookFn func(cands []string) []string
 }
 
 type l1CurEntry struct {
@@ -266,6 +272,9 @@ func (c *Coordinator) isExternallyLocked(cid string, osCands []int) bool {
 }
 
 func (c *Coordinator) scanLockedCIDs(candidateCIDs []string) []string {
+	if c.l1ScanHookFn != nil {
+		return c.l1ScanHookFn(candidateCIDs)
+	}
 	limit := min(len(candidateCIDs), MaxL1LockScan)
 	osCands := c.buildOSLockCandidates()
 	var locked []string
@@ -290,6 +299,12 @@ func (c *Coordinator) InvalidateL1Cache() {
 	c.l1CIDs = nil
 	c.l1CurCache = map[string]l1CurEntry{}
 	c.l1Mu.Unlock()
+}
+
+// TriggerL1BackgroundRefresh schedules a singleflight background L1 lock scan for cids,
+// bypassing the DefaultL1CacheTTL freshness window.
+func (c *Coordinator) TriggerL1BackgroundRefresh(cids []string) {
+	c.triggerL1BackgroundRefresh(cids)
 }
 
 func (c *Coordinator) triggerL1BackgroundRefresh(cands []string) {
@@ -381,6 +396,7 @@ func (c *Coordinator) L1LockSnapshot(candidateCIDs []string, currentCID string, 
 
 	cacheFresh := !tsBefore.IsZero() && now.Sub(tsBefore) < DefaultL1CacheTTL
 	var lockedList []string
+	staleTriggered := false
 
 	if cacheFresh {
 		lockedList = cached
@@ -392,6 +408,7 @@ func (c *Coordinator) L1LockSnapshot(candidateCIDs []string, currentCID string, 
 		}
 		staleCands = append(staleCands, candidateCIDs...)
 		c.triggerL1BackgroundRefresh(staleCands)
+		staleTriggered = true
 	} else {
 		allCands := make([]string, 0, len(candidateCIDs)+1)
 		if curValid {
@@ -399,11 +416,28 @@ func (c *Coordinator) L1LockSnapshot(candidateCIDs []string, currentCID string, 
 		}
 		allCands = append(allCands, candidateCIDs...)
 		lockedList = c.scanLockedCIDs(allCands)
+		nowScan := time.Now()
+		lockedSet := make(map[string]bool, len(lockedList))
+		for _, id := range lockedList {
+			lockedSet[id] = true
+		}
 		c.l1Mu.Lock()
 		if c.l1Gen == genBefore {
-			c.l1TS = time.Now()
+			c.l1TS = nowScan
 			c.l1CIDs = make([]string, len(lockedList))
 			copy(c.l1CIDs, lockedList)
+			if len(c.l1CurCache) > 256 {
+				c.l1CurCache = map[string]l1CurEntry{}
+			}
+			for _, id := range allCands {
+				if IsValidCID(id) {
+					c.l1CurCache[id] = l1CurEntry{ts: nowScan, locked: lockedSet[id]}
+				}
+			}
+			if curValid {
+				curEntry, hasCurEntry = c.l1CurCache[curS]
+			}
+			tsBefore = nowScan
 		}
 		c.l1Mu.Unlock()
 	}
@@ -452,10 +486,12 @@ func (c *Coordinator) L1LockSnapshot(candidateCIDs []string, currentCID string, 
 				break
 			}
 		}
-		cands := make([]string, 0, len(candidateCIDs)+1)
-		cands = append(cands, curS)
-		cands = append(cands, candidateCIDs...)
-		c.triggerL1BackgroundRefresh(cands)
+		if !staleTriggered {
+			cands := make([]string, 0, len(candidateCIDs)+1)
+			cands = append(cands, curS)
+			cands = append(cands, candidateCIDs...)
+			c.triggerL1BackgroundRefresh(cands)
+		}
 		return lockedList, inList
 	}
 
@@ -478,14 +514,44 @@ func (c *Coordinator) L1LockSnapshot(candidateCIDs []string, currentCID string, 
 func (c *Coordinator) getCLIServerPIDs() map[int]bool {
 	out := map[int]bool{}
 	lockP := filepath.Join(c.daemonDir, "cli-server.lock")
-	if _, err := os.Stat(lockP); err == nil {
-		if sup, owners := FindOSLockOwners(lockP, nil); sup {
-			for _, p := range owners {
-				out[p] = true
-			}
+	if !IsPresenceLockHeld(lockP) {
+		return out
+	}
+	if sup, owners := FindOSLockOwners(lockP, nil); sup {
+		for _, p := range owners {
+			out[p] = true
 		}
 	}
 	return out
+}
+
+func parseLsofOwners(out, realPath string, evalFn func(string) (string, error)) []int {
+	seen := map[int]bool{}
+	curPID := 0
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "p") {
+			curPID, _ = strconv.Atoi(strings.TrimSpace(line[1:]))
+		} else if strings.HasPrefix(line, "n") && curPID > 0 {
+			fpath := strings.TrimSpace(line[1:])
+			if fpath == "" {
+				continue
+			}
+			if fpath != realPath && evalFn != nil {
+				if resolved, err := evalFn(fpath); err == nil {
+					fpath = resolved
+				}
+			}
+			if fpath == realPath {
+				seen[curPID] = true
+			}
+		}
+	}
+	pids := make([]int, 0, len(seen))
+	for p := range seen {
+		pids = append(pids, p)
+	}
+	sort.Ints(pids)
+	return pids
 }
 
 func splitCmdlineArgs(cmdline string) []string {
@@ -549,14 +615,56 @@ func isBenignExtraOwner(ident *procutil.ProcessIdentity, cliServerPIDs map[int]b
 	return true
 }
 
+var knownValueFlags = map[string]bool{
+	"-p":            true,
+	"--project":     true,
+	"--project-dir": true,
+	"--cwd":         true,
+	"--dir":         true,
+	"--port":        true,
+	"--hub-port":    true,
+	"--host":        true,
+	"--config":      true,
+	"--model":       true,
+	"-m":            true,
+	"--resume":      true,
+	"-r":            true,
+	"--session":     true,
+	"-s":            true,
+	"--workspace":   true,
+	"-w":            true,
+	"--log-level":   true,
+	"--timeout":     true,
+	"--name":        true,
+	"--format":      true,
+	"--output":      true,
+	"-o":            true,
+	"--profile":     true,
+	"--env":         true,
+	"--token":       true,
+	"--url":         true,
+	"--file":        true,
+	"-f":            true,
+}
+
 func cmdlineHasSubcommand(cmdline, sub string) bool {
 	fields := splitCmdlineArgs(cmdline)
+	target := strings.ToLower(strings.TrimSpace(sub))
+	if target == "" {
+		return false
+	}
 	for i := 1; i < len(fields); i++ {
 		f := strings.ToLower(fields[i])
+		if f == "--" {
+			return i+1 < len(fields) && strings.ToLower(fields[i+1]) == target
+		}
 		if strings.HasPrefix(f, "-") {
+			if !strings.Contains(f, "=") && knownValueFlags[f] {
+				i++
+			}
 			continue
 		}
-		return f == sub
+		return f == target
 	}
 	return false
 }
@@ -1162,19 +1270,29 @@ func (c *Coordinator) Execute(ctx context.Context, cid, confirmToken string, all
 		c.InvalidateL1Cache()
 	}()
 
-	// Consume single-use token immediately (cannot be replayed regardless of outcome).
-	c.tokenMu.Lock()
-	entry := c.tokens[tokS]
-	delete(c.tokens, tokS)
-	lastSuccess := c.cidCooldown[cidS]
-	c.tokenMu.Unlock()
-
+	// Validate token existence/expiry and 8s CID cooldown BEFORE consuming the single-use token,
+	// so a 429 cooldown rejection does not waste a valid token.
 	now := time.Now()
+	c.tokenMu.Lock()
+	if len(c.cidCooldown) > 64 {
+		for k, ts := range c.cidCooldown {
+			if now.Sub(ts) >= CIDSuccessCooldown*4 {
+				delete(c.cidCooldown, k)
+			}
+		}
+	}
+	entry := c.tokens[tokS]
 	if entry == nil || entry.CID != cidS || now.After(entry.ExpiresAt) {
+		if entry != nil && now.After(entry.ExpiresAt) {
+			delete(c.tokens, tokS)
+		}
+		c.tokenMu.Unlock()
 		return 409, map[string]any{"ok": false, "reason": "stale_confirm_token", "detail": "confirm token expired or invalid; re-inspect required"}
 	}
+	lastSuccess := c.cidCooldown[cidS]
 	if !lastSuccess.IsZero() {
 		if rem := (CIDSuccessCooldown - now.Sub(lastSuccess)).Seconds(); rem > 0 {
+			c.tokenMu.Unlock()
 			return 429, map[string]any{
 				"ok":                      false,
 				"reason":                  "takeover_cooldown",
@@ -1183,6 +1301,8 @@ func (c *Coordinator) Execute(ctx context.Context, cid, confirmToken string, all
 			}
 		}
 	}
+	delete(c.tokens, tokS)
+	c.tokenMu.Unlock()
 
 	if c.cb.RestartStatus != nil {
 		if reloading, _ := c.cb.RestartStatus(); reloading {
@@ -1208,21 +1328,23 @@ func (c *Coordinator) Execute(ctx context.Context, cid, confirmToken string, all
 	}
 
 	cliStopped := false
-	if procutil.PIDMatchesCreateTime(entry.PID, entry.CreateTime) {
-		ok, reason, extra := terminatePIDVerified(entry.PID, entry.CreateTime, preKill)
-		if !ok {
-			c.removeTakeoverEvent(entry.PID)
-			out := map[string]any{"ok": false, "reason": reason, "cli_stopped": false, "lock_released": false}
-			for k, v := range extra {
-				out[k] = v
+	if c.isExternallyLocked(cidS, nil) {
+		if procutil.PIDMatchesCreateTime(entry.PID, entry.CreateTime) {
+			ok, reason, extra := terminatePIDVerified(entry.PID, entry.CreateTime, preKill)
+			if !ok {
+				c.removeTakeoverEvent(entry.PID)
+				out := map[string]any{"ok": false, "reason": reason, "cli_stopped": false, "lock_released": false}
+				for k, v := range extra {
+					out[k] = v
+				}
+				status := 503
+				if reason == "state_drifted" || reason == "cli_running_requires_cancel" || reason == "cli_busy_timeout" {
+					status = 409
+				}
+				return status, out
 			}
-			status := 503
-			if reason == "state_drifted" || reason == "cli_running_requires_cancel" || reason == "cli_busy_timeout" {
-				status = 409
-			}
-			return status, out
+			cliStopped = true
 		}
-		cliStopped = true
 	}
 
 	// Wait up to LockReleaseWait for external lock release.
@@ -1248,6 +1370,14 @@ func (c *Coordinator) Execute(ctx context.Context, cid, confirmToken string, all
 
 	// Safe cleanup of stale daemon/cli_<port>.json (3-way check: PID dead + port refused + lstat unchanged).
 	c.cleanupStaleDaemonFile(entry, preDaemonFI)
+
+	if cliStopped {
+		if c.notifyFn != nil {
+			c.notifyFn(cidS, entry.PID)
+		} else {
+			notifyDesktopTakeover(cidS, entry.PID)
+		}
+	}
 
 	// Read fresh on-disk step count.
 	dbSteps := syncer.ReadConvDBStepCount(filepath.Join(c.convsDir, cidS+".db"))
@@ -1394,6 +1524,12 @@ func (c *Coordinator) finalVerifyAndQuiesce(ctx context.Context, entry *confirmE
 	actualSteps := analysis.TargetSteps
 	isIdle := analysis.TargetStatus == "CASCADE_RUN_STATUS_IDLE" && len(analysis.RunningSubagents) == 0
 
+	if entry.Status == "CASCADE_RUN_STATUS_IDLE" && actualStatus != entry.Status {
+		return false, "state_drifted", map[string]any{
+			"expected_status": entry.Status,
+			"actual_status":   actualStatus,
+		}
+	}
 	if actualSteps == nil && entry.StepCount != nil {
 		return false, "state_drifted", map[string]any{"detail": "step count became unverifiable"}
 	}
@@ -1566,4 +1702,72 @@ func (c *Coordinator) removeTakeoverEvent(pid int) {
 	if fi, err := os.Lstat(target); err == nil && fi.Mode()&os.ModeSymlink == 0 {
 		_ = os.Remove(target)
 	}
+}
+
+// notifyDesktopTakeover sends a non-blocking parameterized desktop notification
+// after a standalone CLI process is terminated (fire-and-forget, silent on failure).
+func notifyDesktopTakeover(cid string, pid int) {
+	if !IsValidCID(cid) || pid <= 0 {
+		return
+	}
+	shortCID := cid[:8]
+	title := "Antigravity session taken over by Web"
+	body := fmt.Sprintf("Previous CLI (PID %d, session %s) exited cleanly and released the lock.", pid, shortCID)
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+
+		switch runtime.GOOS {
+		case "windows":
+			psExe, err := exec.LookPath("powershell.exe")
+			if err != nil {
+				psExe, err = exec.LookPath("powershell")
+				if err != nil {
+					return
+				}
+			}
+			// Pass notification text via env vars and SecurityElement::Escape to prevent injection.
+			ps := "$ErrorActionPreference='SilentlyContinue';" +
+				"[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null;" +
+				"[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null;" +
+				"$t=[System.Security.SecurityElement]::Escape($env:AGY_NOTIFY_TITLE);" +
+				"$b=[System.Security.SecurityElement]::Escape($env:AGY_NOTIFY_BODY);" +
+				"$tpl='<toast><visual><binding template=\"ToastText02\"><text id=\"1\">'+$t+'</text><text id=\"2\">'+$b+'</text></binding></visual></toast>';" +
+				"$xml=New-Object Windows.Data.Xml.Dom.XmlDocument;$xml.LoadXml($tpl);" +
+				"$toast=[Windows.UI.Notifications.ToastNotification]::new($xml);" +
+				"$appId='{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe';" +
+				"[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show($toast)"
+			cmd := exec.CommandContext(ctx, psExe, "-NoProfile", "-NonInteractive", "-Command", ps)
+			cmd.Env = append(os.Environ(), "AGY_NOTIFY_TITLE="+title, "AGY_NOTIFY_BODY="+body)
+			configureNotifyCmd(cmd)
+			_ = cmd.Run()
+		case "darwin":
+			osa, err := exec.LookPath("osascript")
+			if err != nil {
+				return
+			}
+			cmd := exec.CommandContext(
+				ctx,
+				osa,
+				"-e", "on run argv",
+				"-e", "display notification (item 2 of argv) with title (item 1 of argv)",
+				"-e", "end run",
+				"--",
+				title,
+				body,
+			)
+			_ = cmd.Run()
+		default:
+			if os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
+				return
+			}
+			notifyBin, err := exec.LookPath("notify-send")
+			if err != nil {
+				return
+			}
+			cmd := exec.CommandContext(ctx, notifyBin, "--", title, body)
+			_ = cmd.Run()
+		}
+	}()
 }

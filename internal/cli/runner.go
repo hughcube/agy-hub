@@ -49,8 +49,13 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 	closeLogs := service.SetupLogger(cfg, paths, !daemonMode)
 	startedAt := float64(time.Now().UnixNano()) / 1e9
 	_ = service.WritePIDFile(paths, os.Getpid())
-	_ = os.Remove(paths.StopFlag)
-	_ = os.Remove(paths.RestartFlag)
+	// Only remove stale stop.flag (>1s old) to avoid racing with an immediate external stop command.
+	if st, err := os.Lstat(paths.StopFlag); err == nil && st.Mode()&os.ModeSymlink == 0 && time.Since(st.ModTime()) > time.Second {
+		_ = os.Remove(paths.StopFlag)
+	}
+	if st, err := os.Lstat(paths.RestartFlag); err == nil && st.Mode()&os.ModeSymlink == 0 {
+		_ = os.Remove(paths.RestartFlag)
+	}
 
 	slog.Info("agy-hub daemon starting",
 		"pid", os.Getpid(),
@@ -123,7 +128,6 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 		service.WriteState(paths, st)
 	}
 
-	var onNetReady func()
 	if cfg.TunnelEnabled() {
 		var err error
 		tunSup, err = tunnel.NewSupervisor(cfg, paths, "", writeState)
@@ -134,20 +138,20 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 			_ = os.Remove(paths.PIDFile)
 			return 1
 		}
-		var tunStartOnce sync.Once
-		onNetReady = func() {
-			tunStartOnce.Do(func() {
-				tunSup.Start(rootCtx)
-			})
-		}
 	}
 
 	if cfg.Sync.Enabled && cfg.Sync.IntervalSecs > 0 {
 		syncSup = syncer.NewSupervisor(cfg, paths, auth, writeState, func(cids []string) {
 			if takeCoord != nil {
-				takeCoord.L1LockSnapshot(cids, "", true)
+				takeCoord.TriggerL1BackgroundRefresh(cids)
 			}
 		})
+	}
+
+	onNetReady := func() {
+		if proxySrv != nil {
+			proxySrv.TriggerPrefetch()
+		}
 	}
 
 	hubSup = ptyproc.NewSupervisor(
@@ -236,51 +240,24 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 				return out
 			},
 			HubRefreshHandler: func(ctx context.Context, force, reloadAnyway, confirmRestart bool) (int, map[string]any) {
-				reloading, cd := hubSup.RestartStatus()
-				if reloading {
-					return 202, map[string]any{"ok": true, "action": "restarting_hub", "reloading": true}
-				}
-				if cd > 0 && (force || confirmRestart || reloadAnyway) {
-					return 429, map[string]any{"ok": false, "reason": "cooldown", "cooldown_remaining_secs": cd}
-				}
-				var inspect map[string]any
-				if syncSup != nil {
-					inspect = syncSup.RefreshAndInspect(ctx)
-				} else {
-					inspect = map[string]any{"ok": true, "synced": 0, "stale_count": 0, "hub_busy_count": 0}
-				}
-				if okVal, _ := inspect["ok"].(bool); !okVal {
-					return 503, inspect
-				}
-				staleCnt, _ := inspect["stale_count"].(int)
-				busyCnt, _ := inspect["hub_busy_count"].(int)
-				syncedCnt, _ := inspect["synced"].(int)
-				if staleCnt == 0 && !reloadAnyway && !force {
-					return 200, map[string]any{"ok": true, "action": "synced_only", "synced": syncedCnt, "stale_count": 0, "hub_busy_count": busyCnt}
-				}
-				if busyCnt > 0 && !force {
-					return 409, map[string]any{"ok": false, "reason": "hub_busy", "synced": syncedCnt, "stale_count": staleCnt, "hub_busy_count": busyCnt}
-				}
-				if !confirmRestart && !force && !reloadAnyway {
-					return 409, map[string]any{"ok": false, "reason": "confirm_restart_required", "synced": syncedCnt, "stale_count": staleCnt, "hub_busy_count": busyCnt}
-				}
-				ok, reason, cooldown := hubSup.RequestRestart()
-				if !ok {
-					if reason == "cooldown" {
-						return 429, map[string]any{"ok": false, "reason": "cooldown", "cooldown_remaining_secs": cooldown}
+				refreshFn := func(c context.Context) map[string]any {
+					if syncSup != nil {
+						return syncSup.RefreshAndInspect(c)
 					}
-					if reason == "restarting" {
-						return 202, map[string]any{"ok": true, "action": "restarting_hub"}
-					}
-					return 503, map[string]any{"ok": false, "reason": reason}
+					return map[string]any{"ok": true, "synced": 0, "stale_count": 0, "hub_busy_count": 0}
 				}
-				return 202, map[string]any{"ok": true, "action": "restarting_hub", "synced": syncedCnt, "stale_count": staleCnt}
+				return executeHubRefresh(ctx, hubSup.RestartStatus, refreshFn, hubSup.RequestRestart, force, reloadAnyway, confirmRestart)
 			},
 			TakeoverInspect: func(ctx context.Context, cid string) (int, map[string]any) {
 				return takeCoord.Inspect(ctx, cid)
 			},
 			TakeoverExecute: func(ctx context.Context, cid, confirmToken string, allowCancel, forceRestart bool) (int, map[string]any) {
 				return takeCoord.Execute(ctx, cid, confirmToken, allowCancel, forceRestart)
+			},
+			OnHTMLRequest: func() {
+				if syncSup != nil {
+					syncSup.TriggerNow(false)
+				}
 			},
 		}
 		proxySrv = proxy.NewServer(cfg, paths, auth, hooks)
@@ -298,9 +275,9 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 	if syncSup != nil {
 		syncSup.Start(rootCtx)
 	}
-	// If probe is disabled, start tunnel immediately.
-	if tunSup != nil && !cfg.NetworkProbe.Enabled && onNetReady != nil {
-		onNetReady()
+	// Always start SSH tunnel immediately in parallel with Hub/network probe so tunnel connectivity is never blocked by Google API probing or timeout-proceed.
+	if tunSup != nil {
+		tunSup.Start(rootCtx)
 	}
 
 	sigCh := make(chan os.Signal, 2)
@@ -317,7 +294,7 @@ waitLoop:
 			slog.Info("received OS signal; shutting down", "signal", sig.String())
 			break waitLoop
 		case <-pollTicker.C:
-			if _, err := os.Stat(paths.StopFlag); err == nil {
+			if st, err := os.Lstat(paths.StopFlag); err == nil && st.Mode()&os.ModeSymlink == 0 {
 				slog.Info("stop.flag detected; shutting down cleanly")
 				break waitLoop
 			}
@@ -362,7 +339,7 @@ waitLoop:
 	writeState()
 
 	// Check if a concurrent stop.flag arrived during shutdown (stop overrides restart).
-	if _, err := os.Stat(paths.StopFlag); err == nil {
+	if st, err := os.Lstat(paths.StopFlag); err == nil && st.Mode()&os.ModeSymlink == 0 {
 		restartReq = nil
 	}
 
@@ -377,16 +354,71 @@ waitLoop:
 	// Safe self-handoff restart after releasing lock and log file handles (avoids Windows file-lock conflicts).
 	if restartReq != nil {
 		handoffArgs := buildHandoffRunArgs(rawRunArgs, paths, restartReq)
+		var lastErr string
 		for attempt := 0; attempt < 3; attempt++ {
 			res := service.StartDaemon(cfg, paths, handoffArgs, false, nil)
 			if res.OK {
 				return 0
 			}
+			lastErr = res.Error
 			time.Sleep(500 * time.Millisecond)
+		}
+		if st, err := os.Lstat(paths.ErrLogFile); err != nil || st.Mode()&os.ModeSymlink == 0 {
+			if ef, err := os.OpenFile(paths.ErrLogFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
+				_, _ = fmt.Fprintf(ef, "[%s] self-handoff restart failed after 3 attempts: %s\n", time.Now().Format(time.RFC3339), lastErr)
+				_ = ef.Close()
+			}
 		}
 		return 1
 	}
 	return 0
+}
+
+func executeHubRefresh(
+	ctx context.Context,
+	restartStatus func() (bool, float64),
+	refreshAndInspect func(context.Context) map[string]any,
+	requestRestart func() (bool, string, float64),
+	force, reloadAnyway, confirmRestart bool,
+) (int, map[string]any) {
+	reloading, cd := restartStatus()
+	if reloading {
+		return 409, map[string]any{"ok": false, "action": "restarting", "reason": "restarting", "reloading": true}
+	}
+	inspect := refreshAndInspect(ctx)
+	if okVal, _ := inspect["ok"].(bool); !okVal && !force {
+		return 503, inspect
+	}
+	staleCnt, _ := inspect["stale_count"].(int)
+	busyCnt, _ := inspect["hub_busy_count"].(int)
+	syncedCnt, _ := inspect["synced"].(int)
+	if staleCnt == 0 && !reloadAnyway && !force {
+		action := "noop"
+		if syncedCnt > 0 {
+			action = "synced"
+		}
+		return 200, map[string]any{"ok": true, "action": action, "synced": syncedCnt, "stale_count": 0, "hub_busy_count": busyCnt}
+	}
+	if busyCnt > 0 && !force {
+		return 409, map[string]any{"ok": false, "reason": "hub_busy", "synced": syncedCnt, "stale_count": staleCnt, "hub_busy_count": busyCnt}
+	}
+	if !confirmRestart && !force {
+		return 409, map[string]any{"ok": false, "reason": "restart_confirm_required", "synced": syncedCnt, "stale_count": staleCnt, "hub_busy_count": busyCnt}
+	}
+	if cd > 0 {
+		return 429, map[string]any{"ok": false, "reason": "cooldown", "cooldown_remaining_secs": cd}
+	}
+	ok, reason, cooldown := requestRestart()
+	if !ok {
+		if reason == "cooldown" {
+			return 429, map[string]any{"ok": false, "reason": "cooldown", "cooldown_remaining_secs": cooldown}
+		}
+		if reason == "restarting" {
+			return 409, map[string]any{"ok": false, "action": "restarting", "reason": "restarting", "reloading": true}
+		}
+		return 503, map[string]any{"ok": false, "reason": reason}
+	}
+	return 202, map[string]any{"ok": true, "action": "restarting", "synced": syncedCnt, "stale_count": staleCnt}
 }
 
 func buildHandoffRunArgs(baseArgs []string, paths *config.ResolvedPaths, req *service.RestartRequest) []string {

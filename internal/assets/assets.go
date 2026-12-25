@@ -7,9 +7,14 @@ import (
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/tdewolff/minify/v2"
 	"github.com/tdewolff/minify/v2/css"
@@ -212,10 +217,14 @@ type PrivacyGuardCache struct {
 	overridePath string
 	lastMtime    int64
 	lastSize     int64
+	lastBadMtime int64
+	lastBadSize  int64
 	raw          []byte
 	gz           []byte
 	sha12        string
 }
+
+var scriptCloseTagRe = regexp.MustCompile(`(?i)</script`)
 
 func NewPrivacyGuardCache(allowedHosts, blockedHosts []string, overridePath string) *PrivacyGuardCache {
 	ab, _ := json.Marshal(allowedHosts)
@@ -235,35 +244,88 @@ func (c *PrivacyGuardCache) Get() ([]byte, []byte, string) {
 	defer c.mu.Unlock()
 
 	if c.overridePath != "" {
-		if st, err := os.Stat(c.overridePath); err == nil && !st.IsDir() {
+		st, err := os.Stat(c.overridePath)
+		if err == nil && !st.IsDir() {
 			mt := st.ModTime().UnixNano()
 			sz := st.Size()
-			if c.raw != nil && mt == c.lastMtime && sz == c.lastSize {
+			if c.raw != nil && ((mt == c.lastMtime && sz == c.lastSize) || (mt == c.lastBadMtime && sz == c.lastBadSize)) {
 				return c.raw, c.gz, c.sha12
 			}
-			if b, err := os.ReadFile(c.overridePath); err == nil {
-				c.compile(b)
+			b, rerr := os.ReadFile(c.overridePath)
+			if rerr != nil {
+				c.lastBadMtime = mt
+				c.lastBadSize = sz
+				slog.Warn("failed to read privacy_guard.js override; keeping last valid bundle", "path", c.overridePath, "error", rerr)
+			} else if raw, gz, sha12, cerr := c.compileChecked(b); cerr != nil {
+				c.lastBadMtime = mt
+				c.lastBadSize = sz
+				slog.Warn("invalid privacy_guard.js override; keeping last valid bundle", "path", c.overridePath, "error", cerr)
+			} else {
+				c.raw = raw
+				c.gz = gz
+				c.sha12 = sha12
 				c.lastMtime = mt
 				c.lastSize = sz
+				c.lastBadMtime = 0
+				c.lastBadSize = 0
 				return c.raw, c.gz, c.sha12
 			}
+		} else if err != nil && !os.IsNotExist(err) {
+			slog.Warn("failed to stat privacy_guard.js override; keeping last valid bundle", "path", c.overridePath, "error", err)
 		}
 	}
 
 	if c.raw != nil {
 		return c.raw, c.gz, c.sha12
 	}
+	if raw, gz, sha12, err := c.compileChecked(embeddedPrivacyGuardJS); err == nil {
+		c.raw = raw
+		c.gz = gz
+		c.sha12 = sha12
+		return c.raw, c.gz, c.sha12
+	}
 	c.compile(embeddedPrivacyGuardJS)
 	return c.raw, c.gz, c.sha12
+}
+
+func (c *PrivacyGuardCache) compileChecked(tpl []byte) ([]byte, []byte, string, error) {
+	if len(bytes.TrimSpace(tpl)) == 0 {
+		return nil, nil, "", errors.New("privacy_guard.js template is empty")
+	}
+	if !utf8.Valid(tpl) {
+		return nil, nil, "", errors.New("privacy_guard.js template is not valid UTF-8")
+	}
+	s := string(tpl)
+	if !strings.Contains(s, "__AGY_ALLOWED_HOSTS__") || !strings.Contains(s, "__AGY_BLOCKED_HOSTS__") {
+		return nil, nil, "", errors.New("privacy_guard.js missing required host placeholders")
+	}
+	s = strings.ReplaceAll(s, "__AGY_ALLOWED_HOSTS__", c.allowedJSON)
+	s = strings.ReplaceAll(s, "__AGY_BLOCKED_HOSTS__", c.blockedJSON)
+	if strings.Contains(s, "__AGY_ALLOWED_HOSTS__") || strings.Contains(s, "__AGY_BLOCKED_HOSTS__") {
+		return nil, nil, "", errors.New("privacy_guard.js placeholder replacement incomplete")
+	}
+	// Strictly validate JS syntax via minifier; never silently accept broken override files.
+	minJS, err := getMinifier().Bytes("text/javascript", []byte(s))
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("privacy_guard.js JS syntax/minify error: %w", err)
+	}
+	if len(minJS) == 0 {
+		return nil, nil, "", errors.New("minified privacy_guard.js is empty")
+	}
+	// Safety: prevent accidental </script closure after minification (minifier unescapes \/ inside strings).
+	minJS = scriptCloseTagRe.ReplaceAll(minJS, []byte(`<\/script`))
+	if scriptCloseTagRe.Match(minJS) {
+		return nil, nil, "", errors.New("minified privacy_guard.js contains forbidden </script sequence")
+	}
+	return minJS, GzipBest(minJS), shaHex(minJS, 12), nil
 }
 
 func (c *PrivacyGuardCache) compile(tpl []byte) {
 	s := string(tpl)
 	s = strings.ReplaceAll(s, "__AGY_ALLOWED_HOSTS__", c.allowedJSON)
 	s = strings.ReplaceAll(s, "__AGY_BLOCKED_HOSTS__", c.blockedJSON)
-	// Safety: prevent accidental </script closure if ever embedded inline.
-	s = strings.ReplaceAll(s, "</script", `<\/script`)
 	minJS := MinifyJS([]byte(s))
+	minJS = scriptCloseTagRe.ReplaceAll(minJS, []byte(`<\/script`))
 	c.raw = minJS
 	c.gz = GzipBest(minJS)
 	c.sha12 = shaHex(minJS, 12)

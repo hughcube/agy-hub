@@ -117,7 +117,7 @@ agy-hub status
 
 1. 编辑 `~/.config/agy/hub/config.json`：
    - 设置 `"launch_mode": "tunnel"` 与 `"public_url": "https://agy.example.com/"`。
-   - 在 `"ssh"` 段开启 `"enabled": true`，填写网关 `host`、`port`、`user`、`remote_port` 以及服务器固定 `host_key`。
+   - 在 `"ssh"` 段填写网关 `host`、`port`、`user`、`remote_port`、`key_path`（如 `"tunnel.key"` 或自定义 `"~/.ssh/agy_tunnel"`）以及服务器固定 `host_key`（`"launch_mode": "tunnel"` 自动开启隧道，无需再重复写 `"enabled": true`；若需显式临时关闭可写 `"enabled": false`）。
 2. 执行 `agy-hub pubkey` 获取专用 ED25519 公钥，部署至网关受限 `tunnel` 账号的 `authorized_keys`（网关配置模板见 [`deploy/sshd-tunnel.conf.example`](deploy/sshd-tunnel.conf.example)、[`deploy/nginx.conf.example`](deploy/nginx.conf.example) 与 [`deploy/Caddyfile.example`](deploy/Caddyfile.example)）。
 3. 校验并重启：
 
@@ -130,31 +130,36 @@ agy-hub restart
 
 ## 目录结构与路径覆盖规则
 
-默认根目录位于 `~/.config/agy/hub/`：
+`config.json` 采用**稀疏覆盖（Sparse Override）**设计：所有留空的可选字段均可省略（`agy-hub init` 会生成不含空占位符、保留各核心模块默认旋钮并显式标出 `ssh.key_path` 的规整配置；运行 `agy-hub config` 可查看合并默认值后的完整生效配置与全部解析路径）。
+
+纯配置/凭据目录与可变运行态目录默认分离，方便换机同步与 dotfiles 管理：
 
 ```text
-~/.config/agy/hub/
-├── config.json          # 主配置文件（--config / AGY_HUB_CONFIG）
-├── tunnel.key           # 专用 ED25519 私钥（0600 / Windows 严格 DACL）
-├── tunnel.pub           # 公钥（`agy-hub pubkey`）
-├── known_hosts          # 固定 SSH 网关主机指纹
+~/.config/agy/hub/               # 纯配置与凭据（适合备份与跨机同步）
+├── config.json                  # 精简主配置文件（--config / AGY_HUB_CONFIG）
+├── tunnel.key                   # 可选专用 ED25519 私钥（0600 / Windows 严格 DACL）
+└── tunnel.pub                   # 公钥（`agy-hub pubkey`）
+
+~/.cache/agy/hub/                # 运行态、日志与缓存（自动管理，无需备份）
 ├── logs/
-│   ├── agy-hub.log      # 脱敏轮转主日志（--log-file / AGY_HUB_LOG_FILE）
-│   └── agy-hub.err.log  # 守护进程启动阶段 stderr 日志
+│   ├── agy-hub.log              # 脱敏轮转主日志（--log-file / AGY_HUB_LOG_FILE）
+│   └── agy-hub.err.log          # 守护进程启动阶段 stderr 日志
 ├── run/
-│   ├── agy-hub.pid      # PID + 进程创建时间防复用指纹
-│   ├── agy-hub.lock     # 操作系统级单实例互斥锁
-│   ├── state.json       # 运行态摘要（绝不写入任何令牌）
-│   └── takeover_events/ # 供外部 CLI 包装器消费的一次性接管回执
+│   ├── agy-hub.pid              # PID + 进程创建时间防复用指纹
+│   ├── agy-hub.lock             # 操作系统级单实例互斥锁
+│   ├── state.json               # 运行态摘要（绝不写入任何令牌）
+│   ├── known_hosts              # 由 ssh.host_key 自动派生（可通过 ssh.known_hosts_path 覆盖）
+│   └── takeover_events/         # 供外部 CLI 包装器消费的一次性接管回执
 └── cache/
-    └── assets/          # 补丁后的上游静态资源与外链代理磁盘缓存
+    └── assets/                  # 补丁后的上游静态资源与外链代理磁盘缓存
 ```
 
 - **覆盖优先级**：**命令行参数 > `AGY_HUB_*` 环境变量 > `config.json` > 默认推导路径**。
-- **多实例配置隔离**：使用非默认 `--config /path/to/custom.json` 时，运行态/日志/缓存目录自动按配置文件路径哈希隔离至 `~/.config/agy/hub/profiles/<hash>/`（除非显式覆盖）。
+- **单目录便携模式**：传入 `--home /custom/dir`（或设置 `AGY_HUB_HOME`）时，配置与 `run/`、`logs/`、`cache/` 会全部集中在 `/custom/dir` 内。
+- **多实例配置隔离**：使用非默认 `--config /path/to/custom.json` 时，运行态/日志/缓存目录自动按配置文件路径哈希隔离至 `~/.cache/agy/hub/profiles/<hash>/`（除非显式覆盖）。
 - **相对路径语义**：`config.json` 内填写的相对路径相对于配置文件所在目录解析；命令行或环境变量传入的相对路径相对于当前工作目录解析。
 
-完整配置模板见 [`config.example.json`](config.example.json)。
+精简隧道配置示例见 [`config.example.json`](config.example.json)；执行 `agy-hub config` 可查看全部默认字段与最终解析路径。
 
 ---
 

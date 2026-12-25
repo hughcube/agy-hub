@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -107,5 +108,111 @@ func TestProberInterruptible(t *testing.T) {
 	}
 	if time.Since(t0) > 2*time.Second {
 		t.Fatal("prober did not abort promptly on context cancel")
+	}
+}
+
+func TestProberResetsStateAndSetsStoppedOnCancel(t *testing.T) {
+	failMode := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failMode {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	cfg := config.NetworkProbeConfig{
+		Enabled:              true,
+		URL:                  srv.URL,
+		Method:               "HEAD",
+		TimeoutSecs:          2.0,
+		ConsecutiveSuccesses: 1,
+		SuccessIntervalSecs:  0.01,
+		FailIntervalSecs:     0.01,
+	}
+	p := NewProber(cfg)
+	if !p.WaitUntilStable(context.Background(), map[string]string{}, nil) {
+		t.Fatal("first run expected success")
+	}
+	s1 := p.Snapshot()
+	if s1.StartedAt == nil || s1.ReadyAt == nil || s1.Attempts != 1 || s1.Streak != 1 {
+		t.Fatalf("unexpected first snapshot: %+v", s1)
+	}
+
+	// Second run starts by resetting all fields; when canceled while waiting, State becomes "stopped".
+	failMode = true
+	p.cfg.ConsecutiveSuccesses = 2
+	p.cfg.FailIntervalSecs = 10.0
+
+	var firstUpdate Status
+	seenFirst := false
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ok := p.WaitUntilStable(ctx, map[string]string{}, func(st Status) {
+		if !seenFirst {
+			firstUpdate = st
+			seenFirst = true
+			return
+		}
+		if st.Attempts == 1 && st.LastError != "" {
+			cancel()
+		}
+	})
+	if ok {
+		t.Fatal("expected second run to return false on cancel")
+	}
+	if firstUpdate.Attempts != 0 || firstUpdate.Streak != 0 || firstUpdate.LastStatus != nil ||
+		firstUpdate.LastLatencyMs != nil || firstUpdate.LastCheckedAt != nil ||
+		firstUpdate.ReadyAt != nil || firstUpdate.StartedAt == nil ||
+		firstUpdate.ElapsedSecs != 0 || firstUpdate.LastError != "" {
+		t.Fatalf("expected full reset on initial WaitUntilStable update, got %+v", firstUpdate)
+	}
+	s2 := p.Snapshot()
+	if s2.State != "stopped" {
+		t.Fatalf("expected State='stopped' after context cancel, got %q", s2.State)
+	}
+}
+
+func TestProberBusyLoopGuardOnZeroFailInterval(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer srv.Close()
+
+	cfg := config.NetworkProbeConfig{
+		Enabled:              true,
+		URL:                  srv.URL,
+		Method:               "HEAD",
+		TimeoutSecs:          1.0,
+		ConsecutiveSuccesses: 1,
+		FailIntervalSecs:     0,
+		MaxWaitSecs:          0.35,
+		OnTimeout:            "abort",
+	}
+	t0 := time.Now()
+	ok := NewProber(cfg).WaitUntilStable(context.Background(), map[string]string{}, nil)
+	if ok {
+		t.Fatal("expected timeout abort")
+	}
+	// With 500ms guard on failInt <= 0, 1 failure sleeps >= 450ms (1 call, not hundreds).
+	if time.Since(t0) < 400*time.Millisecond || calls > 2 {
+		t.Fatalf("busy loop guard failed: calls=%d elapsed=%v", calls, time.Since(t0))
+	}
+}
+
+func TestBuildExternalHTTPClientRejectsSOCKS4ClearError(t *testing.T) {
+	for _, scheme := range []string{"socks4://127.0.0.1:1080", "socks4a://127.0.0.1:1080"} {
+		_, _, err := BuildExternalHTTPClient("https://example.com/", map[string]string{"all_proxy": scheme}, time.Second, false)
+		if err == nil {
+			t.Fatalf("expected error for %s", scheme)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "HTTP/HTTPS/SOCKS5/SOCKS5H") || !strings.Contains(msg, "SOCKS4") {
+			t.Fatalf("expected clear error message for %s, got: %s", scheme, msg)
+		}
 	}
 }

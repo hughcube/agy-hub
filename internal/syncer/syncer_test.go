@@ -4,12 +4,15 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -98,5 +101,236 @@ func TestSummarySyncPrewarmsAndDetectsStale(t *testing.T) {
 	// Verify Proto3 zero-step handling
 	if sc := ParseSummaryStepCount(map[string]any{}); sc == nil || *sc != 0 {
 		t.Fatalf("expected omitted Proto3 stepCount to parse as 0, got %v", sc)
+	}
+}
+
+func TestSQLiteURIBusyTimeoutPragma(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "test.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);`); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	for _, imm := range []bool{false, true} {
+		uri := sqliteURI(dbPath, imm)
+		if !strings.Contains(uri, "_pragma=busy_timeout(1000)") {
+			t.Fatalf("expected _pragma=busy_timeout(1000) in uri %q", uri)
+		}
+		ro, err := sql.Open("sqlite", uri)
+		if err != nil {
+			t.Fatalf("open uri %q failed: %v", uri, err)
+		}
+		var timeoutMS int
+		if err := ro.QueryRow("PRAGMA busy_timeout").Scan(&timeoutMS); err != nil {
+			_ = ro.Close()
+			t.Fatalf("PRAGMA busy_timeout failed (immutable=%v): %v", imm, err)
+		}
+		_ = ro.Close()
+		if timeoutMS != 1000 {
+			t.Fatalf("expected PRAGMA busy_timeout=1000 (immutable=%v), got %d", imm, timeoutMS)
+		}
+	}
+}
+
+func TestParseStepCountAnyAndQueryCandidatesMixedStepCounts(t *testing.T) {
+	if got := parseStepCountAny(nil); got != nil {
+		t.Fatalf("nil should return nil, got %v", *got)
+	}
+	if got := parseStepCountAny(true); got != nil {
+		t.Fatalf("bool should return nil, got %v", *got)
+	}
+	if got := parseStepCountAny(""); got != nil {
+		t.Fatalf("empty string should return nil, got %v", *got)
+	}
+	if got := parseStepCountAny("   "); got != nil {
+		t.Fatalf("whitespace string should return nil, got %v", *got)
+	}
+	if got := parseStepCountAny([]byte("")); got != nil {
+		t.Fatalf("empty bytes should return nil, got %v", *got)
+	}
+	if got := parseStepCountAny(float64(12.5)); got != nil {
+		t.Fatalf("non-integer float64 should return nil, got %v", *got)
+	}
+	if got := parseStepCountAny(math.NaN()); got != nil {
+		t.Fatalf("NaN should return nil, got %v", *got)
+	}
+	if got := parseStepCountAny(-1); got != nil {
+		t.Fatalf("negative int should return nil, got %v", *got)
+	}
+	for _, tc := range []struct {
+		in   any
+		want int
+	}{
+		{int(0), 0},
+		{int64(9), 9},
+		{float64(14), 14},
+		{json.Number("21"), 21},
+		{" 12 ", 12},
+		{[]byte(" 33 "), 33},
+	} {
+		got := parseStepCountAny(tc.in)
+		if got == nil || *got != tc.want {
+			t.Fatalf("parseStepCountAny(%T %v) = %v, want %d", tc.in, tc.in, got, tc.want)
+		}
+	}
+
+	// End-to-end queryCandidates with mixed TEXT/empty/NULL/INTEGER step_count values
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "conversation_summaries.db")
+	convsDir := filepath.Join(tmp, "conversations")
+	_ = os.MkdirAll(convsDir, 0o700)
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`CREATE TABLE conversation_summaries (conversation_id TEXT, project_id TEXT, last_modified_time TEXT, step_count BLOB)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	rows := []struct {
+		cid  string
+		ts   string
+		step any
+	}{
+		{"cid-empty", now.Add(-1 * time.Minute).Format(time.RFC3339), ""},
+		{"cid-str", now.Add(-2 * time.Minute).Format(time.RFC3339), "12"},
+		{"cid-null", now.Add(-3 * time.Minute).Format(time.RFC3339), nil},
+		{"cid-int", now.Add(-4 * time.Minute).Format(time.RFC3339), 7},
+	}
+	for _, r := range rows {
+		if _, err := db.Exec(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)`, r.cid, "proj-mix", r.ts, r.step); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(convsDir, r.cid+".db"), []byte("sqlite-placeholder"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = db.Close()
+
+	cfg := config.Default()
+	paths := &config.ResolvedPaths{SummaryDBFile: dbPath, ConversationsDir: convsDir}
+	sup := NewSupervisor(cfg, paths, &stubAuth{sess: "s"}, nil, nil)
+	cands, _, err := sup.queryCandidates()
+	if err != nil {
+		t.Fatalf("queryCandidates failed: %v", err)
+	}
+	if len(cands) != 4 {
+		t.Fatalf("expected all 4 rows preserved, got %d (%+v)", len(cands), cands)
+	}
+	if sup.lastDBSteps["cid-empty"].steps != nil {
+		t.Fatalf("expected cid-empty step nil, got %v", *sup.lastDBSteps["cid-empty"].steps)
+	}
+	if sup.lastDBSteps["cid-str"].steps == nil || *sup.lastDBSteps["cid-str"].steps != 12 {
+		t.Fatalf("expected cid-str step 12, got %v", sup.lastDBSteps["cid-str"].steps)
+	}
+	if sup.lastDBSteps["cid-null"].steps != nil {
+		t.Fatalf("expected cid-null step nil, got %v", *sup.lastDBSteps["cid-null"].steps)
+	}
+	if sup.lastDBSteps["cid-int"].steps == nil || *sup.lastDBSteps["cid-int"].steps != 7 {
+		t.Fatalf("expected cid-int step 7, got %v", sup.lastDBSteps["cid-int"].steps)
+	}
+}
+
+func TestRPCPostErrorsAndSyncOnceErrorGranularity(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "conversation_summaries.db")
+	convsDir := filepath.Join(tmp, "conversations")
+	_ = os.MkdirAll(convsDir, 0o700)
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = db.Exec(`CREATE TABLE conversation_summaries (conversation_id TEXT, project_id TEXT, last_modified_time TEXT, step_count INTEGER)`)
+	cid := "11111111-2222-3333-4444-555555555555"
+	_, _ = db.Exec(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)`, cid, "proj-a", time.Now().UTC().Format(time.RFC3339), 3)
+	_ = db.Close()
+	_ = os.WriteFile(filepath.Join(convsDir, cid+".db"), []byte("placeholder"), 0o600)
+
+	mode := "bad_json"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch mode {
+		case "bad_json":
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte("not valid json"))
+		case "whitespace":
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte("   \n\t "))
+		case "http_502":
+			w.WriteHeader(502)
+			_, _ = w.Write([]byte("bad gateway"))
+		}
+	}))
+	defer srv.Close()
+
+	u, _ := url.Parse(srv.URL)
+	port, _ := strconv.Atoi(u.Port())
+	cfg := config.Default()
+	cfg.HubHost = "127.0.0.1"
+	cfg.HubPort = port
+	paths := &config.ResolvedPaths{SummaryDBFile: dbPath, ConversationsDir: convsDir}
+	sup := NewSupervisor(cfg, paths, &stubAuth{sess: "s1"}, nil, nil)
+
+	// Direct rpcPost check on non-JSON body
+	_, code, err := sup.rpcPost(context.Background(), "GetAllCascadeTrajectories", map[string]any{}, "s1", 2*time.Second)
+	if err == nil || !errors.Is(err, errJSONDecode) || code != 200 {
+		t.Fatalf("expected errJSONDecode with status 200, got code=%d err=%v", code, err)
+	}
+
+	// syncOnceLocked records json_decode_error
+	sup.SyncOnce(context.Background(), true)
+	if snap := sup.StatusSnapshot(); snap.SyncLastError != "json_decode_error" {
+		t.Fatalf("expected SyncLastError=json_decode_error, got %q", snap.SyncLastError)
+	}
+
+	// syncOnceLocked records http_502
+	mode = "http_502"
+	sup.SyncOnce(context.Background(), true)
+	if snap := sup.StatusSnapshot(); snap.SyncLastError != "http_502" {
+		t.Fatalf("expected SyncLastError=http_502, got %q", snap.SyncLastError)
+	}
+
+	// Whitespace-only body succeeds with empty map
+	mode = "whitespace"
+	out, code, err := sup.rpcPost(context.Background(), "GetAllCascadeTrajectories", map[string]any{}, "s1", 2*time.Second)
+	if err != nil || code != 200 || len(out) != 0 {
+		t.Fatalf("expected empty map and nil error for whitespace body, got out=%v code=%d err=%v", out, code, err)
+	}
+}
+
+func TestParseSQLiteUTCFormats(t *testing.T) {
+	cases := []struct {
+		raw    string
+		wantOK bool
+		want   time.Time
+	}{
+		{"2026-01-02T15:04:05Z", true, time.Date(2026, 1, 2, 15, 4, 5, 0, time.UTC)},
+		{"2026-01-02T15:04:05 +08:00", true, time.Date(2026, 1, 2, 7, 4, 5, 0, time.UTC)},
+		{"2026-01-02 15:04:05 +08:00", true, time.Date(2026, 1, 2, 7, 4, 5, 0, time.UTC)},
+		{"2026-01-02T15:04:05 +0800", true, time.Date(2026, 1, 2, 7, 4, 5, 0, time.UTC)},
+		{"2026-01-02T15:04:05.123456789012Z", true, time.Date(2026, 1, 2, 15, 4, 5, 123456789, time.UTC)},
+		{"2026-01-02T15:04:05.123456789012 +08:00", true, time.Date(2026, 1, 2, 7, 4, 5, 123456789, time.UTC)},
+		{"2026-01-02 15:04:05.123456 -0700 MST", true, time.Date(2026, 1, 2, 22, 4, 5, 123456000, time.UTC)},
+		{"2026-01-02 15:04:05", true, time.Date(2026, 1, 2, 15, 4, 5, 0, time.UTC)},
+		{"1767366245", true, time.Unix(1767366245, 0).UTC()},
+		{"0001-01-01T00:00:00Z", false, time.Time{}},
+		{"", false, time.Time{}},
+	}
+	for _, tc := range cases {
+		got, ok := parseSQLiteUTC(tc.raw)
+		if ok != tc.wantOK {
+			t.Fatalf("parseSQLiteUTC(%q) ok=%v, want %v", tc.raw, ok, tc.wantOK)
+		}
+		if ok && !got.Equal(tc.want) {
+			t.Fatalf("parseSQLiteUTC(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
 	}
 }

@@ -146,6 +146,9 @@ func RequestHasBody(r *http.Request) bool {
 
 // ReadBoundedGzipBody reads wire bytes up to maxWire and decompresses up to maxRaw (Gzip Bomb safe).
 func ReadBoundedGzipBody(body io.Reader, maxWire, maxRaw int64) ([]byte, error) {
+	if lr, ok := body.(interface{ Len() int }); ok && int64(lr.Len()) > maxWire {
+		return nil, errWireTooLarge
+	}
 	wire, err := io.ReadAll(io.LimitReader(body, maxWire+1))
 	if err != nil {
 		return nil, errInvalidGzip
@@ -175,6 +178,9 @@ func ReadBoundedGzipBody(body io.Reader, maxWire, maxRaw int64) ([]byte, error) 
 // ReadBoundedBody reads a plain or agy-gzip request body with strict limits.
 func ReadBoundedBody(r *http.Request, maxWire, maxRaw int64) ([]byte, int, string) {
 	if IsAgyGzipRequest(r.Header) && RequestHasBody(r) {
+		if r.ContentLength > maxWire {
+			return nil, http.StatusRequestEntityTooLarge, "payload_too_large"
+		}
 		raw, err := ReadBoundedGzipBody(r.Body, maxWire, maxRaw)
 		if err != nil {
 			switch err {
@@ -190,6 +196,9 @@ func ReadBoundedBody(r *http.Request, maxWire, maxRaw int64) ([]byte, int, strin
 	}
 	if !RequestHasBody(r) {
 		return nil, 0, ""
+	}
+	if r.ContentLength > maxRaw {
+		return nil, http.StatusRequestEntityTooLarge, "payload_too_large"
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxRaw+1))
 	if err != nil {
