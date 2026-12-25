@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -17,9 +19,22 @@ import (
 	"github.com/hughcube/agy-hub/internal/config"
 	"github.com/hughcube/agy-hub/internal/keys"
 	"github.com/hughcube/agy-hub/internal/probe"
+	"github.com/hughcube/agy-hub/internal/procutil"
+	"github.com/hughcube/agy-hub/internal/ptyproc"
 	"github.com/hughcube/agy-hub/internal/service"
+	"github.com/hughcube/agy-hub/internal/tunnel"
 	"github.com/hughcube/agy-hub/internal/updater"
 )
+
+// ExitCodeError carries an explicit process exit code (e.g. 2 for config errors, 130 for Ctrl+C).
+type ExitCodeError struct {
+	Code    int
+	Message string
+}
+
+func (e *ExitCodeError) Error() string {
+	return e.Message
+}
 
 // BuildInfo is populated at build time via -ldflags.
 type BuildInfo struct {
@@ -32,12 +47,58 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 	var ov config.Overrides
 	var debugFlag bool
 
-	loadCfg := func(validate bool) (*config.Config, *config.ResolvedPaths, error) {
+	loadCfgEx := func(validate, allowMissingExplicit bool) (*config.Config, *config.ResolvedPaths, error) {
 		curOv := ov
 		if debugFlag && curOv.LogLevel == "" {
 			curOv.LogLevel = "debug"
 		}
-		return config.Load(curOv, validate)
+		explicit := !allowMissingExplicit && (strings.TrimSpace(curOv.ConfigFile) != "" || strings.TrimSpace(os.Getenv("AGY_HUB_CONFIG")) != "")
+		return config.LoadStrict(curOv.ConfigFile, explicit, curOv, validate)
+	}
+	loadCfg := func(validate bool) (*config.Config, *config.ResolvedPaths, error) {
+		return loadCfgEx(validate, false)
+	}
+
+	loadCfgOrFallback := func() (*config.Config, *config.ResolvedPaths, string) {
+		cfg, paths, cfgErr := loadCfgEx(false, true)
+		if cfgErr == nil {
+			return cfg, paths, ""
+		}
+		// Degrade gracefully when config.json is malformed so stop/status/log/unregister still work.
+		fallbackCfg := config.Default()
+		homeDir := config.DefaultHomeDir()
+		if v := strings.TrimSpace(os.Getenv("AGY_HUB_HOME")); v != "" {
+			homeDir = config.ExpandPath(v, "")
+		}
+		if ov.HomeDir != "" {
+			homeDir = config.ExpandPath(ov.HomeDir, "")
+		}
+		cfgFile := filepath.Join(homeDir, "config.json")
+		if v := strings.TrimSpace(os.Getenv("AGY_HUB_CONFIG")); v != "" {
+			cfgFile = config.ExpandPath(v, "")
+		}
+		if ov.ConfigFile != "" {
+			cfgFile = config.ExpandPath(ov.ConfigFile, "")
+		}
+		if v := strings.TrimSpace(os.Getenv("AGY_HUB_RUN_DIR")); v != "" {
+			fallbackCfg.Paths.RunDir = config.ExpandPath(v, "")
+		}
+		if v := strings.TrimSpace(os.Getenv("AGY_HUB_CACHE_DIR")); v != "" {
+			fallbackCfg.Paths.CacheDir = config.ExpandPath(v, "")
+		}
+		if v := strings.TrimSpace(os.Getenv("AGY_HUB_LOG_FILE")); v != "" {
+			fallbackCfg.Paths.LogFile = config.ExpandPath(v, "")
+		}
+		if ov.RunDir != "" {
+			fallbackCfg.Paths.RunDir = config.ExpandPath(ov.RunDir, "")
+		}
+		if ov.CacheDir != "" {
+			fallbackCfg.Paths.CacheDir = config.ExpandPath(ov.CacheDir, "")
+		}
+		if ov.LogFile != "" {
+			fallbackCfg.Paths.LogFile = config.ExpandPath(ov.LogFile, "")
+		}
+		return fallbackCfg, config.ResolvePaths(fallbackCfg, homeDir, cfgFile, ov), cfgErr.Error()
 	}
 
 	buildRunArgs := func(paths *config.ResolvedPaths, launchMode, sshBackend string, noProbe bool, hubPort, proxyPort int, proxyHost string) []string {
@@ -113,7 +174,7 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 		Use:   "init",
 		Short: "Initialize config.json, dedicated ED25519 tunnel keypair, and known_hosts",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, paths, err := loadCfg(false)
+			cfg, paths, err := loadCfgEx(false, true)
 			if err != nil {
 				return err
 			}
@@ -122,7 +183,7 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 				return err
 			}
 			if created {
-				fmt.Printf("Created default config: %s\n", paths.ConfigFile)
+				fmt.Printf("Created starter config: %s\n", paths.ConfigFile)
 			} else {
 				fmt.Printf("Using existing config:  %s\n", paths.ConfigFile)
 			}
@@ -135,6 +196,7 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 			} else {
 				fmt.Printf("Reused ED25519 key:     %s\n", paths.SSHKeyPath)
 			}
+			fmt.Printf("Runtime/cache dir:      %s\n", filepath.Dir(paths.RunDir))
 			fmt.Printf("Public key (%s):\n%s\n", paths.SSHPubPath, pub)
 			return nil
 		},
@@ -187,13 +249,52 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 	// ---- validate ----
 	cmdValidate := &cobra.Command{
 		Use:   "validate",
-		Short: "Validate configuration file and resolved paths",
+		Short: "Validate configuration file, executables, SSH backend, and resolved paths",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, paths, err := loadCfg(true)
 			if err != nil {
 				return err
 			}
-			fmt.Printf("Config valid: %s (mode=%s, profile=%s, log=%s)\n", paths.ConfigFile, cfg.LaunchMode, paths.ProfileID, paths.LogFile)
+			exe, err := ptyproc.ResolveAgyExecutable(cfg.AgyBin, paths.ConfigDir)
+			if err != nil {
+				return err
+			}
+			cliArgs := cfg.Hub.BuildCLIArgs(exe, cfg.HubPort, paths.ConfigDir)
+			envDiff := config.RedactEnvMap(cfg.Hub.Env)
+			envDiffBytes, _ := json.Marshal(envDiff)
+
+			fmt.Printf("Config valid:  %s\n", paths.ConfigFile)
+			fmt.Printf("Profile:       %s (mode=%s, log=%s)\n", paths.ProfileID, cfg.LaunchMode, paths.LogFile)
+			fmt.Printf("Hub Command:   %s\n", strings.Join(config.RedactCLIArgs(cliArgs), " "))
+			fmt.Printf("Hub Env Diff:  %s\n", string(envDiffBytes))
+			fmt.Printf("Net Probe:     enabled=%v, url=%s, method=%s, required=%d, timeout=%.1fs\n",
+				cfg.NetworkProbe.Enabled,
+				config.RedactSecrets(cfg.NetworkProbe.URL),
+				cfg.NetworkProbe.Method,
+				cfg.NetworkProbe.ConsecutiveSuccesses,
+				cfg.NetworkProbe.TimeoutSecs,
+			)
+			if cfg.TunnelEnabled() {
+				backend, err := tunnel.SelectBackend(cfg.SSH.Backend, cfg.SSH.Executable)
+				if err != nil {
+					return err
+				}
+				if err := keys.CheckPrivateKeySafe(paths.SSHKeyPath); err != nil {
+					return fmt.Errorf("SSH private key check failed (%s): %w (run `agy-hub init` first)", paths.SSHKeyPath, err)
+				}
+				keyOrigin := "default"
+				if paths.SSHKeyExplicit {
+					keyOrigin = "explicit"
+				}
+				khOrigin := "auto"
+				if paths.SSHKnownHostsExplicit {
+					khOrigin = "explicit"
+				}
+				fmt.Printf("SSH Tunnel:    backend=%s, target=%s@%s:%d, remote_port=%d\n",
+					backend, cfg.SSH.User, cfg.SSH.Host, cfg.SSH.Port, cfg.SSH.RemotePort)
+				fmt.Printf("SSH Key:       %s (%s)\n", paths.SSHKeyPath, keyOrigin)
+				fmt.Printf("Known Hosts:   %s (%s)\n", paths.SSHKnownHostsPath, khOrigin)
+			}
 			return nil
 		},
 	}
@@ -204,29 +305,50 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 		Use:   "probe",
 		Short: "Run network stability pre-flight probe",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, _, err := loadCfg(true)
+			cfg, _, err := loadCfg(false)
 			if err != nil {
 				return err
 			}
+			if err := config.ValidateProbeConfig(cfg.NetworkProbe, true); err != nil {
+				return err
+			}
+			probeCfg := cfg.NetworkProbe
+			probeCfg.Enabled = true
 			envMap := config.EnvSliceToMap(cfg.Hub.BuildEnv(nil))
+
+			ctx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stopSig()
+
 			if probeOnce {
-				ok, code, lat, errMsg := probe.Once(context.Background(), cfg.NetworkProbe.URL, cfg.NetworkProbe.Method, time.Duration(cfg.NetworkProbe.TimeoutSecs*float64(time.Second)), envMap)
+				ok, code, lat, errMsg := probe.Once(ctx, probeCfg.URL, probeCfg.Method, time.Duration(probeCfg.TimeoutSecs*float64(time.Second)), envMap)
+				if ctx.Err() != nil {
+					return &ExitCodeError{Code: 130, Message: "probe interrupted"}
+				}
 				if ok {
-					fmt.Printf("OK (HTTP %d, %.0fms) -> %s\n", code, lat, config.RedactSecrets(cfg.NetworkProbe.URL))
+					fmt.Printf("OK (HTTP %d, %.0fms) -> %s\n", code, lat, config.RedactSecrets(probeCfg.URL))
 					return nil
 				}
 				return fmt.Errorf("probe failed: %s", errMsg)
 			}
-			p := probe.NewProber(cfg.NetworkProbe)
-			ok := p.WaitUntilStable(context.Background(), envMap, func(st probe.Status) {
+			p := probe.NewProber(probeCfg)
+			ok := p.WaitUntilStable(ctx, envMap, func(st probe.Status) {
 				if st.Attempts > 0 {
-					fmt.Printf("probe attempt=%d streak=%d/%d status=%v err=%s\n", st.Attempts, st.Streak, st.Required, st.LastStatus, st.LastError)
+					statusStr := "none"
+					if st.LastStatus != nil {
+						statusStr = fmt.Sprintf("%d", *st.LastStatus)
+					}
+					fmt.Printf("probe attempt=%d streak=%d/%d status=%s err=%s\n", st.Attempts, st.Streak, st.Required, statusStr, st.LastError)
 				}
 			})
+			if ctx.Err() != nil {
+				return &ExitCodeError{Code: 130, Message: "probe interrupted"}
+			}
+			snap := p.Snapshot()
+			b, _ := json.MarshalIndent(snap, "", "  ")
+			fmt.Println(string(b))
 			if !ok {
 				return fmt.Errorf("network probe did not reach stable state")
 			}
-			fmt.Println("Network stable.")
 			return nil
 		},
 	}
@@ -307,12 +429,12 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 		Short: "Gracefully stop the background daemon and its child tree",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			rep := NewReporter(stopQuiet, stopJSON)
-			_, paths, err := loadCfg(false)
-			if err != nil {
-				return err
-			}
+			_, paths, _ := loadCfgOrFallback()
 			res := service.StopDaemon(paths, 12*time.Second, rep.OnProgress)
 			rep.RenderStopSummary(res)
+			if !res.OK {
+				return &ExitCodeError{Code: 1}
+			}
 			return nil
 		},
 	}
@@ -351,11 +473,27 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 				}
 				if err := service.RequestSelfRestart(paths, req); err != nil {
 					rep.RenderFailure("failed to queue in-tree self-restart: "+err.Error(), paths)
-					os.Exit(1)
+					return &ExitCodeError{Code: 1}
 				}
-				rep.OnProgress(service.ProgressEvent{Stage: "self_restart_queued"})
+				pid, _ := service.GetRunningPID(paths)
+				st := service.ReadState(paths)
+				detail := map[string]any{
+					"daemon_pid": pid,
+					"log_file":   paths.LogFile,
+					"overrides":  req,
+				}
+				if st != nil {
+					detail["hub_pid"] = st.AgyPID
+					detail["ssh_pid"] = st.SSHPID
+				}
+				rep.OnProgress(service.ProgressEvent{Stage: "self_restart_queued", Data: detail})
 				if rsJSON {
-					b, _ := json.MarshalIndent(map[string]any{"ok": true, "action": "self_restart_queued"}, "", "  ")
+					b, _ := json.MarshalIndent(map[string]any{
+						"action": "restart",
+						"mode":   "self_handoff",
+						"ok":     true,
+						"detail": detail,
+					}, "", "  ")
 					fmt.Println(string(b))
 				} else if rsQuiet {
 					fmt.Println("agy-hub self-restart queued")
@@ -363,12 +501,18 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 				return nil
 			}
 			stopRes := service.StopDaemon(paths, 12*time.Second, rep.OnProgress)
-			rep.RenderStopSummary(stopRes)
+			if !rsJSON {
+				rep.RenderStopSummary(stopRes)
+			}
+			if !stopRes.OK {
+				rep.RenderRestartSummary(cfg, paths, stopRes, nil)
+				return &ExitCodeError{Code: 1}
+			}
 			rArgs := buildRunArgs(paths, rsMode, rsSSHBackend, rsNoProbe, rsHubPort, rsProxyPort, rsProxyHost)
 			startRes := service.StartDaemon(cfg, paths, rArgs, true, rep.OnProgress)
-			rep.RenderStartSummary(cfg, paths, startRes)
+			rep.RenderRestartSummary(cfg, paths, stopRes, startRes)
 			if !startRes.OK {
-				os.Exit(1)
+				return &ExitCodeError{Code: 1}
 			}
 			return nil
 		},
@@ -388,20 +532,38 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 		Use:   "status",
 		Short: "Show live status of daemon, Hub, proxy, SSH tunnel, syncer, and autostart",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, paths, err := loadCfg(false)
-			if err != nil {
-				return err
-			}
+			cfg, paths, configErrStr := loadCfgOrFallback()
+
 			pid, _ := service.GetRunningPID(paths)
-			running := pid > 0 && service.IsLockHeld(paths.LockFile)
+			lockHeld := service.IsLockHeld(paths.LockFile)
+			running := pid > 0 && lockHeld
 			st := service.ReadState(paths)
+			stateStale := st != nil && (!running || st.DaemonPID != pid)
+
+			agyPIDAlive := false
+			sshPIDAlive := false
+			if st != nil {
+				if st.AgyPID > 0 {
+					agyPIDAlive = procutil.PIDStillRunningForStop(st.AgyPID, st.AgyPIDCTime)
+				}
+				if st.SSHPID > 0 {
+					sshPIDAlive = procutil.PIDStillRunningForStop(st.SSHPID, st.SSHPIDCTime)
+				}
+			}
+
+			_, cfgStatErr := os.Stat(paths.ConfigFile)
+			configExists := cfgStatErr == nil
+			keyReady := keys.CheckPrivateKeySafe(paths.SSHKeyPath) == nil
 			autoEnabled, autoTarget := service.GetAutostartStatus(paths)
 			hubPortUp := service.IsPortOpen(cfg.HubHost, cfg.HubPort)
 			proxyPortUp := cfg.ProxyEnabled() && service.IsPortOpen(cfg.ProxyHost, cfg.ProxyPort)
+			recentLogs, recentErrLogs := service.ReadDiagnosticLogs(paths)
 
 			info := map[string]any{
 				"running":           running,
 				"daemon_pid":        pid,
+				"lock_held":         lockHeld,
+				"platform":          runtime.GOOS + "/" + runtime.GOARCH,
 				"profile":           paths.ProfileID,
 				"launch_mode":       cfg.LaunchMode,
 				"hub_port_open":     hubPortUp,
@@ -409,21 +571,36 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 				"autostart_enabled": autoEnabled,
 				"autostart_target":  autoTarget,
 				"config_file":       paths.ConfigFile,
+				"config_exists":     configExists,
+				"key_ready":         keyReady,
 				"log_file":          paths.LogFile,
 				"run_dir":           paths.RunDir,
 				"state":             st,
+				"state_stale":       stateStale,
+				"agy_pid_alive":     agyPIDAlive,
+				"ssh_pid_alive":     sshPIDAlive,
+				"recent_logs":       recentLogs,
+				"recent_err_logs":   recentErrLogs,
+			}
+			if configErrStr != "" {
+				info["config_error"] = configErrStr
 			}
 			if statusJSON {
 				b, _ := json.MarshalIndent(info, "", "  ")
 				fmt.Println(string(b))
 				return nil
 			}
+			if configErrStr != "" {
+				fmt.Printf("Config Warn: %s\n", configErrStr)
+			}
 			stateLabel := "stopped"
 			if running {
 				stateLabel = fmt.Sprintf("running (PID %d)", pid)
+			} else if lockHeld {
+				stateLabel = "stopped (WARN: instance lock still held)"
 			}
 			fmt.Printf("Daemon:    %s\n", stateLabel)
-			fmt.Printf("Mode:      %s (profile=%s)\n", cfg.LaunchMode, paths.ProfileID)
+			fmt.Printf("Mode:      %s (profile=%s, platform=%s/%s)\n", cfg.LaunchMode, paths.ProfileID, runtime.GOOS, runtime.GOARCH)
 			fmt.Printf("Hub:       http://%s/ (port_open=%v", config.FormatHostPort(cfg.HubHost, cfg.HubPort), hubPortUp)
 			if st != nil && running {
 				fmt.Printf(", pid=%d, state=%s, session_ready=%v", st.AgyPID, st.AgyState, st.SessionReady)
@@ -432,14 +609,25 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 				}
 			}
 			fmt.Println(")")
+			if stateStale && (agyPIDAlive || sshPIDAlive) {
+				fmt.Printf("Orphan Warn: stale state detected with live child process(es): agy_pid=%d(alive=%v), ssh_pid=%d(alive=%v)\n",
+					st.AgyPID, agyPIDAlive, st.SSHPID, sshPIDAlive)
+			}
 			if cfg.ProxyEnabled() {
 				fmt.Printf("Proxy:     http://%s/ (port_open=%v)\n", config.FormatHostPort(cfg.ProxyHost, cfg.ProxyPort), proxyPortUp)
 			}
 			if cfg.PublicURL != "" {
 				fmt.Printf("Public:    %s\n", config.RedactSecrets(cfg.PublicURL))
 			}
-			if cfg.TunnelEnabled() && st != nil && running {
-				fmt.Printf("Tunnel:    %s -> %s:%d (state=%s, reconnects=%d)\n", st.SSHBackend, cfg.SSH.Host, cfg.SSH.RemotePort, st.SSHState, st.SSHReconnects)
+			if cfg.TunnelEnabled() {
+				keyOrigin := "default"
+				if paths.SSHKeyExplicit {
+					keyOrigin = "explicit"
+				}
+				if st != nil && running {
+					fmt.Printf("Tunnel:    %s -> %s:%d (state=%s, reconnects=%d)\n", st.SSHBackend, cfg.SSH.Host, cfg.SSH.RemotePort, st.SSHState, st.SSHReconnects)
+				}
+				fmt.Printf("SSH Key:   %s (%s, ready=%v)\n", paths.SSHKeyPath, keyOrigin, keyReady)
 			}
 			if st != nil && running {
 				fmt.Printf("Sync:      loaded=%d, stale=%d, err=%q\n", st.SyncLoaded, st.SyncStaleCount, st.SyncLastError)
@@ -449,8 +637,14 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 				fmt.Printf(" (%s)", autoTarget)
 			}
 			fmt.Println()
-			fmt.Printf("Config:    %s\n", paths.ConfigFile)
+			fmt.Printf("Config:    %s (exists=%v, key_ready=%v)\n", paths.ConfigFile, configExists, keyReady)
 			fmt.Printf("Log:       %s\n", paths.LogFile)
+			if !running && len(recentErrLogs) > 0 {
+				fmt.Println("Recent Err:")
+				for _, ln := range recentErrLogs {
+					fmt.Printf("  %s\n", ln)
+				}
+			}
 			return nil
 		},
 	}
@@ -463,10 +657,7 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 		Use:   "log",
 		Short: "View or follow the agy-hub log file",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, paths, err := loadCfg(false)
-			if err != nil {
-				return err
-			}
+			_, paths, _ := loadCfgOrFallback()
 			return tailLogFile(paths.LogFile, logLines, logFollow)
 		},
 	}
@@ -507,10 +698,7 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 		Use:   "unregister",
 		Short: "Remove OS autostart registration",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, paths, err := loadCfg(false)
-			if err != nil {
-				return err
-			}
+			_, paths, _ := loadCfgOrFallback()
 			removed, err := service.UnregisterAutostart(paths)
 			if err != nil {
 				return err

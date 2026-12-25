@@ -1,5 +1,24 @@
 package procutil
 
+import (
+	"path"
+	"strings"
+)
+
+func normalizeExeName(exePath string) string {
+	s := strings.TrimSpace(strings.Trim(exePath, `"`))
+	s = strings.TrimSuffix(s, " (deleted)")
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, `\`, `/`)
+	base := path.Base(s)
+	if base == "." || base == "/" {
+		return ""
+	}
+	return strings.ToLower(base)
+}
+
 // ProcessIdentity captures immutable identity attributes of an OS process for PID-reuse-safe checks.
 type ProcessIdentity struct {
 	PID        int

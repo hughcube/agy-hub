@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -40,6 +41,10 @@ const (
 var (
 	safeCIDRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 	digitsRe  = regexp.MustCompile(`^\d+(?:\.\d+)?$`)
+	tzSpaceRe = regexp.MustCompile(`\s+([+-]\d{2}:?\d{2}|Z)$`)
+	fracRe    = regexp.MustCompile(`\.(\d+)`)
+
+	errJSONDecode = errors.New("json decode error")
 )
 
 // AuthProvider is the minimal interface from proxy.AuthStore.
@@ -161,7 +166,7 @@ func sqliteURI(path string, immutable bool) string {
 		slashed = "/" + slashed
 	}
 	u := url.URL{Scheme: "file", Path: slashed}
-	q := "mode=ro&_busy_timeout=1000"
+	q := "mode=ro&_pragma=busy_timeout(1000)"
 	if immutable {
 		q += "&immutable=1"
 	}
@@ -218,7 +223,7 @@ func ReadConvDBStepCount(dbPath string) *int {
 	return n
 }
 
-func parseStepCount(v any) *int {
+func parseStepCountAny(v any) *int {
 	if v == nil {
 		return nil
 	}
@@ -236,7 +241,7 @@ func parseStepCount(v any) *int {
 			return &r
 		}
 	case float64:
-		if x >= 0 && x == float64(int64(x)) {
+		if !math.IsNaN(x) && !math.IsInf(x, 0) && x >= 0 && x <= float64(math.MaxInt64) && x == float64(int64(x)) {
 			r := int(x)
 			return &r
 		}
@@ -252,8 +257,19 @@ func parseStepCount(v any) *int {
 				return &i
 			}
 		}
+	case []byte:
+		s := strings.TrimSpace(string(x))
+		if s != "" {
+			if i, err := strconv.Atoi(s); err == nil && i >= 0 {
+				return &i
+			}
+		}
 	}
 	return nil
+}
+
+func parseStepCount(v any) *int {
+	return parseStepCountAny(v)
 }
 
 // ParseSummaryStepCount handles Proto3 JSON omission of 0-valued stepCount.
@@ -294,14 +310,27 @@ func parseSQLiteUTC(raw string) (time.Time, bool) {
 			return time.Unix(sec, nsec).UTC(), true
 		}
 	}
+	s = tzSpaceRe.ReplaceAllString(s, "$1")
+	s = fracRe.ReplaceAllStringFunc(s, func(m string) string {
+		if len(m) > 10 {
+			return m[:10]
+		}
+		return m
+	})
 	layouts := []string{
 		time.RFC3339Nano,
 		time.RFC3339,
+		"2006-01-02T15:04:05.999999999-0700",
+		"2006-01-02T15:04:05-0700",
 		"2006-01-02 15:04:05.999999999Z07:00",
+		"2006-01-02 15:04:05.999999999-07:00",
+		"2006-01-02 15:04:05.999999999-0700",
 		"2006-01-02 15:04:05.999999999 -0700 MST",
 		"2006-01-02 15:04:05.999999999 -0700",
 		"2006-01-02 15:04:05.999999999 -07:00",
 		"2006-01-02 15:04:05Z07:00",
+		"2006-01-02 15:04:05-07:00",
+		"2006-01-02 15:04:05-0700",
 		"2006-01-02 15:04:05 -0700",
 		"2006-01-02 15:04:05",
 		"2006-01-02T15:04:05.999999999",
@@ -829,6 +858,19 @@ func (s *Supervisor) computeStaleWithConvDBs(summaries map[string]any, dbSteps m
 	return staleMap, busyCount
 }
 
+func classifyRPCErr(code int, err error) string {
+	if code >= 400 {
+		return fmt.Sprintf("http_%d", code)
+	}
+	if errors.Is(err, errJSONDecode) {
+		return "json_decode_error"
+	}
+	if code > 0 {
+		return fmt.Sprintf("http_%d", code)
+	}
+	return "rpc_error"
+}
+
 func (s *Supervisor) rpcPost(ctx context.Context, method string, payload map[string]any, session string, timeout time.Duration) (map[string]any, int, error) {
 	hp := config.FormatHostPort(config.DialHost(s.cfg.HubHost), s.cfg.HubPort)
 	u := fmt.Sprintf("http://%s/exa.language_server_pb.LanguageServerService/%s", hp, method)
@@ -856,12 +898,15 @@ func (s *Supervisor) rpcPost(ctx context.Context, method string, payload map[str
 	if resp.StatusCode >= 400 {
 		return nil, resp.StatusCode, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	if len(raw) == 0 {
+	if len(bytes.TrimSpace(raw)) == 0 {
 		return map[string]any{}, resp.StatusCode, nil
 	}
 	var out map[string]any
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return map[string]any{}, resp.StatusCode, nil
+		return nil, resp.StatusCode, fmt.Errorf("%w: %v", errJSONDecode, err)
+	}
+	if out == nil {
+		out = map[string]any{}
 	}
 	return out, resp.StatusCode, nil
 }
@@ -911,9 +956,9 @@ func (s *Supervisor) queryCandidates() ([]candidateRow, bool, error) {
 		var out []rawRow
 		for rows.Next() {
 			var cid, pid, rawTS sql.NullString
-			var stepVal sql.NullInt64
+			var rawSteps any
 			if hasSteps {
-				if err := rows.Scan(&cid, &pid, &rawTS, &stepVal); err != nil {
+				if err := rows.Scan(&cid, &pid, &rawTS, &rawSteps); err != nil {
 					continue
 				}
 			} else {
@@ -925,9 +970,8 @@ func (s *Supervisor) queryCandidates() ([]candidateRow, bool, error) {
 				continue
 			}
 			var sp *int
-			if hasSteps && stepVal.Valid && stepVal.Int64 >= 0 {
-				v := int(stepVal.Int64)
-				sp = &v
+			if hasSteps {
+				sp = parseStepCountAny(rawSteps)
 			}
 			out = append(out, rawRow{cid: cid.String, pid: pid.String, rawTS: rawTS.String, steps: sp})
 		}
@@ -1179,10 +1223,8 @@ func (s *Supervisor) syncOnceLocked(ctx context.Context, force bool) int {
 	if err != nil {
 		if code == 401 || code == 403 {
 			s.auth.EnsureSessionToken(true)
-			s.setError(fmt.Sprintf("http_%d", code))
-		} else {
-			s.setError("rpc_error")
 		}
+		s.setError(classifyRPCErr(code, err))
 		return 0
 	}
 
@@ -1235,15 +1277,11 @@ func (s *Supervisor) syncOnceLocked(ctx context.Context, force bool) int {
 		s.attempted[c.cid] = attemptRecord{rawTS: c.rawTS, at: time.Now()}
 		_, code, err := s.rpcPost(ctx, "GetCascadeTrajectory", map[string]any{"cascadeId": c.cid}, liveSess, 8*time.Second)
 		if err != nil {
-			if code > 0 {
-				lastBatchErr = fmt.Sprintf("http_%d", code)
-				if code == 401 || code == 403 {
-					s.auth.EnsureSessionToken(true)
-					interrupted = true
-					break
-				}
-			} else {
-				lastBatchErr = "rpc_error"
+			lastBatchErr = classifyRPCErr(code, err)
+			if code == 401 || code == 403 {
+				s.auth.EnsureSessionToken(true)
+				interrupted = true
+				break
 			}
 			continue
 		}

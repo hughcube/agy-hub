@@ -101,16 +101,30 @@ func IsSensitiveEnvKey(name string) bool {
 	return sensitiveEnvKeyRe.MatchString(name)
 }
 
-// DefaultHomeDir returns ~/.config/agy/hub (or $AGY_HUB_HOME if set).
-func DefaultHomeDir() string {
-	if v := strings.TrimSpace(os.Getenv("AGY_HUB_HOME")); v != "" {
-		return ExpandPath(v, "")
-	}
+// DefaultConfigRoot returns ~/.config/agy/hub (ignoring AGY_HUB_HOME).
+func defaultConfigRoot() string {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
 		return filepath.Join(".", ".agy-hub")
 	}
 	return filepath.Join(home, ".config", "agy", "hub")
+}
+
+// DefaultStateDir returns ~/.cache/agy/hub for runtime state, logs, and caches.
+func DefaultStateDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return filepath.Join(".", ".agy-hub-cache")
+	}
+	return filepath.Join(home, ".cache", "agy", "hub")
+}
+
+// DefaultHomeDir returns ~/.config/agy/hub (or $AGY_HUB_HOME if set).
+func DefaultHomeDir() string {
+	if v := strings.TrimSpace(os.Getenv("AGY_HUB_HOME")); v != "" {
+		return ExpandPath(v, "")
+	}
+	return defaultConfigRoot()
 }
 
 // DefaultConfigFile returns <DefaultHomeDir>/config.json (or $AGY_HUB_CONFIG if set).
@@ -121,17 +135,48 @@ func DefaultConfigFile() string {
 	return filepath.Join(DefaultHomeDir(), "config.json")
 }
 
+// ValidationError wraps configuration loading and validation errors so callers
+// (such as the CLI) can distinguish config errors from runtime failures.
+type ValidationError struct {
+	Err error
+}
+
+func (e *ValidationError) Error() string {
+	if e == nil || e.Err == nil {
+		return "configuration validation error"
+	}
+	return e.Err.Error()
+}
+
+func (e *ValidationError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+func asValidationErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ve *ValidationError
+	if errors.As(err, &ve) {
+		return err
+	}
+	return &ValidationError{Err: err}
+}
+
 // ExpandPath expands environment variables, leading ~, and resolves relative paths against baseDir if provided.
 func ExpandPath(raw, baseDir string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
 	}
-	// Expand Windows %VAR% syntax as well as $VAR / ${VAR}.
+	// Expand Windows %VAR% syntax as well as $VAR / ${VAR}, preserving undefined variables verbatim.
 	if runtime.GOOS == "windows" && strings.Contains(s, "%") {
 		s = expandWindowsEnv(s)
 	}
-	s = os.ExpandEnv(s)
+	s = expandDollarEnv(s)
 	if s == "~" || strings.HasPrefix(s, "~/") || strings.HasPrefix(s, `~\`) {
 		if home, err := os.UserHomeDir(); err == nil && home != "" {
 			if s == "~" {
@@ -147,7 +192,7 @@ func ExpandPath(raw, baseDir string) string {
 	return filepath.Clean(s)
 }
 
-var winEnvRe = regexp.MustCompile(`%([A-Za-z0-9_()]+)%`)
+var winEnvRe = regexp.MustCompile(`%([A-Za-z0-9_().-]+)%`)
 
 func expandWindowsEnv(s string) string {
 	return winEnvRe.ReplaceAllStringFunc(s, func(m string) string {
@@ -157,6 +202,54 @@ func expandWindowsEnv(s string) string {
 		}
 		return m
 	})
+}
+
+func isEnvNameChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func expandDollarEnv(s string) string {
+	if !strings.ContainsRune(s, '$') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] != '$' {
+			b.WriteByte(s[i])
+			continue
+		}
+		if i+1 < len(s) && s[i+1] == '{' {
+			if closeIdx := strings.IndexByte(s[i+2:], '}'); closeIdx >= 0 {
+				name := s[i+2 : i+2+closeIdx]
+				if name != "" {
+					if val, ok := os.LookupEnv(name); ok {
+						b.WriteString(val)
+						i = i + 2 + closeIdx
+						continue
+					}
+				}
+				b.WriteString(s[i : i+2+closeIdx+1])
+				i = i + 2 + closeIdx
+				continue
+			}
+		} else if i+1 < len(s) && isEnvNameChar(s[i+1]) && !(s[i+1] >= '0' && s[i+1] <= '9') {
+			j := i + 1
+			for j < len(s) && isEnvNameChar(s[j]) {
+				j++
+			}
+			name := s[i+1 : j]
+			if val, ok := os.LookupEnv(name); ok {
+				b.WriteString(val)
+			} else {
+				b.WriteString(s[i:j])
+			}
+			i = j - 1
+			continue
+		}
+		b.WriteByte('$')
+	}
+	return b.String()
 }
 
 // FormatHostPort joins host and port, adding brackets around raw IPv6 literals.
@@ -182,14 +275,14 @@ func DialHost(bindHost string) string {
 
 // PathsConfig allows overriding every runtime/log/cache/data path inside config.json.
 type PathsConfig struct {
-	RunDir            string `json:"run_dir"`
-	CacheDir          string `json:"cache_dir"`
-	LogFile           string `json:"log_file"`
-	ErrLogFile        string `json:"err_log_file"`
-	TakeoverEventsDir string `json:"takeover_events_dir"`
-	PresenceDir       string `json:"presence_dir"`
-	ProjectsDir       string `json:"projects_dir"`
-	PrivacyGuardFile  string `json:"privacy_guard_file"`
+	RunDir            string `json:"run_dir,omitempty"`
+	CacheDir          string `json:"cache_dir,omitempty"`
+	LogFile           string `json:"log_file,omitempty"`
+	ErrLogFile        string `json:"err_log_file,omitempty"`
+	TakeoverEventsDir string `json:"takeover_events_dir,omitempty"`
+	PresenceDir       string `json:"presence_dir,omitempty"`
+	ProjectsDir       string `json:"projects_dir,omitempty"`
+	PrivacyGuardFile  string `json:"privacy_guard_file,omitempty"`
 }
 
 // LoggingConfig configures log verbosity and rotation.
@@ -201,18 +294,18 @@ type LoggingConfig struct {
 
 // HubConfig defines how `agy --hub` is launched and supervised.
 type HubConfig struct {
-	Mode           string             `json:"mode"`
+	Mode           string             `json:"mode,omitempty"`
 	PermissionMode string             `json:"permission_mode"`
 	Sandbox        bool               `json:"sandbox"`
 	ServerMode     string             `json:"server_mode"`
 	RemoteControl  bool               `json:"remote_control"`
-	Model          string             `json:"model"`
-	Effort         string             `json:"effort"`
-	Cwd            string             `json:"cwd"`
-	AddDirs        []string           `json:"add_dirs"`
-	Settings       string             `json:"settings"`
-	ExtraArgs      []string           `json:"extra_args"`
-	Env            map[string]*string `json:"env"`
+	Model          string             `json:"model,omitempty"`
+	Effort         string             `json:"effort,omitempty"`
+	Cwd            string             `json:"cwd,omitempty"`
+	AddDirs        []string           `json:"add_dirs,omitempty"`
+	Settings       string             `json:"settings,omitempty"`
+	ExtraArgs      []string           `json:"extra_args,omitempty"`
+	Env            map[string]*string `json:"env,omitempty"`
 }
 
 // NetworkProbeConfig controls the pre-flight stability probe before launching `agy --hub`.
@@ -235,8 +328,8 @@ type SyncConfig struct {
 	IntervalSecs      float64 `json:"interval_secs"`
 	LookbackDays      int     `json:"lookback_days"`
 	IncludeDefaultCLI bool    `json:"include_default_cli"`
-	DBPath            string  `json:"db_path"`
-	ConversationsDir  string  `json:"conversations_dir"`
+	DBPath            string  `json:"db_path,omitempty"`
+	ConversationsDir  string  `json:"conversations_dir,omitempty"`
 }
 
 // SSHConfig controls the reverse SSH tunnel (openssh or pure-Go gossh backend).
@@ -244,29 +337,29 @@ type SSHConfig struct {
 	Enabled           bool   `json:"enabled"`
 	Backend           string `json:"backend"`
 	Executable        string `json:"executable,omitempty"`
-	Host              string `json:"host"`
+	Host              string `json:"host,omitempty"`
 	Port              int    `json:"port"`
-	User              string `json:"user"`
-	KeyPath           string `json:"key_path"`
-	KnownHostsPath    string `json:"known_hosts_path"`
-	HostKey           string `json:"host_key"`
-	RemotePort        int    `json:"remote_port"`
+	User              string `json:"user,omitempty"`
+	KeyPath           string `json:"key_path,omitempty"`
+	KnownHostsPath    string `json:"known_hosts_path,omitempty"`
+	HostKey           string `json:"host_key,omitempty"`
+	RemotePort        int    `json:"remote_port,omitempty"`
 	KeepaliveInterval int    `json:"keepalive_interval"`
 	KeepaliveCountMax int    `json:"keepalive_count_max"`
 	ConnectTimeout    int    `json:"connect_timeout"`
-	Ciphers           string `json:"ciphers"`
+	Ciphers           string `json:"ciphers,omitempty"`
 }
 
 // Config is the root schema for ~/.config/agy/hub/config.json.
 type Config struct {
 	LaunchMode   string             `json:"launch_mode"`
-	PublicURL    string             `json:"public_url"`
-	AgyBin       string             `json:"agy_bin"`
+	PublicURL    string             `json:"public_url,omitempty"`
+	AgyBin       string             `json:"agy_bin,omitempty"`
 	HubHost      string             `json:"hub_host"`
 	HubPort      int                `json:"hub_port"`
 	ProxyHost    string             `json:"proxy_host"`
 	ProxyPort    int                `json:"proxy_port"`
-	Paths        PathsConfig        `json:"paths"`
+	Paths        PathsConfig        `json:"paths,omitzero"`
 	Logging      LoggingConfig      `json:"logging"`
 	Hub          HubConfig          `json:"hub"`
 	NetworkProbe NetworkProbeConfig `json:"network_probe"`
@@ -312,13 +405,15 @@ type ResolvedPaths struct {
 	ProjectsDir       string
 	SummaryDBFile     string
 	ConversationsDir  string
-	PrivacyGuardFile  string
-	SSHKeyPath        string
-	SSHPubPath        string
-	SSHKnownHostsPath string
-	ServiceName       string
-	MacOSLabel        string
-	LinuxServiceName  string
+	PrivacyGuardFile      string
+	SSHKeyPath            string
+	SSHKeyExplicit        bool
+	SSHPubPath            string
+	SSHKnownHostsPath     string
+	SSHKnownHostsExplicit bool
+	ServiceName           string
+	MacOSLabel            string
+	LinuxServiceName      string
 }
 
 func strPtr(s string) *string { return &s }
@@ -540,8 +635,118 @@ func (s *SSHConfig) KnownHostsEntry() string {
 	return fmt.Sprintf("%s %s", target, strings.TrimSpace(s.HostKey))
 }
 
+type lenientEnvMap map[string]*string
+
+func (m *lenientEnvMap) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		*m = nil
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var raw map[string]any
+	if err := dec.Decode(&raw); err != nil {
+		return fmt.Errorf("hub.env must be a JSON object: %w", err)
+	}
+	out := make(map[string]*string, len(raw))
+	for k, v := range raw {
+		switch val := v.(type) {
+		case nil:
+			out[k] = nil
+		case string:
+			s := val
+			out[k] = &s
+		case bool:
+			if val {
+				out[k] = strPtr("1")
+			} else {
+				out[k] = strPtr("0")
+			}
+		case json.Number:
+			f, err := val.Float64()
+			if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+				return fmt.Errorf("hub.env[%q] contains invalid number %q", k, val.String())
+			}
+			s := val.String()
+			out[k] = &s
+		default:
+			return fmt.Errorf("hub.env[%q] must be string, number, boolean, or null", k)
+		}
+	}
+	*m = out
+	return nil
+}
+
+type hubDecode struct {
+	Mode           string        `json:"mode"`
+	PermissionMode string        `json:"permission_mode"`
+	Sandbox        bool          `json:"sandbox"`
+	ServerMode     string        `json:"server_mode"`
+	RemoteControl  bool          `json:"remote_control"`
+	Model          string        `json:"model"`
+	Effort         string        `json:"effort"`
+	Cwd            string        `json:"cwd"`
+	AddDirs        []string      `json:"add_dirs"`
+	Settings       string        `json:"settings"`
+	ExtraArgs      []string      `json:"extra_args"`
+	Env            lenientEnvMap `json:"env"`
+}
+
+type syncDecode struct {
+	Enabled           *bool    `json:"enabled"`
+	IntervalSecs      *float64 `json:"interval_secs"`
+	LookbackDays      *int     `json:"lookback_days"`
+	IncludeDefaultCLI *bool    `json:"include_default_cli"`
+	DBPath            *string  `json:"db_path"`
+	ConversationsDir  *string  `json:"conversations_dir"`
+}
+
+type sshDecode struct {
+	Enabled           *bool  `json:"enabled"`
+	Backend           string `json:"backend"`
+	Executable        string `json:"executable"`
+	Host              string `json:"host"`
+	Port              int    `json:"port"`
+	User              string `json:"user"`
+	KeyPath           string `json:"key_path"`
+	KnownHostsPath    string `json:"known_hosts_path"`
+	HostKey           string `json:"host_key"`
+	RemotePort        int    `json:"remote_port"`
+	KeepaliveInterval int    `json:"keepalive_interval"`
+	KeepaliveCountMax int    `json:"keepalive_count_max"`
+	ConnectTimeout    int    `json:"connect_timeout"`
+	Ciphers           string `json:"ciphers"`
+}
+
+type configDecode struct {
+	LaunchMode   string             `json:"launch_mode"`
+	PublicURL    string             `json:"public_url"`
+	AgyBin       string             `json:"agy_bin"`
+	HubHost      string             `json:"hub_host"`
+	HubPort      int                `json:"hub_port"`
+	ProxyHost    string             `json:"proxy_host"`
+	ProxyPort    int                `json:"proxy_port"`
+	Paths        PathsConfig        `json:"paths"`
+	Logging      LoggingConfig      `json:"logging"`
+	Hub          hubDecode          `json:"hub"`
+	NetworkProbe NetworkProbeConfig `json:"network_probe"`
+	Sync         *syncDecode        `json:"sync"`
+	SSH          sshDecode          `json:"ssh"`
+
+	// Legacy top-level flat sync fields supported for read-only backward compatibility.
+	LegacySyncIntervalSecs      *float64 `json:"sync_interval_secs"`
+	LegacySyncLookbackDays      *int     `json:"sync_lookback_days"`
+	LegacySyncIncludeDefaultCLI *bool    `json:"sync_include_default_cli"`
+}
+
 // Load reads config from disk (or creates defaults if absent), applies env & CLI overrides, resolves all paths, and validates.
 func Load(ov Overrides, validate bool) (*Config, *ResolvedPaths, error) {
+	return LoadStrict(ov.ConfigFile, false, ov, validate)
+}
+
+// LoadStrict reads config from disk with explicit missing-file handling, applies env & CLI overrides, resolves all paths, and validates.
+func LoadStrict(configPath string, explicitConfig bool, ov Overrides, validate bool) (*Config, *ResolvedPaths, error) {
 	homeDir := DefaultHomeDir()
 	if ov.HomeDir != "" {
 		homeDir = ExpandPath(ov.HomeDir, "")
@@ -553,31 +758,172 @@ func Load(ov Overrides, validate bool) (*Config, *ResolvedPaths, error) {
 	if ov.ConfigFile != "" {
 		cfgFile = ExpandPath(ov.ConfigFile, "")
 	}
+	if configPath != "" {
+		cfgFile = ExpandPath(configPath, "")
+	}
 
 	cfg := Default()
+	explicitSSHEnabled := false
 	if data, err := os.ReadFile(cfgFile); err == nil {
+		// Strip optional UTF-8 BOM (common when edited with Windows Notepad or PowerShell 5.1).
+		data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
+		if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+			return nil, nil, asValidationErr(fmt.Errorf("config root in %s must be a JSON object", cfgFile))
+		}
+		decCfg := configDecode{
+			LaunchMode: cfg.LaunchMode,
+			PublicURL:  cfg.PublicURL,
+			AgyBin:     cfg.AgyBin,
+			HubHost:    cfg.HubHost,
+			HubPort:    cfg.HubPort,
+			ProxyHost:  cfg.ProxyHost,
+			ProxyPort:  cfg.ProxyPort,
+			Paths:      cfg.Paths,
+			Logging:    cfg.Logging,
+			Hub: hubDecode{
+				Mode:           cfg.Hub.Mode,
+				PermissionMode: cfg.Hub.PermissionMode,
+				Sandbox:        cfg.Hub.Sandbox,
+				ServerMode:     cfg.Hub.ServerMode,
+				RemoteControl:  cfg.Hub.RemoteControl,
+				Model:          cfg.Hub.Model,
+				Effort:         cfg.Hub.Effort,
+				Cwd:            cfg.Hub.Cwd,
+				AddDirs:        cfg.Hub.AddDirs,
+				Settings:       cfg.Hub.Settings,
+				ExtraArgs:      cfg.Hub.ExtraArgs,
+				Env:            lenientEnvMap(cfg.Hub.Env),
+			},
+			NetworkProbe: cfg.NetworkProbe,
+			SSH: sshDecode{
+				Backend:           cfg.SSH.Backend,
+				Executable:        cfg.SSH.Executable,
+				Host:              cfg.SSH.Host,
+				Port:              cfg.SSH.Port,
+				User:              cfg.SSH.User,
+				KeyPath:           cfg.SSH.KeyPath,
+				KnownHostsPath:    cfg.SSH.KnownHostsPath,
+				HostKey:           cfg.SSH.HostKey,
+				RemotePort:        cfg.SSH.RemotePort,
+				KeepaliveInterval: cfg.SSH.KeepaliveInterval,
+				KeepaliveCountMax: cfg.SSH.KeepaliveCountMax,
+				ConnectTimeout:    cfg.SSH.ConnectTimeout,
+				Ciphers:           cfg.SSH.Ciphers,
+			},
+		}
 		dec := json.NewDecoder(bytes.NewReader(data))
 		dec.DisallowUnknownFields()
-		if err := dec.Decode(cfg); err != nil {
-			return nil, nil, fmt.Errorf("failed to parse config %s: %w", cfgFile, err)
+		if err := dec.Decode(&decCfg); err != nil {
+			return nil, nil, asValidationErr(fmt.Errorf("failed to parse config %s: %w", cfgFile, err))
 		}
 		var trailing any
 		if err := dec.Decode(&trailing); err != io.EOF {
-			return nil, nil, fmt.Errorf("unexpected trailing JSON content in %s", cfgFile)
+			return nil, nil, asValidationErr(fmt.Errorf("unexpected trailing JSON content in %s", cfgFile))
+		}
+
+		cfg.LaunchMode = decCfg.LaunchMode
+		cfg.PublicURL = decCfg.PublicURL
+		cfg.AgyBin = decCfg.AgyBin
+		cfg.HubHost = decCfg.HubHost
+		cfg.HubPort = decCfg.HubPort
+		cfg.ProxyHost = decCfg.ProxyHost
+		cfg.ProxyPort = decCfg.ProxyPort
+		cfg.Paths = decCfg.Paths
+		cfg.Logging = decCfg.Logging
+		cfg.Hub = HubConfig{
+			Mode:           decCfg.Hub.Mode,
+			PermissionMode: decCfg.Hub.PermissionMode,
+			Sandbox:        decCfg.Hub.Sandbox,
+			ServerMode:     decCfg.Hub.ServerMode,
+			RemoteControl:  decCfg.Hub.RemoteControl,
+			Model:          decCfg.Hub.Model,
+			Effort:         decCfg.Hub.Effort,
+			Cwd:            decCfg.Hub.Cwd,
+			AddDirs:        decCfg.Hub.AddDirs,
+			Settings:       decCfg.Hub.Settings,
+			ExtraArgs:      decCfg.Hub.ExtraArgs,
+			Env:            map[string]*string(decCfg.Hub.Env),
+		}
+		cfg.NetworkProbe = decCfg.NetworkProbe
+		cfg.SSH = SSHConfig{
+			Backend:           decCfg.SSH.Backend,
+			Executable:        decCfg.SSH.Executable,
+			Host:              decCfg.SSH.Host,
+			Port:              decCfg.SSH.Port,
+			User:              decCfg.SSH.User,
+			KeyPath:           decCfg.SSH.KeyPath,
+			KnownHostsPath:    decCfg.SSH.KnownHostsPath,
+			HostKey:           decCfg.SSH.HostKey,
+			RemotePort:        decCfg.SSH.RemotePort,
+			KeepaliveInterval: decCfg.SSH.KeepaliveInterval,
+			KeepaliveCountMax: decCfg.SSH.KeepaliveCountMax,
+			ConnectTimeout:    decCfg.SSH.ConnectTimeout,
+			Ciphers:           decCfg.SSH.Ciphers,
+		}
+		if decCfg.SSH.Enabled != nil {
+			cfg.SSH.Enabled = *decCfg.SSH.Enabled
+			explicitSSHEnabled = true
+		}
+
+		if decCfg.LegacySyncIntervalSecs != nil {
+			cfg.Sync.IntervalSecs = *decCfg.LegacySyncIntervalSecs
+		}
+		if decCfg.LegacySyncLookbackDays != nil {
+			cfg.Sync.LookbackDays = *decCfg.LegacySyncLookbackDays
+		}
+		if decCfg.LegacySyncIncludeDefaultCLI != nil {
+			cfg.Sync.IncludeDefaultCLI = *decCfg.LegacySyncIncludeDefaultCLI
+		}
+		explicitSyncEnabled := false
+		if decCfg.Sync != nil {
+			if decCfg.Sync.IntervalSecs != nil {
+				cfg.Sync.IntervalSecs = *decCfg.Sync.IntervalSecs
+			}
+			if decCfg.Sync.LookbackDays != nil {
+				cfg.Sync.LookbackDays = *decCfg.Sync.LookbackDays
+			}
+			if decCfg.Sync.IncludeDefaultCLI != nil {
+				cfg.Sync.IncludeDefaultCLI = *decCfg.Sync.IncludeDefaultCLI
+			}
+			if decCfg.Sync.DBPath != nil {
+				cfg.Sync.DBPath = *decCfg.Sync.DBPath
+			}
+			if decCfg.Sync.ConversationsDir != nil {
+				cfg.Sync.ConversationsDir = *decCfg.Sync.ConversationsDir
+			}
+			if decCfg.Sync.Enabled != nil {
+				cfg.Sync.Enabled = *decCfg.Sync.Enabled
+				explicitSyncEnabled = true
+			}
+		}
+		if !explicitSyncEnabled && cfg.Sync.IntervalSecs == 0 {
+			cfg.Sync.Enabled = false
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, nil, fmt.Errorf("failed to read config %s: %w", cfgFile, err)
+		return nil, nil, asValidationErr(fmt.Errorf("failed to read config %s: %w", cfgFile, err))
+	} else if explicitConfig {
+		return nil, nil, asValidationErr(fmt.Errorf("config file not found: %s", cfgFile))
 	}
 
 	applyEnvOverrides(cfg, &ov)
 	applyCLIOverrides(cfg, ov)
+	if validate {
+		if err := checkRawControlChars(cfg); err != nil {
+			return nil, nil, asValidationErr(err)
+		}
+	}
 	normalizeConfig(cfg)
+	// When ssh.enabled is omitted from config.json, derive it cleanly from launch_mode so
+	// setting launch_mode="tunnel" does not silently fail due to a redundant boolean toggle.
+	if !explicitSSHEnabled {
+		cfg.SSH.Enabled = cfg.LaunchMode == "tunnel"
+	}
 
 	paths := ResolvePaths(cfg, homeDir, cfgFile, ov)
 
 	if validate {
 		if err := cfg.Validate(paths); err != nil {
-			return nil, nil, err
+			return nil, nil, asValidationErr(err)
 		}
 	}
 	return cfg, paths, nil
@@ -674,31 +1020,13 @@ func normalizeConfig(cfg *Config) {
 	cfg.HubHost = strings.TrimSpace(cfg.HubHost)
 	cfg.ProxyHost = strings.TrimSpace(cfg.ProxyHost)
 	cfg.Logging.Level = strings.ToLower(strings.TrimSpace(cfg.Logging.Level))
-	if cfg.Logging.Level == "" {
-		cfg.Logging.Level = "info"
-	}
-	if cfg.Logging.MaxSizeMB <= 0 {
-		cfg.Logging.MaxSizeMB = DefaultLogMB
-	}
-	if cfg.Logging.MaxBackups < 0 {
-		cfg.Logging.MaxBackups = DefaultBackups
-	}
 	cfg.Hub.Mode = strings.TrimSpace(cfg.Hub.Mode)
 	cfg.Hub.PermissionMode = strings.ToLower(strings.TrimSpace(cfg.Hub.PermissionMode))
-	if cfg.Hub.PermissionMode == "" {
-		cfg.Hub.PermissionMode = "default"
-	}
 	cfg.Hub.ServerMode = strings.ToLower(strings.TrimSpace(cfg.Hub.ServerMode))
-	if cfg.Hub.ServerMode == "" {
-		cfg.Hub.ServerMode = "default"
-	}
 	cfg.Hub.Effort = strings.ToLower(strings.TrimSpace(cfg.Hub.Effort))
 	cfg.NetworkProbe.Method = strings.ToUpper(strings.TrimSpace(cfg.NetworkProbe.Method))
 	cfg.NetworkProbe.OnTimeout = strings.ToLower(strings.TrimSpace(cfg.NetworkProbe.OnTimeout))
 	cfg.SSH.Backend = strings.ToLower(strings.TrimSpace(cfg.SSH.Backend))
-	if cfg.SSH.Backend == "" {
-		cfg.SSH.Backend = "auto"
-	}
 	cfg.SSH.Host = strings.TrimSpace(cfg.SSH.Host)
 	cfg.SSH.User = strings.TrimSpace(cfg.SSH.User)
 	cfg.SSH.HostKey = strings.TrimSpace(cfg.SSH.HostKey)
@@ -720,7 +1048,22 @@ func ResolvePaths(cfg *Config, homeDir, cfgFile string, _ Overrides) *ResolvedPa
 
 	isDefault := samePath(absCfg, defaultCfg)
 	profileID := "default"
-	profileRoot := absHome
+
+	// Separate mutable runtime state/logs/caches (~/.cache/agy/hub) from the pure config
+	// directory (~/.config/agy/hub) when using the standard default home. When the user
+	// explicitly pins a custom --home / AGY_HUB_HOME (portable mode or isolated tests),
+	// keep everything self-contained under that home directory.
+	stateBase := absHome
+	defaultRootAbs, _ := filepath.Abs(defaultConfigRoot())
+	if defaultRootAbs != "" && samePath(absHome, defaultRootAbs) {
+		if absState, err := filepath.Abs(DefaultStateDir()); err == nil && absState != "" {
+			stateBase = absState
+		} else {
+			stateBase = DefaultStateDir()
+		}
+	}
+
+	profileRoot := stateBase
 	if !isDefault {
 		norm := absCfg
 		if runtime.GOOS == "windows" {
@@ -728,7 +1071,7 @@ func ResolvePaths(cfg *Config, homeDir, cfgFile string, _ Overrides) *ResolvedPa
 		}
 		sum := sha256.Sum256([]byte(norm))
 		profileID = hex.EncodeToString(sum[:4])
-		profileRoot = filepath.Join(absHome, "profiles", profileID)
+		profileRoot = filepath.Join(stateBase, "profiles", profileID)
 	}
 
 	runDir := filepath.Join(profileRoot, "run")
@@ -776,16 +1119,22 @@ func ResolvePaths(cfg *Config, homeDir, cfgFile string, _ Overrides) *ResolvedPa
 	}
 
 	sshKey := filepath.Join(cfgDir, "tunnel.key")
+	sshKeyExplicit := false
 	if cfg.SSH.KeyPath != "" {
 		sshKey = ExpandPath(cfg.SSH.KeyPath, cfgDir)
+		sshKeyExplicit = true
 	}
 	sshPub := sshKey + ".pub"
 	if strings.HasSuffix(strings.ToLower(sshKey), ".key") {
 		sshPub = sshKey[:len(sshKey)-4] + ".pub"
 	}
-	sshKnownHosts := filepath.Join(cfgDir, "known_hosts")
+	// known_hosts is derived automatically from ssh.host_key, so place it under runDir
+	// instead of polluting the config directory unless the user explicitly overrides it.
+	sshKnownHosts := filepath.Join(runDir, "known_hosts")
+	sshKnownHostsExplicit := false
 	if cfg.SSH.KnownHostsPath != "" {
 		sshKnownHosts = ExpandPath(cfg.SSH.KnownHostsPath, cfgDir)
+		sshKnownHostsExplicit = true
 	}
 
 	svcName := "AgyHub"
@@ -817,13 +1166,15 @@ func ResolvePaths(cfg *Config, homeDir, cfgFile string, _ Overrides) *ResolvedPa
 		ProjectsDir:       projectsDir,
 		SummaryDBFile:     summaryDB,
 		ConversationsDir:  convsDir,
-		PrivacyGuardFile:  privacyGuardFile,
-		SSHKeyPath:        sshKey,
-		SSHPubPath:        sshPub,
-		SSHKnownHostsPath: sshKnownHosts,
-		ServiceName:       svcName,
-		MacOSLabel:        macLabel,
-		LinuxServiceName:  linuxSvc,
+		PrivacyGuardFile:      privacyGuardFile,
+		SSHKeyPath:            sshKey,
+		SSHKeyExplicit:        sshKeyExplicit,
+		SSHPubPath:            sshPub,
+		SSHKnownHostsPath:     sshKnownHosts,
+		SSHKnownHostsExplicit: sshKnownHostsExplicit,
+		ServiceName:           svcName,
+		MacOSLabel:            macLabel,
+		LinuxServiceName:      linuxSvc,
 	}
 }
 
@@ -836,8 +1187,57 @@ func samePath(a, b string) bool {
 	return ca == cb
 }
 
+func checkRawControlChars(c *Config) error {
+	for _, item := range []struct {
+		name string
+		val  string
+	}{
+		{"public_url", c.PublicURL},
+		{"agy_bin", c.AgyBin},
+		{"hub.mode", c.Hub.Mode},
+		{"hub.model", c.Hub.Model},
+		{"hub.effort", c.Hub.Effort},
+		{"hub.cwd", c.Hub.Cwd},
+		{"network_probe.url", c.NetworkProbe.URL},
+		{"sync.db_path", c.Sync.DBPath},
+		{"sync.conversations_dir", c.Sync.ConversationsDir},
+		{"paths.run_dir", c.Paths.RunDir},
+		{"paths.cache_dir", c.Paths.CacheDir},
+		{"paths.log_file", c.Paths.LogFile},
+		{"paths.err_log_file", c.Paths.ErrLogFile},
+		{"paths.takeover_events_dir", c.Paths.TakeoverEventsDir},
+		{"paths.presence_dir", c.Paths.PresenceDir},
+		{"paths.projects_dir", c.Paths.ProjectsDir},
+		{"paths.privacy_guard_file", c.Paths.PrivacyGuardFile},
+		{"ssh.executable", c.SSH.Executable},
+	} {
+		if hasBadCtrl(item.val) {
+			return fmt.Errorf("%s contains control characters: %q", item.name, RedactSecrets(item.val))
+		}
+	}
+	for i, d := range c.Hub.AddDirs {
+		if hasBadCtrl(d) {
+			return fmt.Errorf("hub.add_dirs[%d] contains control characters: %q", i, RedactSecrets(d))
+		}
+	}
+	if strings.ContainsRune(c.Hub.Settings, 0) {
+		return errors.New("hub.settings contains NUL byte")
+	}
+	return nil
+}
+
 // Validate checks every config section strictly.
 func (c *Config) Validate(paths *ResolvedPaths) error {
+	if err := c.validateInner(paths); err != nil {
+		return asValidationErr(err)
+	}
+	return nil
+}
+
+func (c *Config) validateInner(paths *ResolvedPaths) error {
+	if err := checkRawControlChars(c); err != nil {
+		return err
+	}
 	if !ValidLaunchModes[c.LaunchMode] {
 		return fmt.Errorf("invalid launch_mode %q (allowed: local, tunnel, direct)", c.LaunchMode)
 	}
@@ -865,10 +1265,16 @@ func (c *Config) Validate(paths *ResolvedPaths) error {
 	if !ValidLogLevels[c.Logging.Level] {
 		return fmt.Errorf("invalid logging.level %q (allowed: debug, info, warn, error)", c.Logging.Level)
 	}
+	if c.Logging.MaxSizeMB <= 0 {
+		return fmt.Errorf("logging.max_size_mb must be > 0: %d", c.Logging.MaxSizeMB)
+	}
+	if c.Logging.MaxBackups < 0 {
+		return fmt.Errorf("logging.max_backups must be >= 0: %d", c.Logging.MaxBackups)
+	}
 	if err := c.validateHub(paths); err != nil {
 		return err
 	}
-	if err := c.validateProbe(); err != nil {
+	if err := ValidateProbeConfig(c.NetworkProbe, false); err != nil {
 		return err
 	}
 	if err := c.validateSync(); err != nil {
@@ -924,36 +1330,40 @@ func (c *Config) validateHub(paths *ResolvedPaths) error {
 	return nil
 }
 
-func (c *Config) validateProbe() error {
-	p := &c.NetworkProbe
-	if p.Enabled || p.URL != "" {
+// ValidateProbeConfig strictly validates NetworkProbeConfig.
+// When checkURLWhenDisabled is true, URL validity is enforced even if Enabled is false.
+func ValidateProbeConfig(p NetworkProbeConfig, checkURLWhenDisabled bool) error {
+	if hasBadCtrl(p.URL) {
+		return asValidationErr(fmt.Errorf("network_probe.url contains control characters: %q", p.URL))
+	}
+	if p.Enabled || checkURLWhenDisabled || p.URL != "" {
 		u, err := url.Parse(p.URL)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			if p.Enabled {
-				return fmt.Errorf("network_probe.url must be a valid http/https URL: %q", p.URL)
+			if p.Enabled || checkURLWhenDisabled {
+				return asValidationErr(fmt.Errorf("network_probe.url must be a valid http/https URL: %q", p.URL))
 			}
 		}
 	}
 	if !ValidProbeMethods[p.Method] {
-		return fmt.Errorf("invalid network_probe.method %q (allowed: HEAD, GET)", p.Method)
+		return asValidationErr(fmt.Errorf("invalid network_probe.method %q (allowed: HEAD, GET)", p.Method))
 	}
 	if math.IsNaN(p.TimeoutSecs) || math.IsInf(p.TimeoutSecs, 0) || p.TimeoutSecs <= 0 {
-		return errors.New("network_probe.timeout_secs must be > 0")
+		return asValidationErr(errors.New("network_probe.timeout_secs must be > 0"))
 	}
 	if p.ConsecutiveSuccesses < 1 {
-		return errors.New("network_probe.consecutive_successes must be >= 1")
+		return asValidationErr(errors.New("network_probe.consecutive_successes must be >= 1"))
 	}
 	if math.IsNaN(p.SuccessIntervalSecs) || math.IsInf(p.SuccessIntervalSecs, 0) || p.SuccessIntervalSecs < 0 {
-		return errors.New("network_probe.success_interval_secs must be >= 0")
+		return asValidationErr(errors.New("network_probe.success_interval_secs must be >= 0"))
 	}
 	if math.IsNaN(p.FailIntervalSecs) || math.IsInf(p.FailIntervalSecs, 0) || p.FailIntervalSecs < 0 {
-		return errors.New("network_probe.fail_interval_secs must be >= 0")
+		return asValidationErr(errors.New("network_probe.fail_interval_secs must be >= 0"))
 	}
 	if math.IsNaN(p.MaxWaitSecs) || math.IsInf(p.MaxWaitSecs, 0) || p.MaxWaitSecs < 0 {
-		return errors.New("network_probe.max_wait_secs must be >= 0")
+		return asValidationErr(errors.New("network_probe.max_wait_secs must be >= 0"))
 	}
 	if !ValidProbeOnTimeout[p.OnTimeout] {
-		return fmt.Errorf("invalid network_probe.on_timeout %q (allowed: proceed, abort)", p.OnTimeout)
+		return asValidationErr(fmt.Errorf("invalid network_probe.on_timeout %q (allowed: proceed, abort)", p.OnTimeout))
 	}
 	return nil
 }
@@ -1086,6 +1496,31 @@ func hasWhitespaceOrCtrl(s string) bool {
 	return false
 }
 
+// RedactEnvMap returns a redacted copy of an environment variable override map.
+// Nil pointer values are preserved as JSON null markers.
+func RedactEnvMap(m map[string]*string) map[string]any {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]any, len(m))
+	for k, vp := range m {
+		if vp == nil {
+			out[k] = nil
+			continue
+		}
+		if IsSensitiveEnvKey(k) {
+			if *vp != "" {
+				out[k] = "[REDACTED]"
+			} else {
+				out[k] = ""
+			}
+		} else {
+			out[k] = RedactSecrets(*vp)
+		}
+	}
+	return out
+}
+
 // RedactedClone returns a deep copy safe for display in CLI output or logs.
 func (c *Config) RedactedClone() *Config {
 	raw, _ := json.Marshal(c)
@@ -1161,15 +1596,24 @@ func (c *Config) Save(path string) error {
 	return nil
 }
 
-// EnsureFile ensures a config file exists at path (writes Default if absent).
+// SaveStarter atomically writes a clean, well-structured default config.json:
+// omits empty placeholder fields (such as empty paths.* and blank optional strings)
+// while keeping all active sections and an explicit default ssh.key_path visible.
+func SaveStarter(path string) error {
+	cfg := Default()
+	cfg.SSH.KeyPath = "tunnel.key"
+	return cfg.Save(path)
+}
+
+// EnsureFile ensures a config file exists at path (writes a clean starter config if absent).
 func EnsureFile(path string) (*Config, bool, error) {
 	if _, err := os.Stat(path); err == nil {
 		cfg, _, err := Load(Overrides{ConfigFile: path}, false)
 		return cfg, false, err
 	}
-	cfg := Default()
-	if err := cfg.Save(path); err != nil {
+	if err := SaveStarter(path); err != nil {
 		return nil, false, err
 	}
-	return cfg, true, nil
+	cfg, _, err := Load(Overrides{ConfigFile: path}, false)
+	return cfg, true, err
 }

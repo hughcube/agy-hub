@@ -4,9 +4,11 @@ package takeover
 
 import (
 	"fmt"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -207,4 +209,11 @@ func terminatePIDVerified(pid int, expectedCTime string, preKillHook func() (boo
 		}
 	}
 	return true, "", nil
+}
+
+func configureNotifyCmd(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: windows.CREATE_NO_WINDOW,
+	}
 }

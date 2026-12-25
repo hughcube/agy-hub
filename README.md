@@ -118,7 +118,7 @@ Open `http://127.0.0.1:4401/` in your browser.
 
 1. Edit `~/.config/agy/hub/config.json`:
    - Set `"launch_mode": "tunnel"` and `"public_url": "https://agy.example.com/"`.
-   - Under `"ssh"`, set `"enabled": true`, `"host"`, `"port"`, `"user"`, `"remote_port"`, and your server's `"host_key"` (e.g. from `ssh-keyscan`).
+   - Under `"ssh"`, set `"host"`, `"port"`, `"user"`, `"remote_port"`, `"key_path"` (e.g. `"tunnel.key"` or `"~/.ssh/agy_tunnel"`), and your server's `"host_key"` (e.g. from `ssh-keyscan`). Setting `"launch_mode": "tunnel"` automatically enables SSH without needing a redundant `"enabled": true` toggle (you can still set `"ssh": {"enabled": false}` to disable it explicitly).
 2. Add the dedicated public key printed by `agy-hub pubkey` to your gateway server's restricted tunnel account (see [`deploy/sshd-tunnel.conf.example`](deploy/sshd-tunnel.conf.example), [`deploy/nginx.conf.example`](deploy/nginx.conf.example), and [`deploy/Caddyfile.example`](deploy/Caddyfile.example)).
 3. Validate and restart:
 
@@ -131,31 +131,36 @@ agy-hub restart
 
 ## Configuration & Flexible Paths
 
-Default layout under `~/.config/agy/hub/`:
+`config.json` uses **sparse overrides**: omit any optional field you do not need to customize (`agy-hub init` creates a clean starter config with active defaults and explicit `ssh.key_path` while omitting blank placeholder fields, and `agy-hub config` shows the full effective configuration with all resolved paths).
+
+Mutable runtime state, logs, and caches are stored separately from the pure config directory:
 
 ```text
-~/.config/agy/hub/
-├── config.json          # Main configuration (--config / AGY_HUB_CONFIG)
-├── tunnel.key           # Dedicated ED25519 private key (0600 / Windows DACL)
-├── tunnel.pub           # Public key (`agy-hub pubkey`)
-├── known_hosts          # Pinned SSH server host key
+~/.config/agy/hub/               # Pure config & keys (safe to back up / sync)
+├── config.json                  # Sparse configuration (--config / AGY_HUB_CONFIG)
+├── tunnel.key                   # Optional dedicated ED25519 key (0600 / Windows DACL)
+└── tunnel.pub                   # Public key (`agy-hub pubkey`)
+
+~/.cache/agy/hub/                # Mutable runtime state, logs & caches (auto-managed)
 ├── logs/
-│   ├── agy-hub.log      # Rotated & secret-redacted main log (--log-file / AGY_HUB_LOG_FILE)
-│   └── agy-hub.err.log  # Detached daemon stderr log
+│   ├── agy-hub.log              # Rotated & secret-redacted main log (--log-file / AGY_HUB_LOG_FILE)
+│   └── agy-hub.err.log          # Detached daemon stderr log
 ├── run/
-│   ├── agy-hub.pid      # PID + process creation-time fingerprint
-│   ├── agy-hub.lock     # OS single-instance lock
-│   ├── state.json       # Live status snapshot (zero tokens)
-│   └── takeover_events/ # One-shot takeover receipts for CLI wrappers
+│   ├── agy-hub.pid              # PID + process creation-time fingerprint
+│   ├── agy-hub.lock             # OS single-instance lock
+│   ├── state.json               # Live status snapshot (zero tokens)
+│   ├── known_hosts              # Auto-generated from ssh.host_key (override via ssh.known_hosts_path)
+│   └── takeover_events/         # One-shot takeover receipts for CLI wrappers
 └── cache/
-    └── assets/          # Patched upstream JS & external asset disk cache
+    └── assets/                  # Patched upstream JS & external asset disk cache
 ```
 
 - **Precedence**: **CLI flags > `AGY_HUB_*` environment variables > `config.json` > derived defaults**.
-- **Profile Isolation**: Passing a non-default `--config /path/to/profile.json` automatically isolates `run/`, `logs/`, and `cache/` under `~/.config/agy/hub/profiles/<hash>/` unless explicitly overridden.
+- **Portable / Single-Directory Mode**: Passing `--home /custom/dir` (or `AGY_HUB_HOME`) keeps `config.json`, `run/`, `logs/`, and `cache/` self-contained under `/custom/dir`.
+- **Profile Isolation**: Passing a non-default `--config /path/to/profile.json` automatically isolates `run/`, `logs/`, and `cache/` under `~/.cache/agy/hub/profiles/<hash>/` unless explicitly overridden.
 - **Relative Paths**: Relative paths inside `config.json` resolve relative to the directory containing `config.json`; relative paths passed via CLI flags or env vars resolve relative to the current working directory.
 
-See [`config.example.json`](config.example.json) for all available fields.
+See [`config.example.json`](config.example.json) for a concise tunnel configuration example; run `agy-hub config` to inspect all supported default fields and resolved paths.
 
 ---
 

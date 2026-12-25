@@ -3,6 +3,7 @@
 package takeover
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -56,6 +57,9 @@ func IsPresenceLockHeld(lockPath string) bool {
 // FindOSLockOwners locates PIDs holding lockPath via /proc/locks (+ /proc/<pid>/fd fallback) on Linux,
 // or targeted lsof on macOS.
 func FindOSLockOwners(lockPath string, candidatePIDs []int) (bool, []int) {
+	if fi, err := os.Lstat(lockPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return true, nil
+	}
 	realPath, err := filepath.EvalSymlinks(lockPath)
 	if err != nil {
 		realPath = lockPath
@@ -97,9 +101,14 @@ func FindOSLockOwners(lockPath string, candidatePIDs []int) (bool, []int) {
 					continue
 				}
 				for _, e := range entries {
-					if target, err := os.Readlink(filepath.Join(fdDir, e.Name())); err == nil && target == realPath {
-						seen[pid] = true
-						break
+					if target, err := os.Readlink(filepath.Join(fdDir, e.Name())); err == nil {
+						if resolved, rerr := filepath.EvalSymlinks(target); rerr == nil {
+							target = resolved
+						}
+						if target == realPath {
+							seen[pid] = true
+							break
+						}
 					}
 				}
 			}
@@ -134,28 +143,18 @@ func FindOSLockOwners(lockPath string, candidatePIDs []int) (bool, []int) {
 		}
 		lctx, lcancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer lcancel()
-		out, _ := exec.CommandContext(lctx, lsof, args...).Output()
-		seen := map[int]bool{}
-		curPID := 0
-		for _, line := range strings.Split(string(out), "\n") {
-			if strings.HasPrefix(line, "p") {
-				curPID, _ = strconv.Atoi(strings.TrimSpace(line[1:]))
-			} else if strings.HasPrefix(line, "n") && curPID > 0 {
-				if strings.TrimSpace(line[1:]) == realPath {
-					seen[curPID] = true
-				}
-			}
+		out, err := exec.CommandContext(lctx, lsof, args...).Output()
+		if lctx.Err() != nil || (err != nil && len(bytes.TrimSpace(out)) == 0) {
+			return false, nil
 		}
-		pids := make([]int, 0, len(seen))
-		for p := range seen {
-			pids = append(pids, p)
-		}
-		sort.Ints(pids)
+		pids := parseLsofOwners(string(out), realPath, filepath.EvalSymlinks)
 		return true, pids
 	}
 
 	return false, nil
 }
+
+func configureNotifyCmd(_ *exec.Cmd) {}
 
 func terminatePIDVerified(pid int, expectedCTime string, preKillHook func() (bool, string, map[string]any)) (bool, string, map[string]any) {
 	ident := procutil.GetProcessIdentity(pid)

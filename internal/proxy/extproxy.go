@@ -25,10 +25,20 @@ import (
 )
 
 const (
-	MaxExternalAssetBytes   = 5 * 1024 * 1024
-	MaxMemExtProxyEntries   = 256
-	MaxMemExtProxyBytes     = 64 * 1024 * 1024
-	MaxDiskExtProxyBytes    = 256 * 1024 * 1024
+	MaxExternalAssetBytes = 5 * 1024 * 1024
+	MaxMemExtProxyEntries = 256
+	MaxMemExtProxyBytes   = 64 * 1024 * 1024
+	MaxDiskExtProxyBytes  = 256 * 1024 * 1024
+	maxInflightExt        = 8
+)
+
+var (
+	// ErrInvalidExtMIME indicates the upstream Content-Type is disallowed for the target host.
+	ErrInvalidExtMIME = errors.New("external MIME type disallowed for host")
+	// ErrExtTooLarge indicates the external asset exceeds MaxExternalAssetBytes.
+	ErrExtTooLarge = errors.New("external asset exceeds 5MB limit")
+	// ErrExtEmptyBody indicates the external asset returned a zero-byte response body.
+	ErrExtEmptyBody = errors.New("external asset body is empty")
 )
 
 var (
@@ -112,7 +122,7 @@ var (
 
 	LocalizedExternalAssets = map[string]string{
 		"gemini-model-icon.png": "https://www.gstatic.com/antigravity/logos/gemini-model-icon.png",
-		"claude.svg":            "https://www.gstatic.com/antigravity/logos/claude.svg",
+		"claude.svg":            "https://www.gstatic.com/vertexaisearch/icons/svg/claude.svg",
 	}
 
 	rewriteExtURLRe = regexp.MustCompile(`https://(www\.gstatic\.com|fonts\.gstatic\.com|lh[3-6]\.googleusercontent\.com)(/[^"'\\\s<>)]*)`)
@@ -125,6 +135,63 @@ func RewriteExternalURLsInJSON(body []byte) []byte {
 		out = bytes.ReplaceAll(out, []byte(remote), []byte("/__agy_assets/"+name))
 	}
 	return rewriteExtURLRe.ReplaceAll(out, []byte("/__agy_ext_raw/$1$2"))
+}
+
+func unescapeTolerant(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			hi := fromHex(s[i+1])
+			lo := fromHex(s[i+2])
+			if hi >= 0 && lo >= 0 {
+				b.WriteByte(byte(hi<<4 | lo))
+				i += 2
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func fromHex(c byte) int {
+	switch {
+	case c >= '0' && c <= '9':
+		return int(c - '0')
+	case c >= 'a' && c <= 'f':
+		return int(c-'a') + 10
+	case c >= 'A' && c <= 'F':
+		return int(c-'A') + 10
+	default:
+		return -1
+	}
+}
+
+func hasTraversalOrUnsafeChars(decoded string) bool {
+	if strings.ContainsAny(decoded, "\\@") {
+		return true
+	}
+	for i := 0; i < len(decoded); i++ {
+		if decoded[i] < 0x20 || decoded[i] == 0x7F {
+			return true
+		}
+	}
+	pathPart := decoded
+	if q := strings.IndexByte(pathPart, '?'); q >= 0 {
+		pathPart = pathPart[:q]
+	}
+	for _, seg := range strings.Split(pathPart, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	for _, seg := range strings.Split(decoded, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 // ParseExtRawTarget validates /__agy_ext_raw/<host>/<path> against SSRF, path traversal, and control chars.
@@ -143,6 +210,9 @@ func ParseExtRawTarget(rawPath, rawQuery string) (host, remoteURL string, isImag
 		return "", "", false, false
 	}
 	rel := rest[slash:]
+	if len(rel) <= 1 {
+		return "", "", false, false
+	}
 	fullCheck := rel
 	if rawQuery != "" {
 		fullCheck += "?" + rawQuery
@@ -156,24 +226,14 @@ func ParseExtRawTarget(rawPath, rawQuery string) (host, remoteURL string, isImag
 
 	decoded := rel
 	for round := 0; round < 4; round++ {
-		if strings.ContainsAny(decoded, "\\@") {
+		if hasTraversalOrUnsafeChars(decoded) {
 			return "", "", false, false
-		}
-		for i := 0; i < len(decoded); i++ {
-			if decoded[i] < 0x20 || decoded[i] == 0x7F {
-				return "", "", false, false
-			}
-		}
-		for _, seg := range strings.Split(decoded, "/") {
-			if seg == ".." {
-				return "", "", false, false
-			}
 		}
 		if round == 3 {
 			break
 		}
-		next, err := url.PathUnescape(decoded)
-		if err != nil || next == decoded {
+		next := unescapeTolerant(decoded)
+		if next == decoded {
 			break
 		}
 		decoded = next
@@ -258,15 +318,62 @@ type extCacheItem struct {
 	size int64
 }
 
+type sfCall struct {
+	wg  sync.WaitGroup
+	val any
+	err error
+}
+
+type sfGroup struct {
+	mu sync.Mutex
+	m  map[string]*sfCall
+}
+
+func (g *sfGroup) Do(key string, fn func() (any, error)) (val any, err error) {
+	g.mu.Lock()
+	if g.m == nil {
+		g.m = make(map[string]*sfCall)
+	}
+	if c, ok := g.m[key]; ok {
+		g.mu.Unlock()
+		c.wg.Wait()
+		return c.val, c.err
+	}
+	c := new(sfCall)
+	c.wg.Add(1)
+	g.m[key] = c
+	g.mu.Unlock()
+
+	defer func() {
+		if r := recover(); r != nil {
+			c.err = fmt.Errorf("singleflight panic: %v", r)
+			val = nil
+			err = c.err
+		}
+		g.mu.Lock()
+		delete(g.m, key)
+		g.mu.Unlock()
+		c.wg.Done()
+	}()
+
+	c.val, c.err = fn()
+	return c.val, c.err
+}
+
 // ExternalAssetProxy caches allowlisted third-party assets locally (memory LRU + disk) with strict MIME & SSRF controls.
 type ExternalAssetProxy struct {
-	diskDir    string
-	envFn      func() map[string]string
-	mu         sync.Mutex
-	lruList    *list.List
-	lruMap     map[string]*list.Element
-	memBytes   int64
-	lastEvict  time.Time
+	diskDir   string
+	envFn     func() map[string]string
+	mu        sync.Mutex
+	diskMu    sync.Mutex
+	lruList   *list.List
+	lruMap    map[string]*list.Element
+	memBytes  int64
+	lastEvict time.Time
+	sf           sfGroup
+	semOnce      sync.Once
+	sem          chan struct{}
+	httpClientFn func(remoteURL string) (*http.Client, error)
 }
 
 func NewExternalAssetProxy(assetsCacheDir string, envFn func() map[string]string) *ExternalAssetProxy {
@@ -280,7 +387,17 @@ func NewExternalAssetProxy(assetsCacheDir string, envFn func() map[string]string
 		envFn:   envFn,
 		lruList: list.New(),
 		lruMap:  map[string]*list.Element{},
+		sem:     make(chan struct{}, maxInflightExt),
 	}
+}
+
+func (e *ExternalAssetProxy) ensureSem() chan struct{} {
+	e.semOnce.Do(func() {
+		if e.sem == nil {
+			e.sem = make(chan struct{}, maxInflightExt)
+		}
+	})
+	return e.sem
 }
 
 func (e *ExternalAssetProxy) cacheKey(remoteURL string) string {
@@ -341,7 +458,7 @@ func (e *ExternalAssetProxy) getDisk(key string) *extCacheItem {
 		return nil
 	}
 	body, err := os.ReadFile(binPath)
-	if err != nil {
+	if err != nil || len(body) == 0 {
 		return nil
 	}
 	var gz []byte
@@ -382,9 +499,11 @@ func (e *ExternalAssetProxy) putDisk(key, ct string, body []byte) {
 	}
 	_ = os.MkdirAll(e.diskDir, 0o700)
 	metaBytes, _ := json.Marshal(map[string]string{"ct": ct})
+	e.diskMu.Lock()
 	if err := atomicWriteBytes(filepath.Join(e.diskDir, key+".bin"), body); err == nil {
 		_ = atomicWriteBytes(filepath.Join(e.diskDir, key+".json"), metaBytes)
 	}
+	e.diskMu.Unlock()
 
 	e.mu.Lock()
 	shouldEvict := time.Since(e.lastEvict) >= 30*time.Second
@@ -398,6 +517,11 @@ func (e *ExternalAssetProxy) putDisk(key, ct string, body []byte) {
 }
 
 func (e *ExternalAssetProxy) evictDisk() {
+	if e.diskDir == "" {
+		return
+	}
+	e.diskMu.Lock()
+	defer e.diskMu.Unlock()
 	entries, err := os.ReadDir(e.diskDir)
 	if err != nil {
 		return
@@ -461,70 +585,102 @@ func (e *ExternalAssetProxy) Fetch(host, remoteURL string) (*extCacheItem, error
 		return it, nil
 	}
 
-	var env map[string]string
-	if e.envFn != nil {
-		env = e.envFn()
-	}
-	client, _, err := probe.BuildExternalHTTPClient(remoteURL, env, 12*time.Second, false)
-	if err != nil {
-		return nil, err
-	}
-	defer client.CloseIdleConnections()
-
-	req, err := http.NewRequest(http.MethodGet, remoteURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", probe.DefaultExternalUA)
-	req.Header.Set("Accept-Encoding", "identity")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("upstream external status %d", resp.StatusCode)
-	}
-	u, _ := url.Parse(remoteURL)
-	reqPath := ""
-	if u != nil {
-		reqPath = u.Path
-	}
-	ct, allowed := normalizeAndCheckExtMime(host, resp.Header.Get("Content-Type"), reqPath)
-	if !allowed {
-		return nil, errors.New("external MIME type disallowed for host")
-	}
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxExternalAssetBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(body) > MaxExternalAssetBytes {
-		return nil, errors.New("external asset exceeds 5MB limit")
-	}
-
-	// Sub-asset URL localization & minification
-	if gstaticCodeMimes[ct] {
-		s := string(body)
-		for _, pair := range subAssetRewritePairs {
-			s = strings.ReplaceAll(s, pair[0], pair[1])
+	v, err := e.sf.Do(remoteURL, func() (any, error) {
+		if it := e.getMem(key); it != nil {
+			return it, nil
 		}
-		body = []byte(s)
-		if ct == "text/css" {
-			body = assets.MinifyCSS(body)
+		if it := e.getDisk(key); it != nil {
+			return it, nil
 		}
-	} else if ct == "image/svg+xml" {
-		body = assets.MinifySVG(body)
-	}
 
-	var gz []byte
-	if IsCompressibleContentType(ct) && len(body) >= GzipMinBytes {
-		gz = assets.GzipBest(body)
+		sem := e.ensureSem()
+		timer := time.NewTimer(12 * time.Second)
+		select {
+		case sem <- struct{}{}:
+			timer.Stop()
+			defer func() { <-sem }()
+		case <-timer.C:
+			return nil, errors.New("external asset semaphore saturated")
+		}
+
+		var client *http.Client
+		var err error
+		if e.httpClientFn != nil {
+			client, err = e.httpClientFn(remoteURL)
+		} else {
+			var env map[string]string
+			if e.envFn != nil {
+				env = e.envFn()
+			}
+			client, _, err = probe.BuildExternalHTTPClient(remoteURL, env, 12*time.Second, false)
+		}
+		if err != nil {
+			return nil, err
+		}
+		defer client.CloseIdleConnections()
+
+		req, err := http.NewRequest(http.MethodGet, remoteURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", probe.DefaultExternalUA)
+		req.Header.Set("Accept-Encoding", "identity")
+
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("upstream external status %d", resp.StatusCode)
+		}
+		u, _ := url.Parse(remoteURL)
+		reqPath := ""
+		if u != nil {
+			reqPath = u.Path
+		}
+		ct, allowed := normalizeAndCheckExtMime(host, resp.Header.Get("Content-Type"), reqPath)
+		if !allowed {
+			return nil, ErrInvalidExtMIME
+		}
+
+		body, err := io.ReadAll(io.LimitReader(resp.Body, MaxExternalAssetBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(body) > MaxExternalAssetBytes {
+			return nil, ErrExtTooLarge
+		}
+		if len(body) == 0 {
+			return nil, ErrExtEmptyBody
+		}
+
+		// Sub-asset URL localization & minification
+		if gstaticCodeMimes[ct] {
+			s := string(body)
+			for _, pair := range subAssetRewritePairs {
+				s = strings.ReplaceAll(s, pair[0], pair[1])
+			}
+			body = []byte(s)
+			if ct == "text/css" {
+				body = assets.MinifyCSS(body)
+			}
+		} else if ct == "image/svg+xml" {
+			body = assets.MinifySVG(body)
+		}
+
+		var gz []byte
+		if IsCompressibleContentType(ct) && len(body) >= GzipMinBytes {
+			gz = assets.GzipBest(body)
+		}
+		it := &extCacheItem{key: key, body: body, gz: gz, ct: ct, size: int64(len(body) + len(gz))}
+		e.putMem(it)
+		e.putDisk(key, ct, body)
+		return it, nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	it := &extCacheItem{key: key, body: body, gz: gz, ct: ct, size: int64(len(body) + len(gz))}
-	e.putMem(it)
-	e.putDisk(key, ct, body)
-	return it, nil
+	return v.(*extCacheItem), nil
 }

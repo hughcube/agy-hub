@@ -2,18 +2,22 @@ package proxy
 
 import (
 	"bytes"
+	"compress/gzip"
 	"container/list"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"html"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/hughcube/agy-hub/internal/assets"
 	"github.com/hughcube/agy-hub/internal/config"
@@ -21,23 +25,29 @@ import (
 )
 
 const (
-	PatchRev            = "p4"
-	MaxRewriteBodyBytes = 32 * 1024 * 1024
+	PatchRev             = "p4"
+	MaxRewriteBodyBytes  = 32 * 1024 * 1024
+	MaxDiskUpstreamFiles = 8
+	MaxDiskUpstreamBytes = 32 * 1024 * 1024
 )
+
+const htmlSkipRawBlock = `<!--.*?-->|<script\b(?:"[^"]*"|'[^']*'|[^>"'])*>.*?</script\s*>|<style\b(?:"[^"]*"|'[^']*'|[^>"'])*>.*?</style\s*>`
 
 var (
 	csrfJSONRe           = regexp.MustCompile(`("csrfToken"\s*:\s*)(?:"(?:\\.|[^"\\])*"|null)`)
+	appConfigStartRe     = regexp.MustCompile(`window\.__APP_CONFIG__\s*=\s*\{`)
 	appVersionEmptyRe    = regexp.MustCompile(`("appVersion"\s*:\s*)(?:""|null)`)
 	googleFontsCSSURLRe  = regexp.MustCompile(`(?:https?:)?//fonts\.googleapis\.com/css2?\?`)
 	cspReportDirectiveRe = regexp.MustCompile(`(?i)(?:^|;\s*)(?:report-uri|report-to)\s+[^;]*`)
 
-	// Quote-aware HTML attribute span so '>' inside quoted values (like inline SVG data URIs) never truncates a tag.
-	htmlHeadOpenRe     = regexp.MustCompile(`(?is)<!--.*?-->|<head\b(?:"[^"]*"|'[^']*'|[^>"'])*>`)
-	htmlHeadCloseRe    = regexp.MustCompile(`(?is)<!--.*?-->|<script\b[^>]*>.*?</script>|<style\b[^>]*>.*?</style>|</head>`)
-	htmlFaviconRe      = regexp.MustCompile(`(?is)<!--.*?-->|<link\b(?:"[^"]*"|'[^']*'|[^>"'])*\brel\s*=\s*(?:"(?:shortcut\s+)?icon"|'(?:shortcut\s+)?icon'|icon\b)(?:"[^"]*"|'[^']*'|[^>"'])*>`)
-	htmlCharsetRe      = regexp.MustCompile(`(?is)<!--.*?-->|<script\b|<meta\b(?:"[^"]*"|'[^']*'|[^>"'])*\bcharset\s*=(?:"[^"]*"|'[^']*'|[^>"'])*>`)
-	htmlViewportMetaRe = regexp.MustCompile(`(?is)<meta\b(?:"[^"]*"|'[^']*'|[^>"'])*\bname\s*=\s*(?:"viewport"|'viewport'|viewport\b)(?:"[^"]*"|'[^']*'|[^>"'])*>`)
-	htmlAnyLinkTagRe   = regexp.MustCompile(`(?is)<link\b(?:"[^"]*"|'[^']*'|[^>"'])*>`)
+	// Quote-aware HTML attribute span so '>' inside quoted values (like inline SVG data URIs) never truncates a tag,
+	// while skipping HTML comments, <script>...</script>, and <style>...</style> blocks.
+	htmlHeadOpenRe     = regexp.MustCompile(`(?is)` + htmlSkipRawBlock + `|<head\b(?:"[^"]*"|'[^']*'|[^>"'])*>`)
+	htmlHeadCloseRe    = regexp.MustCompile(`(?is)` + htmlSkipRawBlock + `|</head\s*>`)
+	htmlFaviconRe      = regexp.MustCompile(`(?is)` + htmlSkipRawBlock + `|<link\b(?:"[^"]*"|'[^']*'|[^>"'])*\brel\s*=\s*(?:"(?:shortcut\s+)?icon"|'(?:shortcut\s+)?icon'|icon\b)(?:"[^"]*"|'[^']*'|[^>"'])*>`)
+	htmlCharsetRe      = regexp.MustCompile(`(?is)<!--.*?-->|<style\b(?:"[^"]*"|'[^']*'|[^>"'])*>.*?</style\s*>|<script\b|<meta\b(?:"[^"]*"|'[^']*'|[^>"'])*\bcharset\s*=(?:"[^"]*"|'[^']*'|[^>"'])*>`)
+	htmlViewportMetaRe = regexp.MustCompile(`(?is)` + htmlSkipRawBlock + `|<meta\b(?:"[^"]*"|'[^']*'|[^>"'])*\bname\s*=\s*(?:"viewport"|'viewport'|viewport\b)(?:"[^"]*"|'[^']*'|[^>"'])*>`)
+	htmlAnyLinkTagRe   = regexp.MustCompile(`(?is)` + htmlSkipRawBlock + `|<link\b(?:"[^"]*"|'[^']*'|[^>"'])*>`)
 	htmlHintRelRe      = regexp.MustCompile(`(?is)\brel\s*=\s*(?:"(?:preconnect|dns-prefetch|preload|prefetch)"|'(?:preconnect|dns-prefetch|preload|prefetch)'|(?:preconnect|dns-prefetch|preload|prefetch)\b)`)
 	htmlExtHrefRe      = regexp.MustCompile(`(?is)\bhref\s*=\s*(?:"(?:https?:)?//[^"]*"|'(?:https?:)?//[^']*'|(?:https?:)?//[^\s>]+)`)
 	htmlDoctypeRootRe  = regexp.MustCompile(`(?is)^(?:\xef\xbb\xbf|\s|<!--.*?-->|<!DOCTYPE\b[^>]*>|<html\b[^>]*>)*`)
@@ -183,21 +193,19 @@ func InjectCSRFTokenHTML(body []byte, sess string) ([]byte, bool) {
 		return out.Bytes(), true
 	}
 
-	marker := []byte("window.__APP_CONFIG__")
-	if idx := bytes.Index(body, marker); idx != -1 {
-		braceStart := bytes.IndexByte(body[idx:], '{')
-		if braceStart != -1 {
-			absStart := idx + braceStart
-			if absEnd := findBalancedBraceEnd(body, absStart); absEnd > absStart {
-				if newBlock, ok := replaceFirstLiteral(body[absStart:absEnd]); ok {
-					var out bytes.Buffer
-					out.Grow(len(body) + len(jb))
-					out.Write(body[:absStart])
-					out.Write(newBlock)
-					out.Write(body[absEnd:])
-					return out.Bytes(), true
-				}
+	if loc := appConfigStartRe.FindIndex(body); loc != nil {
+		absStart := loc[1] - 1
+		if absEnd := findBalancedBraceEnd(body, absStart); absEnd > absStart {
+			if newBlock, ok := replaceFirstLiteral(body[absStart:absEnd]); ok {
+				var out bytes.Buffer
+				out.Grow(len(body) + len(jb))
+				out.Write(body[:absStart])
+				out.Write(newBlock)
+				out.Write(body[absEnd:])
+				return out.Bytes(), true
 			}
+			// Balanced window.__APP_CONFIG__ object found without csrfToken: never fall through to global HTML.
+			return body, false
 		}
 	}
 
@@ -205,12 +213,24 @@ func InjectCSRFTokenHTML(body []byte, sess string) ([]byte, bool) {
 }
 
 func findBalancedBraceEnd(data []byte, start int) int {
+	n := len(data)
+	if start < 0 || start >= n || data[start] != '{' {
+		return -1
+	}
 	depth := 0
 	var quote byte
-	for i := start; i < len(data); i++ {
+	var tplExprDepths []int
+	for i := start; i < n; i++ {
 		c := data[i]
 		if quote != 0 {
-			if c == '\\' && i+1 < len(data) {
+			if c == '\\' && i+1 < n {
+				i++
+				continue
+			}
+			if quote == '`' && c == '$' && i+1 < n && data[i+1] == '{' {
+				tplExprDepths = append(tplExprDepths, depth)
+				depth++
+				quote = 0
 				i++
 				continue
 			}
@@ -219,6 +239,24 @@ func findBalancedBraceEnd(data []byte, start int) int {
 			}
 			continue
 		}
+		if c == '/' && i+1 < n {
+			if data[i+1] == '/' {
+				nl := bytes.IndexByte(data[i+2:], '\n')
+				if nl == -1 {
+					return -1
+				}
+				i += 2 + nl
+				continue
+			}
+			if data[i+1] == '*' {
+				endC := bytes.Index(data[i+2:], []byte("*/"))
+				if endC == -1 {
+					return -1
+				}
+				i += 2 + endC + 1
+				continue
+			}
+		}
 		switch c {
 		case '"', '\'', '`':
 			quote = c
@@ -226,7 +264,10 @@ func findBalancedBraceEnd(data []byte, start int) int {
 			depth++
 		case '}':
 			depth--
-			if depth == 0 {
+			if len(tplExprDepths) > 0 && depth == tplExprDepths[len(tplExprDepths)-1] {
+				tplExprDepths = tplExprDepths[:len(tplExprDepths)-1]
+				quote = '`'
+			} else if depth == 0 {
 				return i + 1
 			}
 		}
@@ -245,33 +286,27 @@ func InjectAppVersionHTML(body []byte, appVer string) []byte {
 	jb, _ := json.Marshal(ver)
 	jb = bytes.ReplaceAll(jb, []byte("</"), []byte(`<\/`))
 
-	marker := []byte("window.__APP_CONFIG__")
-	idx := bytes.Index(body, marker)
-	if idx == -1 {
-		return body
+	if loc := appConfigStartRe.FindIndex(body); loc != nil {
+		absStart := loc[1] - 1
+		absEnd := findBalancedBraceEnd(body, absStart)
+		if absEnd <= absStart {
+			return body
+		}
+		block := body[absStart:absEnd]
+		aloc := appVersionEmptyRe.FindSubmatchIndex(block)
+		if aloc == nil || len(aloc) < 4 {
+			return body
+		}
+		var out bytes.Buffer
+		out.Grow(len(body) + len(jb))
+		out.Write(body[:absStart])
+		out.Write(block[:aloc[3]])
+		out.Write(jb)
+		out.Write(block[aloc[1]:])
+		out.Write(body[absEnd:])
+		return out.Bytes()
 	}
-	braceStart := bytes.IndexByte(body[idx:], '{')
-	if braceStart == -1 {
-		return body
-	}
-	absStart := idx + braceStart
-	absEnd := findBalancedBraceEnd(body, absStart)
-	if absEnd <= absStart {
-		return body
-	}
-	block := body[absStart:absEnd]
-	loc := appVersionEmptyRe.FindSubmatchIndex(block)
-	if loc == nil || len(loc) < 4 {
-		return body
-	}
-	var out bytes.Buffer
-	out.Grow(len(body) + len(jb))
-	out.Write(body[:absStart])
-	out.Write(block[:loc[3]])
-	out.Write(jb)
-	out.Write(block[loc[1]:])
-	out.Write(body[absEnd:])
-	return out.Bytes()
+	return body
 }
 
 // NormalizeContentType converts non-standard upstream "image/svg" into standard "image/svg+xml".
@@ -359,10 +394,10 @@ func PatchIndexHTML(body []byte, sess, guardSHA12 string, hubVer ...string) []by
 	guardTag := fmt.Sprintf(`<script src="/__agy_assets/privacy_guard.js?v=%s"></script>`, guardSHA12)
 	injectSnippet := csrfBootTag + guardTag
 
-	// Find <head>...</head> skipping HTML comments.
+	// Find <head>...</head> skipping HTML comments, <script>, and <style> blocks.
 	headOpenStart, headOpenEnd := -1, -1
 	for _, m := range htmlHeadOpenRe.FindAllIndex(patched, -1) {
-		if bytes.HasPrefix(patched[m[0]:m[1]], []byte("<!--")) {
+		if isSkippedRawHTMLBlock(patched[m[0]:m[1]]) {
 			continue
 		}
 		headOpenStart, headOpenEnd = m[0], m[1]
@@ -373,10 +408,11 @@ func PatchIndexHTML(body []byte, sess, guardSHA12 string, hubVer ...string) []by
 		headCloseStart := -1
 		for _, m := range htmlHeadCloseRe.FindAllIndex(patched[headOpenEnd:], -1) {
 			tok := patched[headOpenEnd+m[0] : headOpenEnd+m[1]]
-			if bytes.EqualFold(tok, []byte("</head>")) {
-				headCloseStart = headOpenEnd + m[0]
-				break
+			if isSkippedRawHTMLBlock(tok) {
+				continue
 			}
+			headCloseStart = headOpenEnd + m[0]
+			break
 		}
 		if headCloseStart != -1 {
 			headInner := patched[headOpenEnd:headCloseStart]
@@ -407,14 +443,33 @@ func PatchIndexHTML(body []byte, sess, guardSHA12 string, hubVer ...string) []by
 	return assets.MinifyHTML(out.Bytes())
 }
 
+func hasPrefixFoldASCII(b []byte, prefix string) bool {
+	if len(b) < len(prefix) {
+		return false
+	}
+	return strings.EqualFold(string(b[:len(prefix)]), prefix)
+}
+
+func isSkippedRawHTMLBlock(tok []byte) bool {
+	return bytes.HasPrefix(tok, []byte("<!--")) ||
+		hasPrefixFoldASCII(tok, "<script") ||
+		hasPrefixFoldASCII(tok, "<style")
+}
+
 func replaceViewportFitCover(data []byte) []byte {
 	return htmlViewportMetaRe.ReplaceAllFunc(data, func(tag []byte) []byte {
+		if isSkippedRawHTMLBlock(tag) {
+			return tag
+		}
 		return bytes.ReplaceAll(tag, []byte("viewport-fit=cover"), []byte("viewport-fit=auto"))
 	})
 }
 
 func stripExternalHintLinks(data []byte) []byte {
 	return htmlAnyLinkTagRe.ReplaceAllFunc(data, func(tag []byte) []byte {
+		if isSkippedRawHTMLBlock(tag) {
+			return tag
+		}
 		if htmlHintRelRe.Match(tag) && htmlExtHrefRe.Match(tag) {
 			return nil
 		}
@@ -425,7 +480,7 @@ func stripExternalHintLinks(data []byte) []byte {
 func replaceFaviconLinks(headInner, iconTags []byte) []byte {
 	replaced := false
 	res := htmlFaviconRe.ReplaceAllFunc(headInner, func(match []byte) []byte {
-		if bytes.HasPrefix(match, []byte("<!--")) {
+		if isSkippedRawHTMLBlock(match) {
 			return match
 		}
 		if !replaced {
@@ -445,10 +500,10 @@ func injectIntoHeadPrefix(headInner, snippet []byte) []byte {
 	sub := headInner[:scanLen]
 	for _, m := range htmlCharsetRe.FindAllIndex(sub, -1) {
 		tok := sub[m[0]:m[1]]
-		if bytes.HasPrefix(tok, []byte("<!--")) {
+		if bytes.HasPrefix(tok, []byte("<!--")) || hasPrefixFoldASCII(tok, "<style") {
 			continue
 		}
-		if bytes.HasPrefix(bytes.ToLower(tok), []byte("<script")) {
+		if hasPrefixFoldASCII(tok, "<script") {
 			break
 		}
 		// Insert right after <meta charset=...>
@@ -507,6 +562,7 @@ func IsCacheableUpstreamStaticPath(rawPath, rawQuery string) (isCSS bool, isI18n
 // UpstreamStaticCache stores pre-compressed static files (patched main.js/prism_bundle.js + CSS/i18n).
 type UpstreamStaticCache struct {
 	mu          sync.Mutex
+	diskMu      sync.Mutex
 	maxEntries  int
 	maxBytes    int64
 	curBytes    int64
@@ -593,11 +649,31 @@ func (c *UpstreamStaticCache) LoadDiskGZ(ver, key string) []byte {
 	if p == "" {
 		return nil
 	}
+	c.diskMu.Lock()
 	b, err := os.ReadFile(p)
+	c.diskMu.Unlock()
 	if err != nil {
 		return nil
 	}
 	return b
+}
+
+// LoadDiskUnpacked reads a disk-cached .gz entry and decompresses it for both gzip and non-gzip clients.
+func (c *UpstreamStaticCache) LoadDiskUnpacked(ver, key string) (raw, gz []byte, ok bool) {
+	gz = c.LoadDiskGZ(ver, key)
+	if len(gz) == 0 {
+		return nil, nil, false
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(gz))
+	if err != nil {
+		return nil, nil, false
+	}
+	defer gr.Close()
+	raw, err = io.ReadAll(io.LimitReader(gr, MaxRewriteBodyBytes+1))
+	if err != nil || int64(len(raw)) > MaxRewriteBodyBytes {
+		return nil, nil, false
+	}
+	return raw, gz, true
 }
 
 func (c *UpstreamStaticCache) SaveDiskGZ(ver, key string, gz []byte) {
@@ -605,8 +681,96 @@ func (c *UpstreamStaticCache) SaveDiskGZ(ver, key string, gz []byte) {
 	if p == "" || len(gz) == 0 {
 		return
 	}
-	_ = os.MkdirAll(filepath.Dir(p), 0o700)
-	_ = os.WriteFile(p, gz, 0o600)
+	verDir := filepath.Dir(p)
+	keepBase := filepath.Base(p)
+	sum := sha256.Sum256([]byte(key))
+	keySuffix := "__" + hex.EncodeToString(sum[:])[:12] + ".gz"
+	upRoot := filepath.Dir(verDir)
+	verName := filepath.Base(verDir)
+
+	c.diskMu.Lock()
+	defer c.diskMu.Unlock()
+
+	if err := os.MkdirAll(verDir, 0o700); err != nil {
+		return
+	}
+	if err := atomicWriteBytes(p, gz); err != nil {
+		return
+	}
+
+	// Remove older PatchRev files for the same key in the current version directory.
+	if entries, err := os.ReadDir(verDir); err == nil {
+		for _, de := range entries {
+			if de.IsDir() || strings.HasPrefix(de.Name(), ".") {
+				continue
+			}
+			if strings.HasSuffix(de.Name(), keySuffix) && de.Name() != keepBase {
+				_ = os.Remove(filepath.Join(verDir, de.Name()))
+			}
+		}
+	}
+
+	// Remove obsolete version subdirectories when a concrete version is active.
+	if verName != "default" && verName != "unknown" {
+		if dirs, err := os.ReadDir(upRoot); err == nil {
+			for _, d := range dirs {
+				if d.IsDir() && d.Name() != verName {
+					_ = os.RemoveAll(filepath.Join(upRoot, d.Name()))
+				}
+			}
+		}
+	}
+
+	// Enforce per-version file count (<= 8) and byte budget (<= 32MB) by mtime.
+	c.pruneVerDirLocked(verDir, keepBase)
+}
+
+func (c *UpstreamStaticCache) pruneVerDirLocked(verDir, keepBase string) {
+	entries, err := os.ReadDir(verDir)
+	if err != nil {
+		return
+	}
+	type diskEntry struct {
+		name  string
+		mtime time.Time
+		size  int64
+	}
+	var files []diskEntry
+	var total int64
+	for _, de := range entries {
+		if de.IsDir() || strings.HasPrefix(de.Name(), ".") || !strings.HasSuffix(de.Name(), ".gz") {
+			continue
+		}
+		info, err := de.Info()
+		if err != nil {
+			continue
+		}
+		files = append(files, diskEntry{
+			name:  de.Name(),
+			mtime: info.ModTime(),
+			size:  info.Size(),
+		})
+		total += info.Size()
+	}
+	if len(files) <= MaxDiskUpstreamFiles && total <= MaxDiskUpstreamBytes {
+		return
+	}
+	sort.Slice(files, func(i, j int) bool {
+		return files[i].mtime.Before(files[j].mtime)
+	})
+	kept := len(files)
+	for _, f := range files {
+		if kept <= MaxDiskUpstreamFiles && total <= MaxDiskUpstreamBytes {
+			break
+		}
+		if f.name == keepBase {
+			continue
+		}
+		if os.Remove(filepath.Join(verDir, f.name)) == nil {
+			total -= f.size
+			kept--
+		}
+	}
 }
 
 // BuildWaitingResponse renders the 503 waiting page (HTML or JSON) when `agy --hub` is not ready.
@@ -616,6 +780,7 @@ func BuildWaitingResponse(wantHTML bool, hubState string, ps probe.Status, reqHo
 			"state":          ps.State,
 			"consecutive_ok": ps.Streak,
 			"required_ok":    ps.Required,
+			"elapsed_secs":   ps.ElapsedSecs,
 		}
 		if ps.LastError != "" {
 			probeObj["last_error"] = config.RedactSecrets(ps.LastError)
@@ -635,17 +800,22 @@ func BuildWaitingResponse(wantHTML bool, hubState string, ps probe.Status, reqHo
 	case "soft_restarting", "restarting":
 		title = "Refreshing Antigravity Hub…"
 	}
+	elapsedRow := ""
+	if ps.ElapsedSecs > 0 {
+		elapsedRow = fmt.Sprintf(`<div><span>Elapsed</span><code>%.1fs</code></div>`, ps.ElapsedSecs)
+	}
 	errRow := ""
 	if ps.LastError != "" {
 		errRow = fmt.Sprintf(`<div><span>Last error</span><code>%s</code></div>`, html.EscapeString(config.RedactSecrets(ps.LastError)))
 	}
-	rawHTML := fmt.Sprintf(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><noscript><meta http-equiv="refresh" content="3"></noscript><title>%s</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0d0f17;color:#e5e7eb;font-family:system-ui,-apple-system,sans-serif}.card{max-width:460px;width:90vw;padding:24px;border-radius:16px;background:#141724;border:1px solid rgba(255,255,255,.08);box-shadow:0 16px 48px rgba(0,0,0,.45)}h1{margin:0 0 12px;font-size:18px;font-weight:600}.meta{display:grid;gap:8px;font-size:13px;color:#9ca3af;margin:14px 0}.meta div{display:flex;justify-content:space-between;gap:12px}code{color:#cbd5e1;font-size:12px;word-break:break-all}.actions{display:flex;gap:10px;margin-top:16px}button,a{padding:8px 14px;border-radius:8px;font-size:13px;cursor:pointer;text-decoration:none;border:1px solid rgba(255,255,255,.12);background:#1f2438;color:#fff}</style></head><body><div class="card"><h1>%s</h1><div class="meta"><div><span>Hub state</span><code>%s</code></div><div><span>Target</span><code>%s</code></div><div><span>Checks</span><code>%d / %d</code></div>%s</div><div class="actions"><button onclick="location.reload()">Reload</button><a href="/">Home</a></div></div><script>(function(){function poll(){var c=typeof AbortController!=='undefined'?new AbortController():null;var t=c?setTimeout(function(){c.abort();},3500):0;fetch('/__agy_health',{cache:'no-store',signal:c?c.signal:undefined}).then(function(r){if(t)clearTimeout(t);if(r.ok)location.reload();}).catch(function(){if(t)clearTimeout(t);});}setTimeout(poll,800);setInterval(poll,3000);})();</script></body></html>`,
+	rawHTML := fmt.Sprintf(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><noscript><meta http-equiv="refresh" content="3"></noscript><title>%s</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0d0f17;color:#e5e7eb;font-family:system-ui,-apple-system,sans-serif}.card{max-width:460px;width:90vw;padding:24px;border-radius:16px;background:#141724;border:1px solid rgba(255,255,255,.08);box-shadow:0 16px 48px rgba(0,0,0,.45)}h1{margin:0 0 12px;font-size:18px;font-weight:600}.meta{display:grid;gap:8px;font-size:13px;color:#9ca3af;margin:14px 0}.meta div{display:flex;justify-content:space-between;gap:12px}code{color:#cbd5e1;font-size:12px;word-break:break-all}.actions{display:flex;gap:10px;margin-top:16px}button,a{padding:8px 14px;border-radius:8px;font-size:13px;cursor:pointer;text-decoration:none;border:1px solid rgba(255,255,255,.12);background:#1f2438;color:#fff}</style></head><body><div class="card"><h1>%s</h1><div class="meta"><div><span>Hub state</span><code>%s</code></div><div><span>Target</span><code>%s</code></div><div><span>Checks</span><code>%d / %d</code></div>%s%s</div><div class="actions"><button onclick="location.reload()">Reload</button><a href="/">Home</a></div></div><script>(function(){var busy=false;function poll(){if(busy)return;busy=true;var c=typeof AbortController!=='undefined'?new AbortController():null;var t=c?setTimeout(function(){try{c.abort();}catch(e){}},3500):0;fetch('/__agy_health',{cache:'no-store',signal:c?c.signal:undefined}).then(function(r){if(t)clearTimeout(t);busy=false;if(r.ok)location.reload();}).catch(function(){if(t)clearTimeout(t);busy=false;});}setTimeout(poll,800);setInterval(poll,3000);})();</script></body></html>`,
 		html.EscapeString(title),
 		html.EscapeString(title),
 		html.EscapeString(hubState),
 		html.EscapeString(config.RedactSecrets(ps.URL)),
 		ps.Streak,
 		ps.Required,
+		elapsedRow,
 		errRow,
 	)
 	_ = reqHost

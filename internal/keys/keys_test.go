@@ -57,3 +57,38 @@ func TestInitKeysAndKnownHosts(t *testing.T) {
 		t.Fatalf("ReadPublicKey mismatch: %q vs %q (err=%v)", readPub, pub1, err)
 	}
 }
+
+func TestEnsureKnownHostsRejectsSymlinkParent(t *testing.T) {
+	tmp := t.TempDir()
+	realDir := filepath.Join(tmp, "real")
+	if err := os.MkdirAll(realDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symDir := filepath.Join(tmp, "symdir")
+	if err := os.Symlink(realDir, symDir); err != nil {
+		t.Skipf("symlink creation not permitted in this environment: %v", err)
+	}
+
+	cfg := config.Default()
+	cfg.SSH.Host = "tunnel.example.com"
+	cfg.SSH.Port = 50101
+	cfg.SSH.HostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+	cfg.SSH.KnownHostsPath = filepath.Join(symDir, "known_hosts")
+
+	paths := config.ResolvePaths(cfg, tmp, filepath.Join(tmp, "config.json"), config.Overrides{})
+	if _, err := EnsureKnownHosts(cfg, paths); err == nil {
+		t.Fatal("expected EnsureKnownHosts to reject symlink parent directory")
+	}
+
+	// Also verify symlink known_hosts file itself is rejected.
+	realFile := filepath.Join(realDir, "target_kh")
+	_ = os.WriteFile(realFile, []byte("old"), 0o600)
+	symFile := filepath.Join(realDir, "known_hosts")
+	if err := os.Symlink(realFile, symFile); err != nil {
+		t.Skipf("file symlink creation not permitted: %v", err)
+	}
+	paths.SSHKnownHostsPath = symFile
+	if _, err := EnsureKnownHosts(cfg, paths); err == nil {
+		t.Fatal("expected EnsureKnownHosts to reject symlink known_hosts file")
+	}
+}

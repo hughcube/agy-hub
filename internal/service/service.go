@@ -74,16 +74,23 @@ type RestartRequest struct {
 // SetupLogger configures slog with secret redaction and lumberjack rotation.
 // Returns a cleanup func that flushes and closes log files cleanly (vital for Windows self-handoff).
 func SetupLogger(cfg *config.Config, paths *config.ResolvedPaths, foreground bool) func() {
-	_ = os.MkdirAll(filepath.Dir(paths.LogFile), 0o700)
-	lj := &lumberjack.Logger{
-		Filename:   paths.LogFile,
-		MaxSize:    cfg.Logging.MaxSizeMB,
-		MaxBackups: cfg.Logging.MaxBackups,
-		Compress:   false,
-	}
-	var out io.Writer = &redactingWriter{dst: lj}
-	if foreground {
-		out = io.MultiWriter(out, &redactingWriter{dst: os.Stderr})
+	logDir := filepath.Dir(paths.LogFile)
+	_ = os.MkdirAll(logDir, 0o700)
+	var lj *lumberjack.Logger
+	var out io.Writer
+	if isSymlink(logDir) || isSymlink(paths.LogFile) {
+		out = &redactingWriter{dst: os.Stderr}
+	} else {
+		lj = &lumberjack.Logger{
+			Filename:   paths.LogFile,
+			MaxSize:    cfg.Logging.MaxSizeMB,
+			MaxBackups: cfg.Logging.MaxBackups,
+			Compress:   false,
+		}
+		out = &redactingWriter{dst: lj}
+		if foreground {
+			out = io.MultiWriter(out, &redactingWriter{dst: os.Stderr})
+		}
 	}
 
 	lvl := slog.LevelInfo
@@ -99,7 +106,9 @@ func SetupLogger(cfg *config.Config, paths *config.ResolvedPaths, foreground boo
 	slog.SetDefault(slog.New(h))
 
 	return func() {
-		_ = lj.Close()
+		if lj != nil {
+			_ = lj.Close()
+		}
 	}
 }
 
@@ -113,22 +122,37 @@ func (w *redactingWriter) Write(p []byte) (int, error) {
 	return len(p), err
 }
 
+func isSymlink(path string) bool {
+	fi, err := os.Lstat(path)
+	return err == nil && fi.Mode()&os.ModeSymlink != 0
+}
+
+func removeIfNotSymlink(path string) {
+	if !isSymlink(path) {
+		_ = os.Remove(path)
+	}
+}
+
 func openAppendNoSymlink(path string) (*os.File, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if isSymlink(dir) {
+		return nil, fmt.Errorf("refusing to open log file under symlink directory: %s", dir)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+	if isSymlink(path) {
 		return nil, fmt.Errorf("refusing to open symlink log file: %s", path)
 	}
 	rotateErrFileIfNeeded(path)
-	return os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	return openAppendNoFollow(path)
 }
 
 func rotateErrFileIfNeeded(path string) {
 	const maxSize = 5 * 1024 * 1024
 	const keepBytes = 256 * 1024
-	fi, err := os.Stat(path)
-	if err != nil || fi.Size() <= maxSize {
+	fi, err := os.Lstat(path)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() || fi.Size() <= maxSize {
 		return
 	}
 	f, err := os.Open(path)
@@ -147,10 +171,13 @@ func rotateErrFileIfNeeded(path string) {
 	for len(tail) > 0 && !utf8.RuneStart(tail[0]) {
 		tail = tail[1:]
 	}
-	_ = os.WriteFile(path, tail, 0o600)
+	_ = atomicWrite(path, tail, 0o600)
 }
 
 func WritePIDFile(paths *config.ResolvedPaths, pid int) error {
+	if isSymlink(paths.PIDFile) {
+		return fmt.Errorf("refusing to write symlink pid file: %s", paths.PIDFile)
+	}
 	if err := os.MkdirAll(paths.RunDir, 0o700); err != nil {
 		return err
 	}
@@ -160,6 +187,9 @@ func WritePIDFile(paths *config.ResolvedPaths, pid int) error {
 }
 
 func ReadPIDFile(paths *config.ResolvedPaths) (pid int, ctime string) {
+	if isSymlink(paths.PIDFile) {
+		return 0, ""
+	}
 	b, err := os.ReadFile(paths.PIDFile)
 	if err != nil {
 		return 0, ""
@@ -185,13 +215,16 @@ func GetRunningPID(paths *config.ResolvedPaths) (int, string) {
 		return 0, ""
 	}
 	if !procutil.PIDMatchesCreateTime(pid, ctime) {
-		_ = os.Remove(paths.PIDFile)
+		removeIfNotSymlink(paths.PIDFile)
 		return 0, ""
 	}
 	return pid, ctime
 }
 
 func WriteState(paths *config.ResolvedPaths, st *DaemonState) {
+	if isSymlink(paths.StateFile) {
+		return
+	}
 	if err := os.MkdirAll(paths.RunDir, 0o700); err != nil {
 		return
 	}
@@ -203,6 +236,9 @@ func WriteState(paths *config.ResolvedPaths, st *DaemonState) {
 }
 
 func ReadState(paths *config.ResolvedPaths) *DaemonState {
+	if isSymlink(paths.StateFile) {
+		return nil
+	}
 	b, err := os.ReadFile(paths.StateFile)
 	if err != nil {
 		return nil
@@ -216,6 +252,12 @@ func ReadState(paths *config.ResolvedPaths) *DaemonState {
 
 func atomicWrite(path string, data []byte, mode os.FileMode) error {
 	dir := filepath.Dir(path)
+	if isSymlink(dir) {
+		return fmt.Errorf("refusing to write under symlink directory: %s", dir)
+	}
+	if isSymlink(path) {
+		return fmt.Errorf("refusing to write symlink file: %s", path)
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
@@ -262,6 +304,14 @@ func IsInsideDaemonTree(paths *config.ResolvedPaths) bool {
 
 // RequestSelfRestart writes restart.flag atomically so the outer daemon performs safe self-handoff.
 func RequestSelfRestart(paths *config.ResolvedPaths, req RestartRequest) error {
+	if _, err := os.Lstat(paths.StopFlag); err == nil {
+		return errors.New("daemon is stopping (stop.flag exists); refusing self-restart")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("check stop flag: %w", err)
+	}
+	if isSymlink(paths.RestartFlag) {
+		return fmt.Errorf("refusing to write symlink restart flag: %s", paths.RestartFlag)
+	}
 	if req.RequestedAt == 0 {
 		req.RequestedAt = float64(time.Now().UnixNano()) / 1e9
 	}
@@ -273,6 +323,9 @@ func RequestSelfRestart(paths *config.ResolvedPaths, req RestartRequest) error {
 }
 
 func ReadRestartFlag(paths *config.ResolvedPaths) *RestartRequest {
+	if isSymlink(paths.RestartFlag) {
+		return nil
+	}
 	b, err := os.ReadFile(paths.RestartFlag)
 	if err != nil {
 		return nil
@@ -341,11 +394,18 @@ func StartDaemon(cfg *config.Config, paths *config.ResolvedPaths, runArgs []stri
 			Elapsed:   time.Since(t0).Seconds(),
 		}
 	}
+	if IsLockHeld(paths.LockFile) {
+		return &StartResult{
+			OK:      false,
+			Error:   "instance lock is already held by another agy-hub daemon",
+			Elapsed: time.Since(t0).Seconds(),
+		}
+	}
 
 	emit("config_validated", map[string]any{"mode": cfg.LaunchMode, "config": paths.ConfigFile})
 
-	_ = os.Remove(paths.StopFlag)
-	_ = os.Remove(paths.RestartFlag)
+	removeIfNotSymlink(paths.StopFlag)
+	removeIfNotSymlink(paths.RestartFlag)
 
 	exe, err := os.Executable()
 	if err != nil {
@@ -403,7 +463,19 @@ func waitHubReady(cfg *config.Config, paths *config.ResolvedPaths, daemonPID int
 		if st != nil && st.DaemonPID == daemonPID {
 			if cfg.NetworkProbe.Enabled && !probeDoneEmitted {
 				if st.Probe.State == "ready" || st.Probe.State == "disabled" {
-					emit("probe_passed", map[string]any{"streak": st.Probe.Streak, "required": st.Probe.Required, "latency_ms": st.Probe.LastLatencyMs})
+					emit("probe_passed", map[string]any{
+						"streak":             st.Probe.Streak,
+						"required":           st.Probe.Required,
+						"latency_ms":         st.Probe.LastLatencyMs,
+						"proceed_on_timeout": false,
+					})
+					probeDoneEmitted = true
+				} else if st.Probe.State == "timeout" && cfg.NetworkProbe.OnTimeout == "proceed" {
+					emit("probe_passed", map[string]any{
+						"streak":             st.Probe.Streak,
+						"required":           st.Probe.Required,
+						"proceed_on_timeout": true,
+					})
 					probeDoneEmitted = true
 				} else if st.Probe.Attempts > lastProbeAttempts {
 					lastProbeAttempts = st.Probe.Attempts
@@ -482,14 +554,51 @@ func StopDaemon(paths *config.ResolvedPaths, timeout time.Duration, onProgress P
 
 	pid, ctime := GetRunningPID(paths)
 	if pid <= 0 {
-		_ = os.Remove(paths.StopFlag)
+		removeIfNotSymlink(paths.StopFlag)
+		if IsLockHeld(paths.LockFile) {
+			return &StopResult{
+				OK:         false,
+				WasRunning: true,
+				Elapsed:    time.Since(t0).Seconds(),
+				Error:      "no valid PID file found, but instance lock is still held",
+			}
+		}
 		emit("stop_not_running", nil)
 		return &StopResult{OK: true, WasRunning: false, Elapsed: time.Since(t0).Seconds()}
 	}
 
+	type childProc struct {
+		pid   int
+		ctime string
+	}
+	var children []childProc
+	var knownHubPID, knownSSHPID int
+	if st := ReadState(paths); st != nil && st.DaemonPID == pid {
+		if st.AgyPID > 0 {
+			knownHubPID = st.AgyPID
+			if st.AgyPIDCTime != "" {
+				children = append(children, childProc{pid: st.AgyPID, ctime: st.AgyPIDCTime})
+			}
+		}
+		if st.SSHPID > 0 {
+			knownSSHPID = st.SSHPID
+			if st.SSHPIDCTime != "" {
+				children = append(children, childProc{pid: st.SSHPID, ctime: st.SSHPIDCTime})
+			}
+		}
+	}
+
 	// Write stop.flag atomically.
-	_ = atomicWrite(paths.StopFlag, []byte(fmt.Sprintf("%d\n", time.Now().Unix())), 0o600)
-	emit("stop_signal_sent", map[string]any{"pid": pid})
+	if err := atomicWrite(paths.StopFlag, []byte(fmt.Sprintf("%d\n", time.Now().Unix())), 0o600); err != nil {
+		return &StopResult{
+			OK:         false,
+			WasRunning: true,
+			PID:        pid,
+			Elapsed:    time.Since(t0).Seconds(),
+			Error:      err.Error(),
+		}
+	}
+	emit("stop_signal_sent", map[string]any{"pid": pid, "hub_pid": knownHubPID, "ssh_pid": knownSSHPID})
 
 	if timeout <= 0 {
 		timeout = 12 * time.Second
@@ -497,31 +606,76 @@ func StopDaemon(paths *config.ResolvedPaths, timeout time.Duration, onProgress P
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		if !procutil.PIDStillRunningForStop(pid, ctime) && !IsLockHeld(paths.LockFile) {
-			_ = os.Remove(paths.PIDFile)
-			_ = os.Remove(paths.StopFlag)
+			removeIfNotSymlink(paths.PIDFile)
+			removeIfNotSymlink(paths.StopFlag)
 			emit("stop_done", map[string]any{"pid": pid, "force_killed": false, "elapsed": time.Since(t0).Seconds()})
 			return &StopResult{OK: true, WasRunning: true, PID: pid, Elapsed: time.Since(t0).Seconds()}
 		}
 		time.Sleep(150 * time.Millisecond)
 	}
 
-	// Force kill fallback (only if PID creation time still matches!)
-	stopManagedAutostartService(paths)
+	// Force kill fallback (only if PID creation time still matches!).
 	forceKilled := false
-	if procutil.PIDMatchesCreateTime(pid, ctime) {
-		emit("stop_force_kill", map[string]any{"pid": pid})
-		procutil.KillProcessTree(pid)
-		forceKilled = true
-		time.Sleep(500 * time.Millisecond)
+	if procutil.PIDStillRunningForStop(pid, ctime) || IsLockHeld(paths.LockFile) {
+		if !procutil.PIDMatchesCreateTime(pid, ctime) {
+			if IsLockHeld(paths.LockFile) {
+				return &StopResult{
+					OK:         false,
+					WasRunning: true,
+					PID:        pid,
+					Elapsed:    time.Since(t0).Seconds(),
+					Error:      fmt.Sprintf("daemon (PID %d) is still running or lock is held, but create time fingerprint mismatch; refusing blind kill", pid),
+				}
+			}
+		} else {
+			stopManagedAutostartService(paths)
+			emit("stop_force_kill", map[string]any{"pid": pid})
+			procutil.KillProcessTree(pid)
+			forceKilled = true
+			for _, ch := range children {
+				if ch.ctime != "" && procutil.PIDMatchesCreateTime(ch.pid, ch.ctime) {
+					procutil.KillProcessTree(ch.pid)
+				}
+			}
+			killWait := time.Now().Add(3 * time.Second)
+			for time.Now().Before(killWait) {
+				if !procutil.PIDStillRunningForStop(pid, ctime) && !IsLockHeld(paths.LockFile) {
+					break
+				}
+				time.Sleep(150 * time.Millisecond)
+			}
+		}
+	} else {
+		// Even if the daemon exited right before the fallback branch, still clean up any orphaned tracked children.
+		for _, ch := range children {
+			if ch.ctime != "" && procutil.PIDMatchesCreateTime(ch.pid, ch.ctime) {
+				procutil.KillProcessTree(ch.pid)
+			}
+		}
 	}
-	_ = os.Remove(paths.PIDFile)
-	_ = os.Remove(paths.StopFlag)
+
+	if procutil.PIDStillRunningForStop(pid, ctime) || IsLockHeld(paths.LockFile) {
+		return &StopResult{
+			OK:          false,
+			WasRunning:  true,
+			PID:         pid,
+			ForceKilled: forceKilled,
+			Elapsed:     time.Since(t0).Seconds(),
+			Error:       fmt.Sprintf("failed to stop daemon (PID %d): process or instance lock still active", pid),
+		}
+	}
+
+	removeIfNotSymlink(paths.PIDFile)
+	removeIfNotSymlink(paths.StopFlag)
 	emit("stop_done", map[string]any{"pid": pid, "force_killed": forceKilled, "elapsed": time.Since(t0).Seconds()})
 	return &StopResult{OK: true, WasRunning: true, PID: pid, ForceKilled: forceKilled, Elapsed: time.Since(t0).Seconds()}
 }
 
 // ReadTailLines reads the last maxLines lines from file (reading at most maxBytes from EOF) and redacts secrets.
 func ReadTailLines(path string, maxLines int, maxBytes int64) []string {
+	if isSymlink(path) {
+		return nil
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil

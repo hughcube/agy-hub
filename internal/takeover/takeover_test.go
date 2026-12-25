@@ -3,6 +3,7 @@ package takeover
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -10,7 +11,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/hughcube/agy-hub/internal/config"
 	"github.com/hughcube/agy-hub/internal/procutil"
@@ -314,5 +317,192 @@ func TestIsBenignExtraOwnerFailClosed(t *testing.T) {
 	}
 	if !isBenignExtraOwner(&procutil.ProcessIdentity{PID: 13, ExeName: "msmpeng.exe", Cmdline: `"C:\ProgramData\Defender\MsMpEng.exe"`}, nil) {
 		t.Fatal("verified antivirus scanner handle should be tolerated")
+	}
+}
+
+func TestCmdlineHasSubcommandEdgeCases(t *testing.T) {
+	cases := []struct {
+		cmd  string
+		sub  string
+		want bool
+	}{
+		{`agy --project /foo server`, "server", true},
+		{`agy --project server`, "server", false},
+		{`agy --project=/foo server`, "server", true},
+		{`agy --project=server`, "server", false},
+		{`agy -p /foo server`, "server", true},
+		{`agy -p server`, "server", false},
+		{`agy --verbose --port 5000 server`, "server", true},
+		{`agy server --port 5000`, "server", true},
+		{`agy ask server`, "server", false},
+		{`agy -- server`, "server", true},
+		{`"C:\Program Files\My User\agy.exe" --cwd /work/dir server`, "server", true},
+	}
+	for _, tc := range cases {
+		got := cmdlineHasSubcommand(tc.cmd, tc.sub)
+		if got != tc.want {
+			t.Fatalf("cmdlineHasSubcommand(%q, %q) = %v, want %v", tc.cmd, tc.sub, got, tc.want)
+		}
+	}
+}
+
+func TestExecuteCooldownPreservesTokenAndSkipsTerminateWhenUnlocked(t *testing.T) {
+	tmp := t.TempDir()
+	convsDir := filepath.Join(tmp, "conversations")
+	presenceDir := filepath.Join(tmp, "presence")
+	_ = os.MkdirAll(convsDir, 0o700)
+	_ = os.MkdirAll(presenceDir, 0o700)
+
+	cid := "11111111-2222-3333-4444-555555555555"
+	paths := &config.ResolvedPaths{
+		ConversationsDir:  convsDir,
+		PresenceDir:       presenceDir,
+		TakeoverEventsDir: filepath.Join(tmp, "takeover_events"),
+	}
+	var notifyCalls atomic.Int32
+	coord := NewCoordinator(paths, Callbacks{
+		GetHubPID: func() int { return 999999 },
+	})
+	coord.notifyFn = func(string, int) { notifyCalls.Add(1) }
+
+	// Seed a valid token pointing to our own live PID (which is NOT agy.exe and would fail terminatePIDVerified if called).
+	tok := "tk_test_valid_token"
+	coord.tokenMu.Lock()
+	coord.tokens[tok] = &confirmEntry{
+		CID:        cid,
+		PID:        os.Getpid(),
+		CreateTime: "test:1",
+		Status:     "CASCADE_RUN_STATUS_IDLE",
+		CreatedAt:  time.Now(),
+		ExpiresAt:  time.Now().Add(ConfirmTokenTTL),
+	}
+	// Put cid in active 8s cooldown
+	coord.cidCooldown[cid] = time.Now()
+	coord.tokenMu.Unlock()
+
+	// 1. Cooldown returns 429 WITHOUT consuming the valid token
+	code1, body1 := coord.Execute(context.Background(), cid, tok, false, false)
+	if code1 != 429 || body1["reason"] != "takeover_cooldown" {
+		t.Fatalf("expected 429 takeover_cooldown, got %d %v", code1, body1)
+	}
+	coord.tokenMu.Lock()
+	_, stillExists := coord.tokens[tok]
+	coord.tokenMu.Unlock()
+	if !stillExists {
+		t.Fatal("429 cooldown must not consume valid confirm_token")
+	}
+
+	// 2. Clear cooldown; since presence/<cid>.lock is not held externally, Execute skips terminatePIDVerified and succeeds
+	coord.tokenMu.Lock()
+	delete(coord.cidCooldown, cid)
+	coord.tokenMu.Unlock()
+
+	code2, body2 := coord.Execute(context.Background(), cid, tok, false, false)
+	if code2 != 200 || body2["action"] != "taken_over_without_restart" {
+		t.Fatalf("expected 200 taken_over_without_restart, got %d %v", code2, body2)
+	}
+	if body2["cli_stopped"] != false || body2["lock_released"] != true {
+		t.Fatalf("expected cli_stopped=false and lock_released=true, got %v", body2)
+	}
+	if notifyCalls.Load() != 0 {
+		t.Fatalf("expected no desktop notify when CLI was not terminated, got %d", notifyCalls.Load())
+	}
+
+	// 3. Replaying the consumed token must fail with 409 stale_confirm_token
+	coord.tokenMu.Lock()
+	delete(coord.cidCooldown, cid)
+	coord.tokenMu.Unlock()
+	code3, body3 := coord.Execute(context.Background(), cid, tok, false, false)
+	if code3 != 409 || body3["reason"] != "stale_confirm_token" {
+		t.Fatalf("expected 409 stale_confirm_token on replay, got %d %v", code3, body3)
+	}
+}
+
+func TestTriggerL1BackgroundRefreshAndBlockingCacheBackfill(t *testing.T) {
+	tmp := t.TempDir()
+	paths := &config.ResolvedPaths{
+		ConversationsDir:  filepath.Join(tmp, "conversations"),
+		PresenceDir:       filepath.Join(tmp, "presence"),
+		TakeoverEventsDir: filepath.Join(tmp, "takeover_events"),
+	}
+	coord := NewCoordinator(paths, Callbacks{})
+
+	cid1 := "11111111-2222-3333-4444-555555555555"
+	cid2 := "22222222-2222-3333-4444-555555555555"
+
+	var scanCalls atomic.Int32
+	doneCh := make(chan struct{}, 4)
+	coord.l1ScanHookFn = func(cands []string) []string {
+		n := scanCalls.Add(1)
+		defer func() {
+			select {
+			case doneCh <- struct{}{}:
+			default:
+			}
+		}()
+		if n == 1 {
+			return []string{cid1}
+		}
+		return []string{cid2}
+	}
+
+	// 1. Blocking L1LockSnapshot populates both l1CIDs and l1CurCache
+	locked, curLocked := coord.L1LockSnapshot([]string{cid1, cid2}, cid1, false)
+	if !curLocked || len(locked) != 1 || locked[0] != cid1 {
+		t.Fatalf("expected cid1 locked from blocking scan, got locked=%v curLocked=%v", locked, curLocked)
+	}
+	coord.l1Mu.Lock()
+	e1, ok1 := coord.l1CurCache[cid1]
+	e2, ok2 := coord.l1CurCache[cid2]
+	coord.l1Mu.Unlock()
+	if !ok1 || !e1.locked || !ok2 || e2.locked {
+		t.Fatalf("expected blocking scan to backfill l1CurCache for all scanned CIDs, got e1=(%v,%v) e2=(%v,%v)", ok1, e1.locked, ok2, e2.locked)
+	}
+	// Drain signal from blocking call
+	select {
+	case <-doneCh:
+	default:
+	}
+
+	// 2. TriggerL1BackgroundRefresh bypasses fresh 3s cache window and updates snapshot
+	coord.TriggerL1BackgroundRefresh([]string{cid1, cid2})
+	select {
+	case <-doneCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for TriggerL1BackgroundRefresh")
+	}
+	// Wait briefly for post-scan cache write under l1Mu
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		coord.l1Mu.Lock()
+		c2 := coord.l1CurCache[cid2]
+		coord.l1Mu.Unlock()
+		if c2.locked {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	locked2, curLocked2 := coord.L1LockSnapshot([]string{cid1, cid2}, cid1, true)
+	if curLocked2 || len(locked2) != 1 || locked2[0] != cid2 {
+		t.Fatalf("expected refreshed snapshot [cid2] and curLocked=false, got locked=%v curLocked=%v", locked2, curLocked2)
+	}
+	if scanCalls.Load() != 2 {
+		t.Fatalf("expected exactly 2 scans (1 blocking + 1 forced background), got %d", scanCalls.Load())
+	}
+}
+
+func TestParseLsofOwnersSymlinkNormalization(t *testing.T) {
+	realPath := "/private/var/folders/xx/lockfile.lock"
+	out := "p123\nn/var/folders/xx/lockfile.lock\np456\nn/tmp/other.lock\np789\nn/private/var/folders/xx/lockfile.lock\n"
+	eval := func(p string) (string, error) {
+		if p == "/var/folders/xx/lockfile.lock" {
+			return realPath, nil
+		}
+		return "", errors.New("not found")
+	}
+	owners := parseLsofOwners(out, realPath, eval)
+	if len(owners) != 2 || owners[0] != 123 || owners[1] != 789 {
+		t.Fatalf("expected [123 789], got %v", owners)
 	}
 }
