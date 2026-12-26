@@ -2,6 +2,10 @@ package keys
 
 import (
 	"bytes"
+	"crypto/hmac"
+	"crypto/sha1"
+	"encoding/base64"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -275,5 +279,62 @@ func TestEnsureKnownHostsExplicitPreservesOtherEntries(t *testing.T) {
 	}
 	if !strings.Contains(got, cfg.SSH.KnownHostsEntry()) {
 		t.Fatalf("expected updated host entry in explicit known_hosts:\n%s", got)
+	}
+}
+
+func TestInitKeysPreservesPrivateKeyWhenPubMissing(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Default()
+	paths := config.ResolvePaths(cfg, tmp, filepath.Join(tmp, "config.json"), config.Overrides{})
+
+	pub1, gen1, err := InitKeys(cfg, paths, false)
+	if err != nil || !gen1 || pub1 == "" {
+		t.Fatalf("initial InitKeys failed: pub=%q gen=%v err=%v", pub1, gen1, err)
+	}
+	origPriv, err := os.ReadFile(paths.SSHKeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(paths.SSHPubPath); err != nil {
+		t.Fatal(err)
+	}
+
+	pub2, gen2, err := InitKeys(cfg, paths, false)
+	if err != nil {
+		t.Fatalf("InitKeys with missing .pub failed: %v", err)
+	}
+	if gen2 {
+		t.Fatal("expected InitKeys without --force not to regenerate existing private key")
+	}
+	afterPriv, err := os.ReadFile(paths.SSHKeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(origPriv) != string(afterPriv) {
+		t.Fatal("existing private key was overwritten when .pub was missing")
+	}
+	if pub1 != pub2 {
+		t.Fatalf("regenerated pubkey (including comment) mismatch: orig=%q new=%q", pub1, pub2)
+	}
+	if len(strings.Fields(pub2)) < 3 {
+		t.Fatalf("expected regenerated pubkey to include comment, got %q", pub2)
+	}
+}
+
+func TestMergeKnownHostsReplacesHashedEntry(t *testing.T) {
+	// OpenSSH hashed entry for "tunnel.example.com" with salt "0123456789abcdef0123"
+	salt := []byte("0123456789abcdef0123")
+	mac := hmac.New(sha1.New, salt)
+	_, _ = mac.Write([]byte("tunnel.example.com"))
+	hashedHost := fmt.Sprintf("|1|%s|%s", base64.StdEncoding.EncodeToString(salt), base64.StdEncoding.EncodeToString(mac.Sum(nil)))
+
+	existing := fmt.Sprintf("%s ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOLDKEY\nother.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOTHER\n", hashedHost)
+	expected := "tunnel.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINEWKEY"
+	merged := mergeKnownHostsEntry(existing, "Tunnel.Example.COM", expected)
+	if strings.Contains(merged, hashedHost) {
+		t.Fatalf("expected hashed entry for target host to be replaced:\n%s", merged)
+	}
+	if !strings.Contains(merged, expected) || !strings.Contains(merged, "other.example.com") {
+		t.Fatalf("merged known_hosts missing expected or unrelated entry:\n%s", merged)
 	}
 }

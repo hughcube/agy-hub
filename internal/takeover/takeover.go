@@ -85,6 +85,7 @@ type Callbacks struct {
 	SyncStatusSnapshot func(cid string) syncer.SyncStatusResponse
 	IsCIDLoaded        func(cid string) bool
 	HubStepForCID      func(cid string) *int
+	PrewarmCID         func(ctx context.Context, cid string) bool
 	RefreshAndInspect  func(ctx context.Context) map[string]any
 	TriggerSync        func(bypassDebounce bool)
 }
@@ -742,8 +743,9 @@ func splitCmdlineArgs(cmdline string) []string {
 }
 
 // isBenignExtraOwner reports whether a non-CLI extra handle returned by Windows Restart Manager
-// is safe to ignore (strictly fail-closed: rejects nil identity, empty cmdline, any agy process,
-// or any IDE/Electron/shared-server process).
+// is safe to ignore (strictly fail-closed: rejects nil identity, any agy process,
+// or any IDE/Electron/shared-server process; allows empty cmdline only for known trusted Windows
+// system AV/indexer binaries whose PPL/SYSTEM protection prevents reading CommandLine).
 func isBenignExtraOwner(ident *procutil.ProcessIdentity, cliServerPIDs map[int]bool) bool {
 	if ident == nil {
 		return false
@@ -756,7 +758,7 @@ func isBenignExtraOwner(ident *procutil.ProcessIdentity, cliServerPIDs map[int]b
 	}
 	cmd := strings.TrimSpace(ident.Cmdline)
 	if cmd == "" {
-		return false
+		return isTrustedWindowsSystemScanner(ident.ExeName, ident.ExePath)
 	}
 	low := strings.ToLower(cmd)
 	for _, h := range []string{"--hub", "--server", "cli-server", "--type=", "electron", "antigravity.exe", "antigravity.app", "code.exe", "vscode"} {
@@ -765,6 +767,58 @@ func isBenignExtraOwner(ident *procutil.ProcessIdentity, cliServerPIDs map[int]b
 		}
 	}
 	return true
+}
+
+func isTrustedWindowsSystemScanner(exeName, exePath string) bool {
+	lowName := strings.ToLower(strings.TrimSpace(exeName))
+	rawPath := strings.TrimSpace(exePath)
+	if rawPath == "" || strings.Contains(rawPath, "..") {
+		return false
+	}
+	lowPath := strings.ToLower(strings.ReplaceAll(rawPath, "/", `\`))
+	// Require the path basename to match exeName exactly so sibling binaries in the same directory cannot spoof.
+	baseName := lowPath
+	if idx := strings.LastIndexByte(lowPath, '\\'); idx >= 0 {
+		baseName = lowPath[idx+1:]
+	}
+	if baseName != lowName {
+		return false
+	}
+
+	cleanEnvRoot := func(envKey string) string {
+		r := strings.TrimSpace(os.Getenv(envKey))
+		if r == "" {
+			return ""
+		}
+		r = strings.ToLower(strings.ReplaceAll(r, "/", `\`))
+		return strings.TrimRight(r, `\`)
+	}
+
+	var allowedDirs []string
+	switch lowName {
+	case "msmpeng.exe", "mpdefendercoreservice.exe":
+		if r := cleanEnvRoot("ProgramData"); r != "" {
+			allowedDirs = append(allowedDirs, r+`\microsoft\windows defender\platform\`)
+		}
+		if r := cleanEnvRoot("ProgramFiles"); r != "" {
+			allowedDirs = append(allowedDirs, r+`\windows defender\`)
+		}
+	case "searchindexer.exe", "searchprotocolhost.exe", "searchfilterhost.exe":
+		for _, k := range []string{"SystemRoot", "WINDIR"} {
+			if r := cleanEnvRoot(k); r != "" {
+				allowedDirs = append(allowedDirs, r+`\system32\`)
+			}
+		}
+	default:
+		return false
+	}
+
+	for _, dir := range allowedDirs {
+		if strings.HasPrefix(lowPath, dir) {
+			return true
+		}
+	}
+	return false
 }
 
 var knownValueFlags = map[string]bool{
@@ -893,7 +947,7 @@ func (c *Coordinator) cliRPCPost(ctx context.Context, port int, csrf, method str
 		return nil, err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 32*1024*1024))
 	if err != nil {
 		return nil, err
 	}
@@ -1639,15 +1693,25 @@ func (c *Coordinator) Execute(ctx context.Context, cid, confirmToken string, all
 	// Read fresh on-disk step count.
 	dbSteps := syncer.ReadConvDBStepCount(filepath.Join(c.convsDir, cidS+".db"))
 
+	// Explicitly pre-warm the target conversation before RefreshAndInspect when Hub has not loaded it yet,
+	// so cold-start or beyond-top-N conversations are loaded cleanly instead of falling through unloaded.
+	prewarmedTarget := false
+	if c.cb.PrewarmCID != nil && (!entry.HubLoadedCID || (c.cb.IsCIDLoaded != nil && !c.cb.IsCIDLoaded(cidS))) {
+		prewarmedTarget = c.cb.PrewarmCID(ctx, cidS)
+	}
+
 	// Trigger fast-path sync / refresh inspection.
 	synced := 0
+	if prewarmedTarget {
+		synced = 1
+	}
 	hubBusyCount := 0
 	refreshFailed := false
 	refreshStaleCount := 0
 	if c.cb.RefreshAndInspect != nil {
 		res := c.cb.RefreshAndInspect(ctx)
 		if v, ok := res["synced"].(int); ok {
-			synced = v
+			synced += v
 		}
 		if v, ok := res["hub_busy_count"].(int); ok {
 			hubBusyCount = v
@@ -1840,6 +1904,9 @@ func (c *Coordinator) finalVerifyAndQuiesce(ctx context.Context, entry *confirmE
 		deadline := time.Now().Add(CancelWaitTimeout)
 		idleReached := false
 		var lastSteps *int
+		// Cache the verified UnrelatedIdleCIDs set across 200ms cancel polls to avoid hammering
+		// Restart Manager / lsof on every tick when the historical trajectory list has not changed.
+		verifiedIdleKey := strings.Join(analysis.UnrelatedIdleCIDs, ",")
 		for time.Now().Before(deadline) {
 			time.Sleep(200 * time.Millisecond)
 			r2, err := c.cliRPCPost(ctx, entry.HTTPPort, entry.CSRFToken, "GetAllCascadeTrajectories", map[string]any{})
@@ -1851,8 +1918,15 @@ func (c *Coordinator) finalVerifyAndQuiesce(ctx context.Context, entry *confirmE
 			if !a2.HasTarget {
 				return false, "state_drifted", map[string]any{"detail": "target conversation disappeared during cancel"}
 			}
-			if c.countActiveUnrelatedSessions(s2, entry.CID, entry.PID, a2) > 0 {
+			if len(a2.UnrelatedRunningCIDs) > 0 {
 				return false, "state_drifted", map[string]any{"detail": "target CLI session count changed during cancel"}
+			}
+			curIdleKey := strings.Join(a2.UnrelatedIdleCIDs, ",")
+			if curIdleKey != verifiedIdleKey {
+				if c.countActiveUnrelatedSessions(s2, entry.CID, entry.PID, a2) > 0 {
+					return false, "state_drifted", map[string]any{"detail": "target CLI session count changed during cancel"}
+				}
+				verifiedIdleKey = curIdleKey
 			}
 			if a2.TargetStatus == "CASCADE_RUN_STATUS_IDLE" && len(a2.RunningSubagents) == 0 {
 				idleReached = true

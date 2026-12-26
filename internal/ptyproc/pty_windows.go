@@ -159,7 +159,10 @@ func SpawnPTY(args []string, env []string, cwd string) (*PTYProcess, error) {
 		_ = windows.CloseHandle(rOut)
 		return nil, fmt.Errorf("InitializeProcThreadAttributeList: %w", errInit)
 	}
-	defer procDeleteProcThreadAttributeList.Call(attrPtr)
+	defer func() {
+		_, _, _ = procDeleteProcThreadAttributeList.Call(attrPtr)
+		runtime.KeepAlive(attrBuf)
+	}()
 
 	okUpd, _, errUpd := procUpdateProcThreadAttribute.Call(
 		attrPtr, 0, procThreadAttrPseudoconsole, hpc, unsafe.Sizeof(hpc), 0, 0,
@@ -276,9 +279,6 @@ func (p *PTYProcess) Poll() (int, bool) {
 	if p.hProc == 0 || p.handlesClosed {
 		if p.hasExitCode {
 			return p.lastExitCode, true
-		}
-		if p.handlesClosed {
-			return 0, true
 		}
 		return -1, true
 	}

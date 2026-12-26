@@ -485,8 +485,10 @@ func (e *ExternalAssetProxy) ensureSem() chan struct{} {
 	return e.sem
 }
 
+const extCacheSchemaVersion = "v2:"
+
 func (e *ExternalAssetProxy) cacheKey(remoteURL string) string {
-	sum := sha256.Sum256([]byte(remoteURL))
+	sum := sha256.Sum256([]byte(extCacheSchemaVersion + remoteURL))
 	return hex.EncodeToString(sum[:])[:32]
 }
 

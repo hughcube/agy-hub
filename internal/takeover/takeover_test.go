@@ -1524,3 +1524,107 @@ func TestInspectAllowsUnlockedHistoricalProjectTrajectoriesAndBlocksActiveMultiS
 		t.Fatalf("expected unverifiable unrelated lock ownership to fail closed, got %d %v", code, body)
 	}
 }
+
+func TestIsBenignExtraOwnerTrustedWindowsSystemScanner(t *testing.T) {
+	progData := os.Getenv("ProgramData")
+	if progData == "" {
+		t.Setenv("ProgramData", `C:\ProgramData`)
+		progData = `C:\ProgramData`
+	}
+	defender := &procutil.ProcessIdentity{
+		PID:     999,
+		ExeName: "MsMpEng.exe",
+		ExePath: progData + `\Microsoft\Windows Defender\Platform\4.18\MsMpEng.exe`,
+		Cmdline: "",
+	}
+	if !isBenignExtraOwner(defender, nil) {
+		t.Fatalf("expected trusted Windows Defender path with empty PPL cmdline to be treated as benign")
+	}
+	untrusted := &procutil.ProcessIdentity{
+		PID:     1000,
+		ExeName: "MsMpEng.exe",
+		ExePath: `D:\Temp\Fake\MsMpEng.exe`,
+		Cmdline: "",
+	}
+	if isBenignExtraOwner(untrusted, nil) {
+		t.Fatalf("untrusted path must fail closed when cmdline is empty")
+	}
+	userWritableProgData := &procutil.ProcessIdentity{
+		PID:     1002,
+		ExeName: "MsMpEng.exe",
+		ExePath: progData + `\UserWritable\MsMpEng.exe`,
+		Cmdline: "",
+	}
+	if isBenignExtraOwner(userWritableProgData, nil) {
+		t.Fatalf("generic ProgramData subdir must NOT be trusted for MsMpEng.exe")
+	}
+	sysRoot := os.Getenv("SystemRoot")
+	if sysRoot == "" {
+		t.Setenv("SystemRoot", `C:\Windows`)
+		sysRoot = `C:\Windows`
+	}
+	winTemp := &procutil.ProcessIdentity{
+		PID:     1003,
+		ExeName: "SearchIndexer.exe",
+		ExePath: sysRoot + `\Temp\SearchIndexer.exe`,
+		Cmdline: "",
+	}
+	if isBenignExtraOwner(winTemp, nil) {
+		t.Fatalf("Windows\\Temp must NOT be trusted for SearchIndexer.exe")
+	}
+	sys32Indexer := &procutil.ProcessIdentity{
+		PID:     1004,
+		ExeName: "SearchIndexer.exe",
+		ExePath: sysRoot + `\System32\SearchIndexer.exe`,
+		Cmdline: "",
+	}
+	if !isBenignExtraOwner(sys32Indexer, nil) {
+		t.Fatalf("System32\\SearchIndexer.exe should be trusted when cmdline is empty")
+	}
+	// Traversal attempt must be rejected even under a trusted prefix.
+	traversal := &procutil.ProcessIdentity{
+		PID:     1005,
+		ExeName: "MsMpEng.exe",
+		ExePath: progData + `\Microsoft\Windows Defender\Platform\..\..\UserWritable\MsMpEng.exe`,
+		Cmdline: "",
+	}
+	if isBenignExtraOwner(traversal, nil) {
+		t.Fatalf("path traversal under Defender dir must fail closed")
+	}
+	// Basename mismatch inside trusted directory must be rejected.
+	wrongBase := &procutil.ProcessIdentity{
+		PID:     1006,
+		ExeName: "SearchIndexer.exe",
+		ExePath: sysRoot + `\System32\cmd.exe`,
+		Cmdline: "",
+	}
+	if isBenignExtraOwner(wrongBase, nil) {
+		t.Fatalf("mismatched basename in System32 must fail closed")
+	}
+	// Trailing backslashes in env vars + remaining trusted scanner branches.
+	t.Setenv("ProgramData", `C:\ProgramData\`)
+	t.Setenv("ProgramFiles", `C:\Program Files\`)
+	t.Setenv("WINDIR", `C:\Windows\`)
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"MpDefenderCoreService.exe", `C:\Program Files\Windows Defender\MpDefenderCoreService.exe`},
+		{"SearchProtocolHost.exe", `C:\Windows\System32\SearchProtocolHost.exe`},
+		{"SearchFilterHost.exe", `C:\Windows\System32\SearchFilterHost.exe`},
+	} {
+		ident := &procutil.ProcessIdentity{PID: 1010, ExeName: tc.name, ExePath: tc.path, Cmdline: ""}
+		if !isBenignExtraOwner(ident, nil) {
+			t.Fatalf("expected trusted scanner %s at %s to be allowed with trailing-slash env vars", tc.name, tc.path)
+		}
+	}
+	agyEmpty := &procutil.ProcessIdentity{
+		PID:     1001,
+		ExeName: "agy.exe",
+		ExePath: progData + `\agy.exe`,
+		Cmdline: "",
+	}
+	if isBenignExtraOwner(agyEmpty, nil) {
+		t.Fatalf("agy.exe must never be treated as benign extra owner")
+	}
+}

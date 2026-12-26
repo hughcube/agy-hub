@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -29,15 +30,19 @@ import (
 )
 
 const (
-	retryCooldownSecs        = 60.0
-	maxLoadPerCycle          = 20
-	maxAttemptedEntries      = 500
-	maxKnownLoaded           = 2000
-	maxConvStepCache         = 2000
-	maxSessionConvBaseline   = 2000
-	maxStaleCIDsSnapshot     = 100
-	triggerDebounce          = 500 * time.Millisecond
-	homeRecentWindowSecs     = 24 * 3600.0
+	retryCooldownSecs      = 60.0
+	maxLoadPerCycle        = 20
+	maxCandidateRows       = 500
+	prewarmWorkers         = 4
+	prewarmBurstDelay      = 250 * time.Millisecond
+	maxRPCReadBytes        = 64 * 1024 * 1024
+	maxAttemptedEntries    = 500
+	maxKnownLoaded         = 2000
+	maxConvStepCache       = 2000
+	maxSessionConvBaseline = 2000
+	maxStaleCIDsSnapshot   = 100
+	triggerDebounce        = 500 * time.Millisecond
+	homeRecentWindowSecs   = 24 * 3600.0
 )
 
 var (
@@ -476,6 +481,7 @@ type Supervisor struct {
 	trackedCIDsCache   []string
 	loadedCIDsCache    map[string]bool
 	hubStepsCache      map[string]int
+	hasMoreToLoad      bool
 }
 
 func NewSupervisor(
@@ -979,7 +985,7 @@ func (s *Supervisor) rpcPost(ctx context.Context, method string, payload map[str
 		return nil, 0, err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxRPCReadBytes))
 	if err != nil {
 		return nil, resp.StatusCode, err
 	}
@@ -1042,8 +1048,8 @@ func (s *Supervisor) queryCandidates(parentCtx context.Context) ([]candidateRow,
 	if !s.cfg.Sync.IncludeDefaultCLI {
 		where += " AND project_id != 'default-cli-project'"
 	}
-	sqlWithSteps := "SELECT conversation_id, project_id, last_modified_time, step_count " + where
-	sqlLegacy := "SELECT conversation_id, project_id, last_modified_time " + where
+	sqlWithSteps := "SELECT conversation_id, project_id, last_modified_time, step_count " + where + " ORDER BY last_modified_time DESC"
+	sqlLegacy := "SELECT conversation_id, project_id, last_modified_time " + where + " ORDER BY last_modified_time DESC"
 
 	type rawRow struct {
 		cid   string
@@ -1127,8 +1133,9 @@ func (s *Supervisor) queryCandidates(parentCtx context.Context) ([]candidateRow,
 		pid    string
 		rawTS  string
 		steps  *int
+		okDT   bool
 	}
-	var list []parsed
+	preList := make([]parsed, 0, len(rawRows))
 	for _, r := range rawRows {
 		if strings.Contains(r.cid, "..") || !safeCIDRe.MatchString(r.cid) {
 			continue
@@ -1137,23 +1144,29 @@ func (s *Supervisor) queryCandidates(parentCtx context.Context) ([]candidateRow,
 		if hasCutoff && (!okDT || dt.Before(cutoff)) {
 			continue
 		}
-		convPath := filepath.Join(s.convsDir, r.cid+".db")
-		st, err := os.Stat(convPath)
-		if err != nil || st.IsDir() || st.Size() == 0 {
-			if okDT && (nowEpoch-float64(dt.UnixNano())/1e9) <= 300.0 {
-				hasPendingEmpty = true
-			}
-			continue
-		}
 		var sortTS float64
 		if okDT {
 			sortTS = float64(dt.UnixNano()) / 1e9
 		}
-		list = append(list, parsed{sortTS: sortTS, cid: r.cid, pid: r.pid, rawTS: r.rawTS, steps: r.steps})
+		preList = append(preList, parsed{sortTS: sortTS, cid: r.cid, pid: r.pid, rawTS: r.rawTS, steps: r.steps, okDT: okDT})
 	}
-	sort.Slice(list, func(i, j int) bool { return list[i].sortTS > list[j].sortTS })
-	if len(list) > 200 {
-		list = list[:200]
+	// Sort before os.Stat so we only stat top candidates up to maxCandidateRows.
+	sort.Slice(preList, func(i, j int) bool { return preList[i].sortTS > preList[j].sortTS })
+
+	list := make([]parsed, 0, min(len(preList), maxCandidateRows))
+	for _, item := range preList {
+		if len(list) >= maxCandidateRows {
+			break
+		}
+		convPath := filepath.Join(s.convsDir, item.cid+".db")
+		st, err := os.Stat(convPath)
+		if err != nil || st.IsDir() || st.Size() == 0 {
+			if item.okDT && (nowEpoch-item.sortTS) <= 300.0 {
+				hasPendingEmpty = true
+			}
+			continue
+		}
+		list = append(list, item)
 	}
 
 	newDBSteps := make(map[string]dbStepInfo, len(list))
@@ -1392,35 +1405,85 @@ func (s *Supervisor) syncOnceLocked(ctx context.Context, force bool) int {
 	deadline := time.Now().Add(25 * time.Second)
 	limit := min(len(toLoad), maxLoadPerCycle)
 
-	for _, c := range toLoad[:limit] {
-		if ctx.Err() != nil || time.Now().After(deadline) {
-			interrupted = true
-			break
+	// Pre-warm up to maxLoadPerCycle unloaded candidates using a bounded worker pool.
+	type prewarmResult struct {
+		cand      candidateRow
+		attempted bool
+		code      int
+		err       error
+	}
+	batch := toLoad[:limit]
+	results := make([]prewarmResult, len(batch))
+	batchCtx, batchCancel := context.WithDeadline(ctx, deadline)
+	workers := min(prewarmWorkers, len(batch))
+	if workers < 1 {
+		workers = 1
+	}
+	jobs := make(chan int, len(batch))
+	for idx := range batch {
+		jobs <- idx
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	var authFailed atomic.Bool
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if batchCtx.Err() != nil || authFailed.Load() {
+					results[idx] = prewarmResult{cand: batch[idx], attempted: false, err: context.Canceled}
+					continue
+				}
+				liveSess := s.auth.GetSession()
+				if liveSess == "" || liveSess != session {
+					authFailed.Store(true)
+					batchCancel()
+					results[idx] = prewarmResult{cand: batch[idx], attempted: false, err: context.Canceled}
+					continue
+				}
+				code, err := s.rpcPostDiscard(batchCtx, "GetCascadeTrajectory", map[string]any{"cascadeId": batch[idx].cid}, liveSess, 8*time.Second)
+				results[idx] = prewarmResult{cand: batch[idx], attempted: true, code: code, err: err}
+				if code == 401 || code == 403 {
+					authFailed.Store(true)
+					batchCancel()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	batchCancel()
+
+	authRefreshTriggered := false
+	attemptNow := time.Now()
+	for _, res := range results {
+		if res.attempted {
+			s.attempted[res.cand.cid] = attemptRecord{rawTS: res.cand.rawTS, at: attemptNow}
 		}
-		liveSess := s.auth.GetSession()
-		if liveSess == "" || liveSess != session {
-			interrupted = true
-			break
-		}
-		s.attempted[c.cid] = attemptRecord{rawTS: c.rawTS, at: time.Now()}
-		code, err := s.rpcPostDiscard(ctx, "GetCascadeTrajectory", map[string]any{"cascadeId": c.cid}, liveSess, 8*time.Second)
-		if err != nil {
-			lastBatchErr = classifyRPCErr(code, err)
-			if code == 401 || code == 403 {
-				s.auth.EnsureSessionToken(true)
+		if res.err != nil {
+			if errors.Is(res.err, context.Canceled) || errors.Is(res.err, context.DeadlineExceeded) {
 				interrupted = true
-				break
+				continue
+			}
+			lastBatchErr = classifyRPCErr(res.code, res.err)
+			if res.code == 401 || res.code == 403 {
+				if !authRefreshTriggered {
+					authRefreshTriggered = true
+					s.auth.EnsureSessionToken(true)
+				}
+				interrupted = true
 			}
 			continue
 		}
-		s.markLoadedNoPublish(c.cid)
-		cs := getConvDBSig(s.convsDir, c.cid)
+		s.markLoadedNoPublish(res.cand.cid)
+		cs := getConvDBSig(s.convsDir, res.cand.cid)
 		if !cs.isZero() {
-			if csteps := s.getCachedConvSteps(c.cid, cs); csteps != nil {
-				s.setSessionBaseline(c.cid, cs, *csteps)
+			if csteps := s.getCachedConvSteps(res.cand.cid, cs); csteps != nil {
+				s.setSessionBaseline(res.cand.cid, cs, *csteps)
 			}
 		}
-		short := c.cid
+		short := res.cand.cid
 		if len(short) > 8 {
 			short = short[:8]
 		}
@@ -1450,6 +1513,11 @@ func (s *Supervisor) syncOnceLocked(ctx context.Context, force bool) int {
 		s.setError(lastBatchErr)
 	}
 
+	morePending := !interrupted && len(toLoad) > maxLoadPerCycle && s.auth.GetSession() == session
+	s.mu.Lock()
+	s.hasMoreToLoad = morePending
+	s.mu.Unlock()
+
 	if !interrupted && len(toLoad) <= maxLoadPerCycle && !hasPendingEmpty && !usedImmutable && s.auth.GetSession() == session {
 		sigCopy := sig
 		s.lastDBSig = &sigCopy
@@ -1459,23 +1527,74 @@ func (s *Supervisor) syncOnceLocked(ctx context.Context, force bool) int {
 	return loadedCount
 }
 
-// RefreshAndInspect pre-warms unloaded sessions and live-checks stale/busy state (Fail-Closed).
+// PrewarmCID explicitly pre-warms a single conversation into agy --hub (used by takeover Execute
+// so an uncached or beyond-top-N session is loaded before deciding whether Hub needs a restart).
+// Intentionally does NOT write disk step counts into sessionBaseline so an already-cached stale
+// conversation in Hub memory is never masked during the subsequent RefreshAndInspect check.
+func (s *Supervisor) PrewarmCID(ctx context.Context, cid string) bool {
+	cidS := strings.TrimSpace(cid)
+	if cidS == "" || strings.Contains(cidS, "..") || !safeCIDRe.MatchString(cidS) {
+		return false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	session := s.auth.GetSession()
+	if session == "" {
+		return false
+	}
+	code, err := s.rpcPostDiscard(ctx, "GetCascadeTrajectory", map[string]any{"cascadeId": cidS}, session, 8*time.Second)
+	if err != nil {
+		if code == 401 || code == 403 {
+			if refreshed := s.auth.EnsureSessionToken(true); refreshed != "" {
+				session = refreshed
+				_, err = s.rpcPostDiscard(ctx, "GetCascadeTrajectory", map[string]any{"cascadeId": cidS}, session, 8*time.Second)
+			}
+		}
+		if err != nil {
+			return false
+		}
+	}
+	var tracked []string
+	var ok bool
+	s.syncMu.Lock()
+	if s.auth.GetSession() == session {
+		if s.lastSession != session {
+			s.resetCacheForNewSession(session)
+		}
+		s.markLoadedNoPublish(cidS)
+		tracked = s.computeTrackedCIDsSnapshotLocked()
+		s.lastDBSig = nil
+		ok = true
+	}
+	s.syncMu.Unlock()
+	if len(tracked) > 0 {
+		s.fireTrackedCIDsCallback(tracked)
+	}
+	return ok
+}
+
+// RefreshAndInspect performs a single live DB + Hub trajectory inspection without duplicating
+// a full cold-start pre-warm cycle (avoiding client timeout stalls on /__agy_hub/refresh and takeover).
 func (s *Supervisor) RefreshAndInspect(ctx context.Context) map[string]any {
 	session := s.auth.GetSession()
 	if session == "" {
 		return map[string]any{"ok": false, "reason": "hub_not_ready"}
 	}
-	synced := s.SyncOnce(ctx, true)
-	liveSess := s.auth.GetSession()
-	if liveSess == "" {
-		return map[string]any{"ok": false, "reason": "hub_not_ready"}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 
 	var dbSteps map[string]dbStepInfo
+	var cands []candidateRow
 	usedImmutable := false
 	dbQueryFailed := false
 	s.syncMu.Lock()
-	_, _, err := s.queryCandidates(ctx)
+	if s.lastSession != session {
+		s.resetCacheForNewSession(session)
+	}
+	var err error
+	cands, _, err = s.queryCandidates(ctx)
 	if err != nil {
 		dbQueryFailed = true
 	} else {
@@ -1487,13 +1606,69 @@ func (s *Supervisor) RefreshAndInspect(ctx context.Context) map[string]any {
 	}
 	s.syncMu.Unlock()
 
-	resp, _, err := s.rpcPost(ctx, "GetAllCascadeTrajectories", map[string]any{}, liveSess, 6*time.Second)
+	liveSess := s.auth.GetSession()
+	if liveSess == "" {
+		return map[string]any{"ok": false, "reason": "hub_not_ready"}
+	}
+	resp, code, err := s.rpcPost(ctx, "GetAllCascadeTrajectories", map[string]any{}, liveSess, 6*time.Second)
 	if err != nil {
-		return map[string]any{"ok": false, "reason": "hub_unreachable"}
+		if code == 401 || code == 403 {
+			if refreshed := s.auth.EnsureSessionToken(true); refreshed != "" {
+				liveSess = refreshed
+				resp, _, err = s.rpcPost(ctx, "GetAllCascadeTrajectories", map[string]any{}, liveSess, 6*time.Second)
+			}
+		}
+		if err != nil {
+			return map[string]any{"ok": false, "reason": "hub_unreachable"}
+		}
 	}
 	summaries, ok := resp["trajectorySummaries"].(map[string]any)
 	if !ok {
 		return map[string]any{"ok": false, "reason": "hub_invalid_response"}
+	}
+
+	// Pre-warm a small bounded batch of unloaded recent sessions (up to 4s) so manual refresh still picks up new CLI sessions promptly.
+	synced := 0
+	if !dbQueryFailed && len(cands) > 0 {
+		var toLoad []candidateRow
+		for _, c := range cands {
+			if _, loaded := summaries[c.cid]; !loaded {
+				toLoad = append(toLoad, c)
+				if len(toLoad) >= 8 {
+					break
+				}
+			}
+		}
+		if len(toLoad) > 0 {
+			pwCtx, pwCancel := context.WithTimeout(ctx, 4*time.Second)
+			for _, c := range toLoad {
+				if pwCtx.Err() != nil {
+					break
+				}
+				if _, perr := s.rpcPostDiscard(pwCtx, "GetCascadeTrajectory", map[string]any{"cascadeId": c.cid}, liveSess, 3*time.Second); perr == nil {
+					synced++
+					s.syncMu.Lock()
+					if s.auth.GetSession() == liveSess {
+						s.markLoadedNoPublish(c.cid)
+						cs := getConvDBSig(s.convsDir, c.cid)
+						if !cs.isZero() {
+							if csteps := s.getCachedConvSteps(c.cid, cs); csteps != nil {
+								s.setSessionBaseline(c.cid, cs, *csteps)
+							}
+						}
+					}
+					s.syncMu.Unlock()
+				}
+			}
+			pwCancel()
+			if synced > 0 {
+				if resp2, _, err2 := s.rpcPost(ctx, "GetAllCascadeTrajectories", map[string]any{}, liveSess, 4*time.Second); err2 == nil {
+					if s2, ok2 := resp2["trajectorySummaries"].(map[string]any); ok2 {
+						summaries = s2
+					}
+				}
+			}
+		}
 	}
 
 	var staleMap map[string]staleEntry
@@ -1502,6 +1677,9 @@ func (s *Supervisor) RefreshAndInspect(ctx context.Context) map[string]any {
 	var stateChanged bool
 
 	s.syncMu.Lock()
+	if s.lastSession != liveSess && s.auth.GetSession() == liveSess {
+		s.resetCacheForNewSession(liveSess)
+	}
 	sameEpoch := s.auth.GetSession() == liveSess && liveSess == s.lastSession
 	if !sameEpoch {
 		s.syncMu.Unlock()
@@ -1512,6 +1690,9 @@ func (s *Supervisor) RefreshAndInspect(ctx context.Context) map[string]any {
 		return map[string]any{"ok": false, "reason": reason}
 	}
 
+	for cid := range summaries {
+		s.markLoadedNoPublish(cid)
+	}
 	s.updateHubStepsCache(summaries)
 	if !dbQueryFailed {
 		staleMap, busyCount = s.computeStaleWithConvDBs(summaries, dbSteps)
@@ -1594,7 +1775,13 @@ func (s *Supervisor) Start(parent context.Context) {
 		for ctx.Err() == nil {
 			s.SyncOnce(ctx, forceNext)
 			forceNext = false
-			t := time.NewTimer(interval)
+			waitDur := interval
+			s.mu.Lock()
+			if s.hasMoreToLoad {
+				waitDur = prewarmBurstDelay
+			}
+			s.mu.Unlock()
+			t := time.NewTimer(waitDur)
 			select {
 			case <-ctx.Done():
 				t.Stop()

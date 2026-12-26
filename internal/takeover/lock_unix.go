@@ -252,13 +252,13 @@ func terminatePIDVerified(pid int, expectedCTime string, preKillHook func() (boo
 
 	deadline := time.Now().Add(2500 * time.Millisecond)
 	for time.Now().Before(deadline) {
-		if !procutil.PIDMatchesCreateTime(pid, expectedCTime) {
+		if !procutil.PIDStillRunningForStop(pid, expectedCTime) {
 			return true, "", nil
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 
-	if !procutil.PIDMatchesCreateTime(pid, expectedCTime) {
+	if !procutil.PIDStillRunningForStop(pid, expectedCTime) {
 		return true, "", nil
 	}
 	if err := unix.Kill(pid, unix.SIGKILL); err != nil && !errors.Is(err, unix.ESRCH) {
@@ -266,7 +266,7 @@ func terminatePIDVerified(pid int, expectedCTime string, preKillHook func() (boo
 	}
 	deadline2 := time.Now().Add(2500 * time.Millisecond)
 	for time.Now().Before(deadline2) {
-		if !procutil.PIDMatchesCreateTime(pid, expectedCTime) {
+		if !procutil.PIDStillRunningForStop(pid, expectedCTime) {
 			return true, "", nil
 		}
 		time.Sleep(50 * time.Millisecond)

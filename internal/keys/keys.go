@@ -3,7 +3,10 @@ package keys
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha1"
+	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -47,31 +50,60 @@ func InitKeys(cfg *config.Config, paths *config.ResolvedPaths, force bool) (pubL
 		}
 	}
 
-	if cfg.SSH.Host != "" && cfg.SSH.HostKey != "" {
-		if _, err := EnsureKnownHosts(cfg, paths); err != nil {
-			return "", false, err
-		}
-	}
 	if fileExists(keyPath) && isUnsafeLink(keyPath, true) {
 		return "", false, fmt.Errorf("refusing to touch symlink/reparse/hardlink private key: %s", keyPath)
 	}
-	if !force && fileExists(keyPath) && fileExists(pubPath) {
-		if isUnsafeLink(pubPath, false) {
-			return "", false, fmt.Errorf("refusing to read symlink/reparse public key: %s", pubPath)
-		}
+	if !force && fileExists(keyPath) {
 		if err := LockKeyACL(keyPath, false); err != nil {
 			return "", false, err
 		}
-		b, err := os.ReadFile(pubPath)
-		if err != nil {
-			return "", false, err
+		if fileExists(pubPath) {
+			if isUnsafeLink(pubPath, false) {
+				return "", false, fmt.Errorf("refusing to read symlink/reparse public key: %s", pubPath)
+			}
+			b, err := os.ReadFile(pubPath)
+			if err != nil {
+				return "", false, err
+			}
+			if cfg.SSH.Host != "" && cfg.SSH.HostKey != "" {
+				if _, err := EnsureKnownHosts(cfg, paths); err != nil {
+					return "", false, err
+				}
+			}
+			return strings.TrimSpace(string(b)), false, nil
 		}
-		return strings.TrimSpace(string(b)), false, nil
+		// Never silently overwrite an existing private key when .pub is missing; derive .pub from the private key instead.
+		if isUnsafeLink(pubPath, false) {
+			return "", false, fmt.Errorf("refusing to overwrite symlink/reparse public key: %s", pubPath)
+		}
+		privBytes, err := ReadPrivateKeySafe(keyPath)
+		if err != nil {
+			return "", false, fmt.Errorf("read existing private key to regenerate public key: %w", err)
+		}
+		signer, err := ssh.ParsePrivateKey(privBytes)
+		if err != nil {
+			return "", false, fmt.Errorf("existing private key at %s cannot be parsed (pass --force to regenerate): %w", keyPath, err)
+		}
+		pubLine = strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey()))) + " " + keyComment()
+		if err := atomicWriteFile(pubPath, []byte(pubLine+"\n"), 0o644); err != nil {
+			return "", false, fmt.Errorf("write regenerated public key: %w", err)
+		}
+		if cfg.SSH.Host != "" && cfg.SSH.HostKey != "" {
+			if _, err := EnsureKnownHosts(cfg, paths); err != nil {
+				return "", false, err
+			}
+		}
+		return pubLine, false, nil
 	}
 
 	pubLine, err = generateED25519Pair(keyPath, pubPath)
 	if err != nil {
 		return "", false, err
+	}
+	if cfg.SSH.Host != "" && cfg.SSH.HostKey != "" {
+		if _, err := EnsureKnownHosts(cfg, paths); err != nil {
+			return "", false, err
+		}
 	}
 	return pubLine, true, nil
 }
@@ -138,6 +170,28 @@ func EnsureKnownHosts(cfg *config.Config, paths *config.ResolvedPaths) (string, 
 	return kh, nil
 }
 
+// matchHashedKnownHostEntry matches an OpenSSH "|1|<b64-salt>|<b64-hmac>" hashed hostname token.
+func matchHashedKnownHostEntry(pattern, candidate string) bool {
+	if !strings.HasPrefix(pattern, "|1|") || candidate == "" {
+		return false
+	}
+	parts := strings.Split(pattern[3:], "|")
+	if len(parts) != 2 {
+		return false
+	}
+	salt, err := base64.StdEncoding.DecodeString(parts[0])
+	if err != nil || len(salt) == 0 {
+		return false
+	}
+	want, err := base64.StdEncoding.DecodeString(parts[1])
+	if err != nil || len(want) == 0 {
+		return false
+	}
+	mac := hmac.New(sha1.New, salt)
+	_, _ = mac.Write([]byte(candidate))
+	return hmac.Equal(mac.Sum(nil), want)
+}
+
 // mergeKnownHostsEntry updates or appends the entry for targetHost in an explicit known_hosts file
 // without clobbering unrelated host entries (including comma-separated multi-host lines).
 func mergeKnownHostsEntry(existing, targetHost, expectedLine string) string {
@@ -167,8 +221,10 @@ func mergeKnownHostsEntry(existing, targetHost, expectedLine string) string {
 		hostTokens := strings.Split(fields[0], ",")
 		kept := make([]string, 0, len(hostTokens))
 		matched := false
+		lowTarget := strings.ToLower(strings.TrimSpace(targetHost))
 		for _, tok := range hostTokens {
-			if strings.EqualFold(strings.TrimSpace(tok), targetHost) {
+			t := strings.TrimSpace(tok)
+			if strings.EqualFold(t, targetHost) || matchHashedKnownHostEntry(t, lowTarget) {
 				matched = true
 				continue
 			}

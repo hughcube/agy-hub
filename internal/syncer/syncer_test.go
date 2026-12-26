@@ -443,3 +443,49 @@ func TestSyncerAuditRegressions(t *testing.T) {
 		t.Fatal("expected callback to be invoked and recovered cleanly")
 	}
 }
+
+func TestPrewarmCIDTargetsSpecificConversation(t *testing.T) {
+	tmp := t.TempDir()
+	convsDir := filepath.Join(tmp, "conversations")
+	if err := os.MkdirAll(convsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	targetCID := "target-cid-001"
+	if err := os.WriteFile(filepath.Join(convsDir, targetCID+".db"), []byte("dummy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var prewarmed string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/GetCascadeTrajectory") {
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			prewarmed = body["cascadeId"]
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	port, _ := strconv.Atoi(u.Port())
+
+	cfg := config.Default()
+	cfg.HubHost = "127.0.0.1"
+	cfg.HubPort = port
+	sup := NewSupervisor(cfg, &config.ResolvedPaths{ConversationsDir: convsDir}, &stubAuth{sess: "s1"}, nil, nil)
+
+	if ok := sup.PrewarmCID(context.Background(), targetCID); !ok {
+		t.Fatal("expected PrewarmCID to return true")
+	}
+	if prewarmed != targetCID {
+		t.Fatalf("expected GetCascadeTrajectory for %q, got %q", targetCID, prewarmed)
+	}
+	if !sup.IsCIDLoaded(targetCID) {
+		t.Fatalf("expected IsCIDLoaded(%q)=true after PrewarmCID", targetCID)
+	}
+	if sup.PrewarmCID(context.Background(), "../escape") {
+		t.Fatal("expected PrewarmCID to reject traversal CID")
+	}
+}

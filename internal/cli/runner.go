@@ -209,6 +209,9 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 			}
 			return syncSup.HubStepForCID(cid)
 		},
+		PrewarmCID: func(ctx context.Context, cid string) bool {
+			return syncSup != nil && syncSup.PrewarmCID(ctx, cid)
+		},
 		RefreshAndInspect: func(ctx context.Context) map[string]any {
 			if syncSup == nil {
 				return map[string]any{"ok": true, "synced": 0, "stale_count": 0, "hub_busy_count": 0}
