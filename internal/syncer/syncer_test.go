@@ -218,7 +218,7 @@ func TestParseStepCountAnyAndQueryCandidatesMixedStepCounts(t *testing.T) {
 	cfg := config.Default()
 	paths := &config.ResolvedPaths{SummaryDBFile: dbPath, ConversationsDir: convsDir}
 	sup := NewSupervisor(cfg, paths, &stubAuth{sess: "s"}, nil, nil)
-	cands, _, err := sup.queryCandidates()
+	cands, _, err := sup.queryCandidates(context.Background())
 	if err != nil {
 		t.Fatalf("queryCandidates failed: %v", err)
 	}

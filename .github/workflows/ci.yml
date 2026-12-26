@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
@@ -34,6 +37,10 @@ jobs:
       - name: Go test (Unix with race detector)
         if: runner.os != 'Windows'
         run: go test -v -race ./...
+
+      - name: Go test (Unix pure-Go CGO_ENABLED=0)
+        if: runner.os != 'Windows'
+        run: CGO_ENABLED=0 go test -count=1 ./...
 
       - name: Go test (Windows)
         if: runner.os == 'Windows'

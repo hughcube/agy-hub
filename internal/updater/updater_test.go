@@ -537,3 +537,34 @@ func TestUpgradeAtomFallbackTransient429RetryAnd404NoAPIFallback(t *testing.T) {
 		t.Fatalf("expected downgrade check message with 0 API hits, got res=%+v err=%v apiHits=%d", resDown, err, apiHits.Load())
 	}
 }
+
+func TestResolveLatestTagViaAtomSkipsPrerelease(t *testing.T) {
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/test/repo/releases.atom" {
+			w.Header().Set("Content-Type", "application/atom+xml")
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v2.0.0-rc.1</id>
+    <link rel="alternate" type="text/html" href="` + srv.URL + `/test/repo/releases/tag/v2.0.0-rc.1"/>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v1.9.0+build-1</id>
+    <link rel="alternate" type="text/html" href="` + srv.URL + `/test/repo/releases/tag/v1.9.0+build-1"/>
+  </entry>
+</feed>`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	tag, err := resolveLatestTagViaAtom(context.Background(), "test/repo", "v1.0.0", srv.URL, srv.URL, srv.URL, map[string]string{})
+	if err != nil {
+		t.Fatalf("resolveLatestTagViaAtom failed: %v", err)
+	}
+	if tag != "v1.9.0+build-1" {
+		t.Fatalf("expected atom resolver to skip prerelease v2.0.0-rc.1 and accept build-metadata tag v1.9.0+build-1, got %q", tag)
+	}
+}

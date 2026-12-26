@@ -450,24 +450,70 @@ func (c *Coordinator) triggerL1BackgroundRefresh(cands []string) {
 			}
 		}()
 		for {
-			locked := c.scanLockedCIDs(batch)
+			scanned := batch
+			var remainder []string
+			if len(scanned) > MaxL1LockScan {
+				scanned = batch[:MaxL1LockScan]
+				remainder = batch[MaxL1LockScan:]
+			}
+			locked := c.scanLockedCIDs(scanned)
 			now := time.Now()
+			scannedSet := make(map[string]bool, len(scanned))
+			for _, id := range scanned {
+				scannedSet[id] = true
+			}
 			lockedSet := make(map[string]bool, len(locked))
 			for _, id := range locked {
 				lockedSet[id] = true
 			}
 
 			c.l1Mu.Lock()
-			if c.l1Gen == gen {
+			genMatches := c.l1Gen == gen
+			if genMatches {
 				c.l1TS = now
-				c.l1CIDs = locked
-				for _, cid := range batch {
+				// Always merge scanned slice results into l1CIDs so follow-up slices never wipe
+				// locked CIDs discovered in earlier slices or concurrent partial refreshes.
+				merged := make([]string, 0, len(c.l1CIDs)+len(locked))
+				seenMerged := make(map[string]bool, len(c.l1CIDs)+len(locked))
+				for _, prev := range c.l1CIDs {
+					if !scannedSet[prev] && !seenMerged[prev] {
+						seenMerged[prev] = true
+						merged = append(merged, prev)
+					}
+				}
+				for _, id := range locked {
+					if !seenMerged[id] {
+						seenMerged[id] = true
+						merged = append(merged, id)
+					}
+				}
+				c.l1CIDs = merged
+				for _, cid := range scanned {
 					c.l1CurCache[cid] = l1CurEntry{ts: now, locked: lockedSet[cid]}
 				}
 				c.pruneL1CurCacheLocked(now, 256)
 			}
-			if len(c.l1Pending) > 0 {
-				batch = c.l1Pending
+			// If InvalidateL1Cache bumped l1Gen mid-scan, discard stale remainder slices so we do
+			// not mark l1TS fresh with only a partial tail; still drain any freshly queued l1Pending.
+			if !genMatches {
+				remainder = nil
+			}
+			if len(remainder) > 0 || len(c.l1Pending) > 0 {
+				nextBatch := make([]string, 0, len(remainder)+len(c.l1Pending))
+				seenNext := make(map[string]bool, len(remainder)+len(c.l1Pending))
+				for _, id := range remainder {
+					if !seenNext[id] {
+						seenNext[id] = true
+						nextBatch = append(nextBatch, id)
+					}
+				}
+				for _, id := range c.l1Pending {
+					if !seenNext[id] {
+						seenNext[id] = true
+						nextBatch = append(nextBatch, id)
+					}
+				}
+				batch = nextBatch
 				c.l1Pending = nil
 				gen = c.l1Gen
 				c.l1Mu.Unlock()
@@ -914,13 +960,15 @@ func (c *Coordinator) buildHubImpact(cid string, targetStepCount *int) map[strin
 }
 
 type cliSessionAnalysis struct {
-	HasTarget        bool
-	TargetSummary    map[string]any
-	TargetStatus     string
-	TargetSteps      *int
-	UnrelatedCount   int
-	SubagentCIDs     []string
-	RunningSubagents []string
+	HasTarget            bool
+	TargetSummary        map[string]any
+	TargetStatus         string
+	TargetSteps          *int
+	UnrelatedCount       int
+	UnrelatedRunningCIDs []string
+	UnrelatedIdleCIDs    []string
+	SubagentCIDs         []string
+	RunningSubagents     []string
 }
 
 func isDescendantTrajectory(sums map[string]any, candidateCID, rootCID string) bool {
@@ -981,11 +1029,6 @@ func classifyCLISessions(sums map[string]any, targetCID string) cliSessionAnalys
 		if k == targetCID {
 			continue
 		}
-		if !isDescendantTrajectory(sums, k, targetCID) {
-			out.UnrelatedCount++
-			continue
-		}
-		out.SubagentCIDs = append(out.SubagentCIDs, k)
 		subMap, _ := v.(map[string]any)
 		subStatus := ""
 		if subMap != nil {
@@ -993,13 +1036,69 @@ func classifyCLISessions(sums map[string]any, targetCID string) cliSessionAnalys
 				subStatus = strings.TrimSpace(st)
 			}
 		}
+		if !isDescendantTrajectory(sums, k, targetCID) {
+			out.UnrelatedCount++
+			if subStatus == "CASCADE_RUN_STATUS_IDLE" {
+				out.UnrelatedIdleCIDs = append(out.UnrelatedIdleCIDs, k)
+			} else {
+				out.UnrelatedRunningCIDs = append(out.UnrelatedRunningCIDs, k)
+			}
+			continue
+		}
+		out.SubagentCIDs = append(out.SubagentCIDs, k)
 		if subStatus != "CASCADE_RUN_STATUS_IDLE" {
 			out.RunningSubagents = append(out.RunningSubagents, k)
 		}
 	}
+	sort.Strings(out.UnrelatedRunningCIDs)
+	sort.Strings(out.UnrelatedIdleCIDs)
 	sort.Strings(out.SubagentCIDs)
 	sort.Strings(out.RunningSubagents)
 	return out
+}
+
+// countActiveUnrelatedSessions distinguishes genuinely co-hosted sessions on targetPID from
+// historical project trajectory summaries that newer agy CLIs (e.g. 1.6.4+) include in
+// GetAllCascadeTrajectories. Fail-Closed rules:
+//   - Any non-IDLE unrelated trajectory always counts as active.
+//   - Any ancestor of targetCID (attempting to take over a subagent directly) always counts as active.
+//   - Any IDLE unrelated trajectory whose presence lock is held by targetPID (or whose lock ownership
+//     cannot be verified) counts as active.
+//   - Unrelated IDLE trajectories with no active presence lock (or locked only by another PID) are
+//     historical summaries and do not block single-session CLI takeover.
+func (c *Coordinator) countActiveUnrelatedSessions(sums map[string]any, targetCID string, targetPID int, analysis cliSessionAnalysis) int {
+	if analysis.UnrelatedCount == 0 {
+		return 0
+	}
+	active := len(analysis.UnrelatedRunningCIDs)
+	if len(analysis.UnrelatedIdleCIDs) == 0 {
+		return active
+	}
+	if strings.TrimSpace(c.presenceDir) == "" || targetPID <= 0 {
+		return active + len(analysis.UnrelatedIdleCIDs)
+	}
+	for _, ucid := range analysis.UnrelatedIdleCIDs {
+		if !IsValidCID(ucid) || isDescendantTrajectory(sums, targetCID, ucid) {
+			active++
+			continue
+		}
+		lp := filepath.Join(c.presenceDir, ucid+".lock")
+		if !c.isPresenceLocked(lp) {
+			continue
+		}
+		supported, owners := c.findLockOwners(lp, []int{targetPID})
+		if !supported {
+			active++
+			continue
+		}
+		for _, pid := range owners {
+			if pid == targetPID {
+				active++
+				break
+			}
+		}
+	}
+	return active
 }
 
 // Inspect executes Phase 1 of the takeover state machine.
@@ -1267,8 +1366,9 @@ func (c *Coordinator) inspectInner(ctx context.Context, cid string, epochBefore 
 	}
 	targetSteps := analysis.TargetSteps
 
-	if analysis.UnrelatedCount > 0 {
-		totalRootSessions := 1 + analysis.UnrelatedCount
+	activeUnrelated := c.countActiveUnrelatedSessions(sums, cid, targetPID, analysis)
+	if activeUnrelated > 0 {
+		totalRootSessions := 1 + activeUnrelated
 		return 200, map[string]any{
 			"ok": true, "cid": cid, "lock_held": true, "can_takeover": false,
 			"owner_kind": "cli_multi_session", "block_reason": fmt.Sprintf("target CLI hosts %d independent sessions (only single-session CLI may be taken over)", totalRootSessions),
@@ -1685,7 +1785,7 @@ func (c *Coordinator) finalVerifyAndQuiesce(ctx context.Context, entry *confirmE
 	if !analysis.HasTarget {
 		return false, "state_drifted", map[string]any{"detail": "target CLI no longer holds conversation"}
 	}
-	if analysis.UnrelatedCount > 0 {
+	if c.countActiveUnrelatedSessions(sums, entry.CID, entry.PID, analysis) > 0 {
 		return false, "state_drifted", map[string]any{"detail": "target CLI session count drifted"}
 	}
 	actualStatus := analysis.TargetStatus
@@ -1751,7 +1851,7 @@ func (c *Coordinator) finalVerifyAndQuiesce(ctx context.Context, entry *confirmE
 			if !a2.HasTarget {
 				return false, "state_drifted", map[string]any{"detail": "target conversation disappeared during cancel"}
 			}
-			if a2.UnrelatedCount > 0 {
+			if c.countActiveUnrelatedSessions(s2, entry.CID, entry.PID, a2) > 0 {
 				return false, "state_drifted", map[string]any{"detail": "target CLI session count changed during cancel"}
 			}
 			if a2.TargetStatus == "CASCADE_RUN_STATUS_IDLE" && len(a2.RunningSubagents) == 0 {
@@ -1775,7 +1875,7 @@ func (c *Coordinator) finalVerifyAndQuiesce(ctx context.Context, entry *confirmE
 		if !a3.HasTarget {
 			return false, "state_drifted", map[string]any{"detail": "target conversation missing during quiet window"}
 		}
-		if a3.UnrelatedCount > 0 {
+		if c.countActiveUnrelatedSessions(s3, entry.CID, entry.PID, a3) > 0 {
 			return false, "state_drifted", map[string]any{"detail": "target CLI session count drifted during quiet window"}
 		}
 		if a3.TargetStatus != "CASCADE_RUN_STATUS_IDLE" || len(a3.RunningSubagents) > 0 {

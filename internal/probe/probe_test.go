@@ -219,8 +219,8 @@ func TestProberBusyLoopGuardOnZeroFailInterval(t *testing.T) {
 	if ok {
 		t.Fatal("expected timeout abort")
 	}
-	// With 500ms guard on failInt <= 0, 1 failure sleeps >= 450ms (1 call, not hundreds).
-	if time.Since(t0) < 400*time.Millisecond || calls > 2 {
+	// With 500ms guard on failInt <= 0 and MaxWaitSecs=0.35s, 1 failure waits until the 350ms deadline (1 call, not hundreds).
+	if time.Since(t0) < 300*time.Millisecond || calls > 2 {
 		t.Fatalf("busy loop guard failed: calls=%d elapsed=%v", calls, time.Since(t0))
 	}
 }
@@ -635,5 +635,74 @@ func TestSOCKS4RejectsOverlongUserIDAndHost(t *testing.T) {
 	longHost := strings.Repeat("a", 256) + ":80"
 	if _, err := sdHost.DialContext(context.Background(), "tcp", longHost); err == nil || !strings.Contains(err.Error(), "255 bytes") {
 		t.Fatalf("expected >255 byte host rejection, got: %v", err)
+	}
+}
+
+func TestNoProxyWildcardDotAndMaxWaitDeadline(t *testing.T) {
+	env := map[string]string{
+		"NO_PROXY": "*.example.com, internal.local",
+	}
+	if !IsBypassedByNoProxy("https://api.example.com/v1", env) {
+		t.Fatal("expected *.example.com to match api.example.com")
+	}
+	if !IsBypassedByNoProxy("https://example.com/v1", env) {
+		t.Fatal("expected *.example.com to match apex example.com")
+	}
+	if IsBypassedByNoProxy("https://notexample.com/v1", env) {
+		t.Fatal("must not match notexample.com")
+	}
+	// Malformed tokens "*.", ".", "[]" must not match trailing-dot FQDNs.
+	if IsBypassedByNoProxy("https://api.example.com./v1", map[string]string{"NO_PROXY": "*.,.,[]"}) {
+		t.Fatal("malformed NO_PROXY tokens must not bypass trailing-dot FQDN")
+	}
+
+	// Slow server taking 3s per request; WaitUntilStable with max_wait_secs=0.35 must bound total wait and record Attempts >= 1.
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(3 * time.Second):
+		case <-r.Context().Done():
+		}
+	}))
+	defer slowSrv.Close()
+
+	pcfg := config.NetworkProbeConfig{
+		Enabled:              true,
+		URL:                  slowSrv.URL,
+		Method:               "HEAD",
+		TimeoutSecs:          5.0,
+		ConsecutiveSuccesses: 1,
+		SuccessIntervalSecs:  0.1,
+		FailIntervalSecs:     3.0,
+		MaxWaitSecs:          0.35,
+		OnTimeout:            "abort",
+	}
+	p := NewProber(pcfg)
+	t0 := time.Now()
+	ok := p.WaitUntilStable(context.Background(), map[string]string{}, nil)
+	elapsed := time.Since(t0)
+	if ok {
+		t.Fatal("expected WaitUntilStable to abort on timeout")
+	}
+	if elapsed > 1500*time.Millisecond {
+		t.Fatalf("WaitUntilStable exceeded max_wait_secs bound: elapsed=%v", elapsed)
+	}
+	if snap := p.Snapshot(); snap.Attempts < 1 || snap.State != "timeout" {
+		t.Fatalf("expected Attempts>=1 and State=timeout, got %+v", snap)
+	}
+
+	// Fast-failing target with long FailIntervalSecs (3s) must also honor max_wait_secs (0.3s) during sleep.
+	fastFail := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer fastFail.Close()
+	pcfg2 := pcfg
+	pcfg2.URL = fastFail.URL
+	pcfg2.MaxWaitSecs = 0.3
+	p2 := NewProber(pcfg2)
+	t1 := time.Now()
+	ok2 := p2.WaitUntilStable(context.Background(), map[string]string{}, nil)
+	elapsed2 := time.Since(t1)
+	if ok2 || elapsed2 > 1200*time.Millisecond {
+		t.Fatalf("expected fast-fail sleep to be bounded by max_wait_secs, ok=%v elapsed=%v", ok2, elapsed2)
 	}
 }

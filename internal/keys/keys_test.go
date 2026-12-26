@@ -232,3 +232,48 @@ func TestReadPrivateKeySafeGuards(t *testing.T) {
 		}
 	}
 }
+
+func TestEnsureKnownHostsExplicitPreservesOtherEntries(t *testing.T) {
+	tmp := t.TempDir()
+	khPath := filepath.Join(tmp, "user_known_hosts")
+	otherLine := "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+	multiHostLine := "[tunnel.example.com]:50101,[192.0.2.1]:50101 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOLDKEYOLDKEYOLDKEYOLDKEYOLDKEYOLDKEYOLDKEY"
+	if err := os.WriteFile(khPath, []byte("# user comment\n"+otherLine+"\n"+multiHostLine+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.SSH.Host = "tunnel.example.com"
+	cfg.SSH.Port = 50101
+	cfg.SSH.HostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINEWKEYNEWKEYNEWKEYNEWKEYNEWKEYNEWKEYNEWKEY"
+	cfg.SSH.KnownHostsPath = khPath
+	paths := config.ResolvePaths(cfg, tmp, filepath.Join(tmp, "config.json"), config.Overrides{})
+	if !paths.SSHKnownHostsExplicit {
+		t.Fatal("expected SSHKnownHostsExplicit=true")
+	}
+
+	if _, err := EnsureKnownHosts(cfg, paths); err != nil {
+		t.Fatalf("EnsureKnownHosts failed: %v", err)
+	}
+	gotBytes, err := os.ReadFile(khPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(gotBytes)
+	if !strings.Contains(got, otherLine) {
+		t.Fatalf("explicit known_hosts clobbered unrelated host entry:\n%s", got)
+	}
+	if !strings.Contains(got, "# user comment") {
+		t.Fatalf("explicit known_hosts dropped user comment:\n%s", got)
+	}
+	if strings.Contains(got, "[tunnel.example.com]:50101 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOLDKEY") ||
+		strings.Contains(got, "[tunnel.example.com]:50101,[192.0.2.1]:50101") {
+		t.Fatalf("expected target host to be stripped from old multi-host line:\n%s", got)
+	}
+	if !strings.Contains(got, "[192.0.2.1]:50101 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOLDKEY") {
+		t.Fatalf("expected unrelated sibling host from comma-separated line to be preserved:\n%s", got)
+	}
+	if !strings.Contains(got, cfg.SSH.KnownHostsEntry()) {
+		t.Fatalf("expected updated host entry in explicit known_hosts:\n%s", got)
+	}
+}

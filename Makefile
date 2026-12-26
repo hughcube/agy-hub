@@ -14,6 +14,8 @@ build:
 vet:
 	go vet ./...
 
+lint: vet
+
 test:
 	go test -v ./...
 

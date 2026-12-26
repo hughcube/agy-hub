@@ -708,9 +708,6 @@ func (e *ExternalAssetProxy) FetchContext(ctx context.Context, host, remoteURL s
 	if it := e.getMem(key); it != nil {
 		return it, nil
 	}
-	if it := e.getDisk(key, host, remoteURL); it != nil {
-		return it, nil
-	}
 
 	v, err := e.sf.DoContext(ctx, remoteURL, func() (any, error) {
 		if it := e.getMem(key); it != nil {

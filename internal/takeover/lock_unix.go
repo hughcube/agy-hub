@@ -101,7 +101,7 @@ func IsPresenceLockHeld(lockPath string) bool {
 // or targeted lsof on macOS.
 func FindOSLockOwners(lockPath string, candidatePIDs []int) (bool, []int) {
 	if isUnsafeLinkPath(lockPath) {
-		return true, nil
+		return false, nil
 	}
 	realPath, err := filepath.EvalSymlinks(lockPath)
 	if err != nil {

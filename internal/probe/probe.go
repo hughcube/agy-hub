@@ -146,6 +146,12 @@ func IsBypassedByNoProxy(rawURL string, env map[string]string) bool {
 			}
 			continue
 		}
+		if strings.HasPrefix(tok, "*.") {
+			tok = tok[1:]
+		}
+		if tok == "" || tok == "." {
+			continue
+		}
 		if strings.HasPrefix(tok, ".") {
 			if host == tok[1:] || strings.HasSuffix(host, tok) {
 				return true
@@ -447,8 +453,12 @@ func (p *Prober) WaitUntilStable(ctx context.Context, env map[string]string, onU
 	}
 
 	var deadline time.Time
+	waitCtx := ctx
+	var waitCancel context.CancelFunc
 	if p.cfg.MaxWaitSecs > 0 {
 		deadline = startMono.Add(time.Duration(p.cfg.MaxWaitSecs * float64(time.Second)))
+		waitCtx, waitCancel = context.WithDeadline(ctx, deadline)
+		defer waitCancel()
 	}
 	timeout := time.Duration(p.cfg.TimeoutSecs * float64(time.Second))
 	succInt := time.Duration(p.cfg.SuccessIntervalSecs * float64(time.Second))
@@ -462,7 +472,7 @@ func (p *Prober) WaitUntilStable(ctx context.Context, env map[string]string, onU
 			markStopped()
 			return false
 		}
-		if !deadline.IsZero() && time.Now().After(deadline) {
+		if !deadline.IsZero() && (time.Now().After(deadline) || waitCtx.Err() != nil) {
 			p.mu.Lock()
 			p.status.State = "timeout"
 			p.status.ElapsedSecs = time.Since(startMono).Seconds()
@@ -480,7 +490,7 @@ func (p *Prober) WaitUntilStable(ctx context.Context, env map[string]string, onU
 			return p.cfg.OnTimeout == "proceed"
 		}
 
-		ok, code, lat, errMsg := Once(ctx, p.cfg.URL, p.cfg.Method, timeout, env)
+		ok, code, lat, errMsg := Once(waitCtx, p.cfg.URL, p.cfg.Method, timeout, env)
 		if ctx.Err() != nil {
 			markStopped()
 			return false
@@ -525,12 +535,18 @@ func (p *Prober) WaitUntilStable(ctx context.Context, env map[string]string, onU
 			if streak >= reqStreak {
 				return true
 			}
-			if !sleepCtx(ctx, succInt) {
-				markStopped()
-				return false
+			if !sleepCtx(waitCtx, succInt) {
+				if ctx.Err() != nil {
+					markStopped()
+					return false
+				}
+				continue
 			}
 		} else {
 			consecutiveFails++
+			if !deadline.IsZero() && (time.Now().After(deadline) || waitCtx.Err() != nil) {
+				continue
+			}
 			waitDur := failInt
 			if waitDur <= 0 {
 				// Prevent tight CPU busy-loop when fail_interval_secs is 0.
@@ -542,9 +558,12 @@ func (p *Prober) WaitUntilStable(ctx context.Context, env map[string]string, onU
 			} else {
 				slog.Debug("network probe failed", "error", errMsg, "consecutive_fails", consecutiveFails, "retry_in", waitDur.String())
 			}
-			if !sleepCtx(ctx, waitDur) {
-				markStopped()
-				return false
+			if !sleepCtx(waitCtx, waitDur) {
+				if ctx.Err() != nil {
+					markStopped()
+					return false
+				}
+				continue
 			}
 		}
 	}

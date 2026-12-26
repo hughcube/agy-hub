@@ -834,6 +834,11 @@ func resolveLatestTagViaAtom(
 				continue
 			}
 			if tag, _, err := extractTagFromReleaseURL(resolved, repo); err == nil {
+				// Skip prerelease tags (e.g. v1.3.0-rc.1) when resolving the latest stable release via atom,
+				// without rejecting stable tags carrying SemVer build metadata (e.g. v1.2.3+build-1).
+				if sv, ok := parseSemver(tag); ok && sv.pre != "" {
+					continue
+				}
 				return tag, nil
 			}
 		}

@@ -524,3 +524,26 @@ func TestPTYHighVolumeExitNoDeadlockAndReentrantTerminate(t *testing.T) {
 		t.Fatalf("expected high-volume output to drain (>20KB), got %d bytes", totalBytes)
 	}
 }
+
+func TestStripANSIPreservesCursorRightAndBannerRegexMatchesSpace(t *testing.T) {
+	// ConPTY often replaces spaces with CSI cursor-forward (\x1b[1C).
+	raw := "Server\x1b[1Cversion:\x1b[1C2.43.0"
+	cleaned := StripANSI(raw)
+	m := serverVersionRe.FindStringSubmatch(cleaned)
+	if len(m) < 2 || m[1] != "2.43.0" {
+		t.Fatalf("expected serverVersionRe to match after StripANSI, cleaned=%q match=%v", cleaned, m)
+	}
+
+	cfg := config.Default()
+	cfg.HubHost = "127.0.0.1"
+	cfg.HubPort = 4400
+	sup := NewSupervisor(cfg, nil, &mockAuth{}, nil, nil, nil, nil)
+	re := sup.buildBannerTokenRe()
+
+	// Even when the URL host differs from HubHost (e.g. 0.0.0.0), the "Open in your browser:" branch must match.
+	line := "Open in your browser: http://0.0.0.0:4400/#t=AbCdEfGh123456"
+	bm := re.FindStringSubmatch(line)
+	if len(bm) < 2 || bm[1] != "AbCdEfGh123456" {
+		t.Fatalf("expected banner regex to match with space after colon, line=%q match=%v", line, bm)
+	}
+}

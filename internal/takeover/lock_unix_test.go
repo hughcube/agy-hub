@@ -68,8 +68,8 @@ func TestFindOSLockOwnersRejectsSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 	sup, owners := FindOSLockOwners(symFile, []int{os.Getpid()})
-	if !sup || len(owners) != 0 {
-		t.Fatalf("expected (true, nil) for symlink lockPath, got (%v, %v)", sup, owners)
+	if sup || len(owners) != 0 {
+		t.Fatalf("expected (false, nil) for symlink lockPath, got (%v, %v)", sup, owners)
 	}
 }
 

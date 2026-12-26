@@ -915,3 +915,32 @@ func TestDaemonStateSSHLastErrorAndDiagnosticLogLines(t *testing.T) {
 		t.Fatalf("expected 8 trailing main log lines (line-5..line-12), got %v", logs)
 	}
 }
+
+func TestStartDaemonForHandoffPreservesConcurrentFlags(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Default()
+	paths := config.ResolvePaths(cfg, tmp, filepath.Join(tmp, "config.json"), config.Overrides{})
+	if err := os.MkdirAll(paths.RunDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Drop a concurrent stop.flag and a newer restart.flag before calling StartDaemonForHandoff.
+	if err := os.WriteFile(paths.StopFlag, []byte("stop\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	newRestart := []byte(`{"launch_mode":"local"}`)
+	if err := os.WriteFile(paths.RestartFlag, newRestart, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	res := StartDaemonForHandoff(cfg, paths, []string{"run", "--daemon"}, []byte(`{"launch_mode":"tunnel"}`))
+	if !res.OK {
+		t.Fatalf("expected handoff to honor stop.flag cleanly with OK=true, got %+v", res)
+	}
+	if _, err := os.Stat(paths.StopFlag); err != nil {
+		t.Fatalf("StartDaemonForHandoff must NOT delete concurrent stop.flag: %v", err)
+	}
+	if got, err := os.ReadFile(paths.RestartFlag); err != nil || string(got) != string(newRestart) {
+		t.Fatalf("StartDaemonForHandoff must NOT delete newer restart.flag: err=%v got=%q", err, string(got))
+	}
+}

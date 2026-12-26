@@ -73,6 +73,7 @@ var (
 		"reporting-endpoints":                 true,
 		"nel":                                 true,
 		"content-security-policy-report-only": true,
+		"set-cookie":                          true,
 		"connection":                          true,
 		"keep-alive":                          true,
 		"proxy-authenticate":                  true,
@@ -194,7 +195,7 @@ func NewServer(cfg *config.Config, paths *config.ResolvedPaths, auth *AuthStore,
 		publicScheme: pubScheme,
 		guardCache:   assets.NewPrivacyGuardCache(AllowedExternalHosts, BlockedExternalHosts, guardOverride),
 		extProxy:     NewExternalAssetProxy(assetsCacheDir, hooks.ExternalEnvFn),
-		jsCache:      NewUpstreamStaticCache(4, 32*1024*1024, assetsCacheDir),
+		jsCache:      NewUpstreamStaticCache(4, 64*1024*1024, assetsCacheDir),
 		staticCache:  NewUpstreamStaticCache(32, 16*1024*1024, ""),
 		faviconRaw:   favRaw,
 		faviconGZ:    assets.GzipBest(favRaw),
@@ -211,6 +212,7 @@ func NewServer(cfg *config.Config, paths *config.ResolvedPaths, auth *AuthStore,
 		stopCancel: stopCancel,
 		activeWS:   make(map[net.Conn]struct{}),
 	}
+	s.jsCache.SetMaxEntryBytes(48 * 1024 * 1024)
 	s.staticCache.SetMaxEntryBytes(8 * 1024 * 1024)
 	s.extProxy.SetBaseContext(stopCtx)
 	return s
@@ -1646,8 +1648,8 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	for k, vals := range upResp.Header {
 		lk := strings.ToLower(k)
 		if lk == "report-to" || lk == "reporting-endpoints" || lk == "nel" ||
-			lk == "content-security-policy-report-only" || lk == "content-length" ||
-			lk == "transfer-encoding" || lk == "proxy-connection" {
+			lk == "content-security-policy-report-only" || lk == "set-cookie" ||
+			lk == "content-length" || lk == "transfer-encoding" || lk == "proxy-connection" {
 			continue
 		}
 		for _, v := range vals {
@@ -1900,6 +1902,9 @@ func (s *Server) proxyToHub(w http.ResponseWriter, r *http.Request, reqHost, req
 		isStaticCSS, isStaticI18n, isCacheableStatic = IsCacheableUpstreamStaticPath(r.URL.Path, r.URL.RawQuery)
 		if isCacheableStatic {
 			staticKey = CanonicalVersionedPath(r.URL.Path, r.URL.Query().Get("v"))
+			if hubVer == "" && s.hooks.HubVersionProvider != nil {
+				hubVer = s.hooks.HubVersionProvider()
+			}
 			staticCacheKey = staticKey
 			if hubVer != "" {
 				staticCacheKey = hubVer + ":" + staticKey

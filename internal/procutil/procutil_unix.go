@@ -195,7 +195,7 @@ func IsInsideProcessTree(targetPIDs ...int) bool {
 	}
 	cur := os.Getpid()
 	visited := map[int]bool{}
-	for depth := 0; depth < 32 && cur > 1; depth++ {
+	for depth := 0; depth < 256 && cur > 1; depth++ {
 		if targets[cur] {
 			return true
 		}

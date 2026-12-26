@@ -1351,3 +1351,176 @@ func TestTakeoverAuditRegressions(t *testing.T) {
 		t.Fatalf("expected 503 with fallback detail, got %d %v", code, body)
 	}
 }
+
+func TestL1BackgroundRefreshProcessesAllSlicesBeyondMaxScan(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Default()
+	paths := config.ResolvePaths(cfg, tmp, filepath.Join(tmp, "config.json"), config.Overrides{})
+	coord := NewCoordinator(paths, Callbacks{})
+
+	// Pre-populate l1Pending with > MaxL1LockScan (120) CIDs and trigger a background refresh
+	// so the worker dequeues a >120 pending batch and must process all slices without starving tailCID.
+	total := MaxL1LockScan + 15
+	pending := make([]string, total)
+	for i := 0; i < total; i++ {
+		pending[i] = fmt.Sprintf("00000000-0000-0000-0000-%012d", i+1)
+	}
+	tailCID := pending[total-1]
+	keptLockedCID := "00000000-0000-0000-0000-888888888888"
+	seedTS := time.Now().Add(-10 * time.Second)
+
+	coord.l1Mu.Lock()
+	coord.l1CIDs = []string{keptLockedCID}
+	coord.l1CurCache[tailCID] = l1CurEntry{ts: seedTS, locked: true}
+	coord.l1Pending = pending
+	coord.l1Mu.Unlock()
+
+	coord.TriggerL1BackgroundRefresh([]string{"00000000-0000-0000-0000-999999999999"})
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		coord.l1Mu.Lock()
+		busy := coord.l1Refreshing
+		coord.l1Mu.Unlock()
+		if !busy {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	coord.l1Mu.Lock()
+	entry, ok := coord.l1CurCache[tailCID]
+	cidsSnap := append([]string(nil), coord.l1CIDs...)
+	coord.l1Mu.Unlock()
+	if !ok || !entry.ts.After(seedTS) || entry.locked {
+		t.Fatalf("expected tail CID beyond MaxL1LockScan to be scanned in follow-up slice: ok=%v entry=%+v", ok, entry)
+	}
+	foundKept := false
+	for _, id := range cidsSnap {
+		if id == keptLockedCID {
+			foundKept = true
+			break
+		}
+	}
+	if !foundKept {
+		t.Fatalf("final slice must not wipe locked CIDs from earlier/unrelated slices, got l1CIDs=%v", cidsSnap)
+	}
+}
+
+func TestInspectAllowsUnlockedHistoricalProjectTrajectoriesAndBlocksActiveMultiSession(t *testing.T) {
+	tmp := t.TempDir()
+	daemonDir := filepath.Join(tmp, "daemon")
+	presenceDir := filepath.Join(tmp, "presence")
+	convsDir := filepath.Join(tmp, "conversations")
+	for _, d := range []string{daemonDir, presenceDir, convsDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rootCID := "11111111-2222-3333-4444-555555555555"
+	histCID1 := "aaaaaaaa-2222-3333-4444-555555555555"
+	histCID2 := "bbbbbbbb-2222-3333-4444-555555555555"
+	if err := os.WriteFile(filepath.Join(presenceDir, rootCID+".lock"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	hist2Status := "CASCADE_RUN_STATUS_IDLE"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories" {
+			mu.Lock()
+			st2 := hist2Status
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"trajectorySummaries": map[string]any{
+					rootCID:  map[string]any{"status": "CASCADE_RUN_STATUS_IDLE", "stepCount": 12},
+					histCID1: map[string]any{"status": "CASCADE_RUN_STATUS_IDLE", "stepCount": 5},
+					histCID2: map[string]any{"status": st2, "stepCount": 9},
+				},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	u, _ := url.Parse(srv.URL)
+	port, _ := strconv.Atoi(u.Port())
+	ppid := os.Getppid()
+	if ppid <= 0 || ppid == os.Getpid() {
+		t.Skip("no distinct parent PID available")
+	}
+	daemonJSON, _ := json.Marshal(map[string]any{
+		"pid":           ppid,
+		"httpPort":      port,
+		"csrfToken":     "mock-csrf",
+		"subclientType": "cli",
+		"lsVersion":     "1.6.4",
+	})
+	if err := os.WriteFile(filepath.Join(daemonDir, fmt.Sprintf("cli_%d.json", port)), daemonJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rootLockPath := filepath.Join(presenceDir, rootCID+".lock")
+	hist1LockPath := filepath.Join(presenceDir, histCID1+".lock")
+	lockedSet := map[string]bool{rootLockPath: true}
+	lockOwnerSupported := true
+
+	coord := NewCoordinator(&config.ResolvedPaths{
+		ConversationsDir:  convsDir,
+		PresenceDir:       presenceDir,
+		TakeoverEventsDir: filepath.Join(tmp, "takeover_events"),
+	}, Callbacks{
+		GetHubPID: func() int { return ppid + 1000 },
+	})
+	coord.isPresenceLockedFn = func(lp string) bool { return lockedSet[lp] }
+	coord.findLockOwnersFn = func(lp string, _ []int) (bool, []int) {
+		if !lockOwnerSupported && lp != rootLockPath {
+			return false, nil
+		}
+		if lockedSet[lp] {
+			return true, []int{ppid}
+		}
+		return true, nil
+	}
+	coord.procIdentityFn = func(pid int) *procutil.ProcessIdentity {
+		return &procutil.ProcessIdentity{
+			PID:        pid,
+			ExeName:    "agy.exe",
+			Cmdline:    "agy.exe --project demo",
+			CreateTime: "win:999999",
+		}
+	}
+
+	// 1. Unlocked historical IDLE project trajectories must NOT block single-session CLI takeover.
+	code, body := coord.Inspect(context.Background(), rootCID)
+	if code != 200 || body["can_takeover"] != true || body["owner_kind"] != "cli_standalone" {
+		t.Fatalf("expected unlocked historical trajectories to allow takeover, got %d %v", code, body)
+	}
+
+	// 2. If another unrelated trajectory is actively RUNNING, Inspect must block as cli_multi_session.
+	mu.Lock()
+	hist2Status = "CASCADE_RUN_STATUS_RUNNING"
+	mu.Unlock()
+	code, body = coord.Inspect(context.Background(), rootCID)
+	if code != 200 || body["can_takeover"] != false || body["owner_kind"] != "cli_multi_session" {
+		t.Fatalf("expected running unrelated trajectory to block takeover, got %d %v", code, body)
+	}
+
+	// 3. If all unrelated trajectories are IDLE but targetPID holds a presence lock on histCID1, Inspect must block.
+	mu.Lock()
+	hist2Status = "CASCADE_RUN_STATUS_IDLE"
+	mu.Unlock()
+	lockedSet[hist1LockPath] = true
+	code, body = coord.Inspect(context.Background(), rootCID)
+	if code != 200 || body["can_takeover"] != false || body["owner_kind"] != "cli_multi_session" {
+		t.Fatalf("expected targetPID-locked unrelated IDLE trajectory to block takeover, got %d %v", code, body)
+	}
+
+	// 4. If histCID1 is locked and OS lock ownership query is unsupported, Fail-Closed must block.
+	lockOwnerSupported = false
+	code, body = coord.Inspect(context.Background(), rootCID)
+	if code != 200 || body["can_takeover"] != false || body["owner_kind"] != "cli_multi_session" {
+		t.Fatalf("expected unverifiable unrelated lock ownership to fail closed, got %d %v", code, body)
+	}
+}
