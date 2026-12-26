@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 
 	"github.com/hughcube/agy-hub/internal/cli"
@@ -16,6 +17,30 @@ var (
 	date    = "unknown"
 )
 
+func handleMainError(err error, stderr io.Writer) int {
+	if err == nil {
+		return 0
+	}
+	var ecErr *cli.ExitCodeError
+	if errors.As(err, &ecErr) {
+		if ecErr.Message != "" {
+			fmt.Fprintf(stderr, "Error: %s\n", config.RedactSecrets(ecErr.Message))
+		}
+		return ecErr.Code
+	}
+	var valErr *config.ValidationError
+	if errors.As(err, &valErr) {
+		fmt.Fprintf(stderr, "Error: %s\n", config.RedactSecrets(err.Error()))
+		return 2
+	}
+	if errors.Is(err, context.Canceled) {
+		fmt.Fprintf(stderr, "Interrupted.\n")
+		return 130
+	}
+	fmt.Fprintf(stderr, "Error: %s\n", config.RedactSecrets(err.Error()))
+	return 1
+}
+
 func main() {
 	cmd := cli.NewRootCmd(cli.BuildInfo{
 		Version: version,
@@ -23,23 +48,6 @@ func main() {
 		Date:    date,
 	})
 	if err := cmd.Execute(); err != nil {
-		var ecErr *cli.ExitCodeError
-		if errors.As(err, &ecErr) {
-			if ecErr.Message != "" {
-				fmt.Fprintf(os.Stderr, "Error: %s\n", ecErr.Message)
-			}
-			os.Exit(ecErr.Code)
-		}
-		var valErr *config.ValidationError
-		if errors.As(err, &valErr) {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(2)
-		}
-		if errors.Is(err, context.Canceled) {
-			fmt.Fprintf(os.Stderr, "Interrupted.\n")
-			os.Exit(130)
-		}
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
+		os.Exit(handleMainError(err, os.Stderr))
 	}
 }

@@ -58,8 +58,8 @@ type scrubRule struct {
 var scrubRules = []scrubRule{
 	{regexp.MustCompile(`(?i)((?:#|%23)t(?:=|%3[dD]))([a-zA-Z0-9_.\-=]+)`), `${1}[REDACTED]`},
 	{regexp.MustCompile(`(?i)(["']?(?:[A-Za-z0-9_]*_)?(?:sessionToken|csrfToken|bootstrapToken|accessToken|refreshToken|idToken|apiKey|api_key|access_token|refresh_token|client_secret|private_key|csrf_token|session_token|auth_token|x-goog-api-key|password|passwd|privateKey|clientSecret|token|secret)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')`), `${1}"[REDACTED]"`},
-	{regexp.MustCompile(`(?i)(\b(?:[A-Za-z0-9_]*_)?(?:sessionToken|csrfToken|bootstrapToken|accessToken|refreshToken|idToken|apiKey|api_key|access_token|refresh_token|client_secret|private_key|csrf_token|session_token|auth_token|x-goog-api-key|password|passwd|privateKey|clientSecret|token|secret)\s*[:=]\s*)([^\s"',;}\]&)]+)`), `${1}[REDACTED]`},
-	{regexp.MustCompile(`(?i)([?&](?:token|access_token|refresh_token|id_token|api_key|apikey|secret|password|passwd|key|auth|sig|signature)=)[^&\s"'<>)]+`), `${1}[REDACTED]`},
+	{regexp.MustCompile(`(?i)(\b(?:[A-Za-z0-9_]*_)?(?:sessionToken|csrfToken|bootstrapToken|accessToken|refreshToken|idToken|apiKey|api_key|access_token|refresh_token|client_secret|private_key|csrf_token|session_token|auth_token|x-goog-api-key|password|passwd|privateKey|clientSecret|token|secret)\s*[:=]\s*)([^\s"',;}\]&#)]+)`), `${1}[REDACTED]`},
+	{regexp.MustCompile(`(?i)([?&](?:token|access_token|refresh_token|id_token|api_key|apikey|secret|password|passwd|key|auth|sig|signature)=)[^&#\s"'<>)]+`), `${1}[REDACTED]`},
 	{regexp.MustCompile(`(?i)(["']?(?:x-codeium-csrf-token|x-api-key|x-goog-api-key|cookie|set-cookie)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\r\n,}]+)`), `${1}[REDACTED]`},
 	{regexp.MustCompile(`(?i)(["']?(?:proxy-)?authorization["']?\s*[:=]\s*["']?(?:bearer|basic|token|digest)\s+)[^\s"']+`), `${1}[REDACTED]`},
 	{regexp.MustCompile(`(?i)(\bbearer\s+)[A-Za-z0-9._\-+/=]{8,}`), `${1}[REDACTED]`},
@@ -1359,7 +1359,11 @@ func checkRawControlCharsAll(c *Config) []error {
 		{"ssh.known_hosts_path", c.SSH.KnownHostsPath},
 	} {
 		if hasBadCtrl(item.val) {
-			errs = append(errs, fmt.Errorf("%s contains control characters: %q", item.name, RedactSecrets(item.val)))
+			safeVal := RedactSecrets(item.val)
+			if item.name == "ssh.host" || item.name == "ssh.user" {
+				safeVal = redactSSHEndpointField(item.val)
+			}
+			errs = append(errs, fmt.Errorf("%s contains control characters: %q", item.name, safeVal))
 		}
 	}
 	for _, qitem := range []struct {
@@ -1592,7 +1596,7 @@ func (c *Config) validateSSH(paths *ResolvedPaths) []error {
 			continue
 		}
 		if strings.HasPrefix(item.val, "-") || strings.ContainsAny(item.val, "@\"'/\\%,*?!") || hasWhitespaceOrCtrl(item.val) {
-			errs = append(errs, fmt.Errorf("%s contains forbidden characters or starts with '-': %q", item.name, item.val))
+			errs = append(errs, fmt.Errorf("%s contains forbidden characters or starts with '-': %q", item.name, redactSSHEndpointField(item.val)))
 		}
 	}
 	if paths != nil {
@@ -1604,7 +1608,7 @@ func (c *Config) validateSSH(paths *ResolvedPaths) []error {
 			{"ssh.known_hosts_path", paths.SSHKnownHostsPath},
 		} {
 			if strings.ContainsAny(item.pval, "\r\n\x00\"") || strings.HasPrefix(strings.TrimSpace(item.pval), "-") {
-				errs = append(errs, fmt.Errorf("%s contains unsafe characters: %q", item.name, item.pval))
+				errs = append(errs, fmt.Errorf("%s contains unsafe characters: %q", item.name, RedactSecrets(item.pval)))
 			}
 		}
 	}
@@ -1712,6 +1716,15 @@ func RedactEnvMap(m map[string]*string) map[string]any {
 	return out
 }
 
+func redactSSHEndpointField(v string) string {
+	safe := RedactSecrets(v)
+	if strings.Contains(safe, "@") {
+		// Avoid echoing raw credentials when user mistakenly enters user:pass@host into ssh.host/ssh.user.
+		return "[REDACTED]"
+	}
+	return safe
+}
+
 // RedactedClone returns a deep copy safe for display in CLI output or logs.
 func (c *Config) RedactedClone() *Config {
 	raw, _ := json.Marshal(c)
@@ -1722,6 +1735,12 @@ func (c *Config) RedactedClone() *Config {
 	}
 	if cp.NetworkProbe.URL != "" {
 		cp.NetworkProbe.URL = RedactSecrets(cp.NetworkProbe.URL)
+	}
+	if cp.SSH.Host != "" {
+		cp.SSH.Host = redactSSHEndpointField(cp.SSH.Host)
+	}
+	if cp.SSH.User != "" {
+		cp.SSH.User = redactSSHEndpointField(cp.SSH.User)
 	}
 	if cp.Hub.Env != nil {
 		for k, vp := range cp.Hub.Env {

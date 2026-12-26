@@ -1,10 +1,12 @@
 package fsguard
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -98,5 +100,81 @@ func TestIsUnsafeLinkWindowsJunctionAndDot(t *testing.T) {
 	}
 	if !IsUnsafeLink(".", false) {
 		t.Fatalf("expected IsUnsafeLink(\".\", false) to detect junction CWD")
+	}
+}
+
+func TestAtomicWriteFileWithPrepSuccessAndFailureCleanup(t *testing.T) {
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "key.pem")
+	if err := os.WriteFile(dst, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. prepFn error aborts write, removes temp file, and preserves original target.
+	var seenTmp string
+	prepErr := errors.New("prep failed")
+	err := AtomicWriteFileWithPrep(dst, []byte("new-secret"), 0o600, func(tmpPath string) error {
+		seenTmp = tmpPath
+		fi, statErr := os.Stat(tmpPath)
+		if statErr != nil {
+			t.Fatalf("expected temp file to exist during prepFn: %v", statErr)
+		}
+		if fi.Size() != 0 {
+			t.Fatalf("expected temp file to be empty before data write, got size %d", fi.Size())
+		}
+		return prepErr
+	})
+	if !errors.Is(err, prepErr) {
+		t.Fatalf("expected prepErr, got %v", err)
+	}
+	if seenTmp != "" {
+		if _, statErr := os.Stat(seenTmp); !os.IsNotExist(statErr) {
+			t.Fatalf("expected temp file %s to be cleaned up on prepFn error, err=%v", seenTmp, statErr)
+		}
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil || string(got) != "original" {
+		t.Fatalf("expected original content preserved after prepFn failure, got %q (err=%v)", string(got), err)
+	}
+
+	// 2. prepFn success writes and atomically replaces target.
+	called := false
+	if err := AtomicWriteFileWithPrep(dst, []byte("updated"), 0o600, func(tmpPath string) error {
+		called = true
+		return nil
+	}); err != nil {
+		t.Fatalf("AtomicWriteFileWithPrep failed: %v", err)
+	}
+	if !called {
+		t.Fatal("expected prepFn to be invoked")
+	}
+	got, err = os.ReadFile(dst)
+	if err != nil || string(got) != "updated" {
+		t.Fatalf("expected updated content, got %q (err=%v)", string(got), err)
+	}
+
+	// 3. RenameAtomic directly replaces destination and ReadRegularFileNoFollow rejects directory.
+	src := filepath.Join(dir, "src.tmp")
+	if err := os.WriteFile(src, []byte("moved"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RenameAtomic(src, dst); err != nil {
+		t.Fatalf("RenameAtomic failed: %v", err)
+	}
+	got, err = ReadRegularFileNoFollow(dst, 1024)
+	if err != nil || string(got) != "moved" {
+		t.Fatalf("expected moved content, got %q (err=%v)", string(got), err)
+	}
+	if _, err := ReadRegularFileNoFollow(dir, 1024); err == nil {
+		t.Fatal("expected ReadRegularFileNoFollow to reject directory")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".agy-atomic-") {
+			t.Fatalf("leftover atomic temp file found: %s", e.Name())
+		}
 	}
 }

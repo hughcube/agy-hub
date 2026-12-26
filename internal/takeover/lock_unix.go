@@ -19,44 +19,13 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/hughcube/agy-hub/internal/fsguard"
 	"github.com/hughcube/agy-hub/internal/procutil"
 )
 
-func isDarwinSystemRootLink(path string) bool {
-	if runtime.GOOS != "darwin" {
-		return false
-	}
-	clean := filepath.Clean(path)
-	if clean != "/tmp" && clean != "/var" {
-		return false
-	}
-	resolved, err := filepath.EvalSymlinks(clean)
-	return err == nil && resolved == "/private"+clean
-}
-
-// isUnsafeLinkPath reports whether path or any of its ancestor directories is a POSIX symlink.
+// isUnsafeLinkPath delegates to fsguard for consistent fail-closed ancestor & leaf symlink checks.
 func isUnsafeLinkPath(path string) bool {
-	clean := filepath.Clean(path)
-	if clean == "" || clean == "." {
-		return false
-	}
-	if abs, err := filepath.Abs(clean); err == nil {
-		clean = abs
-	}
-	cur := clean
-	for depth := 0; depth < 64; depth++ {
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return false
-		}
-		if !isDarwinSystemRootLink(cur) {
-			if fi, err := os.Lstat(cur); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-				return true
-			}
-		}
-		cur = parent
-	}
-	return true // fail closed if path exceeds max traversal depth
+	return fsguard.IsUnsafeLink(path, false)
 }
 
 // IsPresenceLockHeld probes a presence lock file with O_NOFOLLOW + flock(LOCK_SH|LOCK_NB) + F_GETLK.

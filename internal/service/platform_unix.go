@@ -45,9 +45,14 @@ func AcquireInstanceLock(lockPath string) (*InstanceLock, error) {
 	if isUnsafeLink(lockPath) {
 		return nil, fmt.Errorf("refusing to lock symlink: %s", lockPath)
 	}
-	fd, err := syscall.Open(lockPath, syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
+	fd, err := syscall.Open(lockPath, syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0o600)
 	if err != nil {
 		return nil, err
+	}
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil || (st.Mode&syscall.S_IFMT) != syscall.S_IFREG {
+		_ = syscall.Close(fd)
+		return nil, fmt.Errorf("refusing to lock non-regular file: %s", lockPath)
 	}
 	f := os.NewFile(uintptr(fd), lockPath)
 	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
@@ -226,8 +231,13 @@ func RegisterAutostart(paths *config.ResolvedPaths, exe string, extraArgs []stri
 		if err := fsguard.AtomicWriteFile(plistPath, []byte(plist), 0o644); err != nil {
 			return "", err
 		}
-		_ = exec.Command("launchctl", "unload", plistPath).Run()
-		if out, err := exec.Command("launchctl", "load", "-w", plistPath).CombinedOutput(); err != nil {
+		ctxUnload, cancelUnload := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = exec.CommandContext(ctxUnload, "launchctl", "unload", plistPath).Run()
+		cancelUnload()
+		ctxLoad, cancelLoad := context.WithTimeout(context.Background(), 5*time.Second)
+		out, err := exec.CommandContext(ctxLoad, "launchctl", "load", "-w", plistPath).CombinedOutput()
+		cancelLoad()
+		if err != nil {
 			return plistPath, fmt.Errorf("launchctl load failed: %w (%s)", err, strings.TrimSpace(string(out)))
 		}
 		return plistPath, nil
@@ -282,7 +292,9 @@ func UnregisterAutostart(paths *config.ResolvedPaths) (bool, error) {
 		if _, err := os.Stat(p); err != nil {
 			return false, nil
 		}
-		_ = exec.Command("launchctl", "unload", "-w", p).Run()
+		ctxUnload, cancelUnload := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = exec.CommandContext(ctxUnload, "launchctl", "unload", "-w", p).Run()
+		cancelUnload()
 		return true, os.Remove(p)
 	}
 	p := linuxUnitPath(paths)

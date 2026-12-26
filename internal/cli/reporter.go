@@ -96,6 +96,7 @@ func (r *Reporter) OnProgress(ev service.ProgressEvent) {
 		fmt.Fprintf(r.out, "%s %s network probe skipped\n", ts, r.c("2", "•"))
 	case "probe_progress":
 		errStr, _ := d["last_error"].(string)
+		errStr = config.RedactSecrets(errStr)
 		meta := formatProbeMeta(d)
 		if errStr != "" {
 			fmt.Fprintf(r.out, "%s %s network probe %v/%v%s (retrying: %s)\n", ts, r.c("33", "…"), d["streak"], d["required"], meta, errStr)
@@ -153,7 +154,7 @@ func (r *Reporter) buildStartPayload(cfg *config.Config, paths *config.ResolvedP
 		payload["state"] = res.State
 	}
 	if !res.OK {
-		payload["error"] = res.Error
+		payload["error"] = config.RedactSecrets(res.Error)
 		logs, errLogs := service.ReadDiagnosticLogs(paths)
 		payload["recent_logs"] = logs
 		payload["recent_err_logs"] = errLogs
@@ -169,7 +170,7 @@ func (r *Reporter) RenderStartSummary(cfg *config.Config, paths *config.Resolved
 	}
 
 	if !res.OK {
-		r.RenderFailure("start failed: "+res.Error, paths)
+		r.RenderFailure("start failed: "+config.RedactSecrets(res.Error), paths)
 		return
 	}
 
@@ -231,26 +232,31 @@ func (r *Reporter) RenderStartSummary(cfg *config.Config, paths *config.Resolved
 }
 
 func (r *Reporter) RenderRestartSummary(cfg *config.Config, paths *config.ResolvedPaths, stopRes *service.StopResult, startRes *service.StartResult) {
+	if stopRes == nil {
+		stopRes = &service.StopResult{OK: true}
+	}
 	if r.asJS {
+		redactedStop := *stopRes
+		redactedStop.Error = config.RedactSecrets(stopRes.Error)
 		payload := map[string]any{
 			"action": "restart",
 			"ok":     stopRes.OK && (startRes != nil && startRes.OK),
-			"stop":   stopRes,
+			"stop":   &redactedStop,
 		}
 		if startRes != nil {
 			payload["summary"] = r.buildStartPayload(cfg, paths, startRes)
 			if !startRes.OK && startRes.Error != "" {
-				payload["error"] = startRes.Error
+				payload["error"] = config.RedactSecrets(startRes.Error)
 			}
 		} else if !stopRes.OK && stopRes.Error != "" {
-			payload["error"] = stopRes.Error
+			payload["error"] = config.RedactSecrets(stopRes.Error)
 		}
 		b, _ := json.MarshalIndent(payload, "", "  ")
 		fmt.Fprintln(r.out, string(b))
 		return
 	}
 	if !stopRes.OK {
-		r.RenderFailure("restart aborted; stop failed: "+stopRes.Error, paths)
+		r.RenderFailure("restart aborted; stop failed: "+config.RedactSecrets(stopRes.Error), paths)
 		return
 	}
 	if startRes != nil {
@@ -259,6 +265,10 @@ func (r *Reporter) RenderRestartSummary(cfg *config.Config, paths *config.Resolv
 }
 
 func (r *Reporter) RenderStopSummary(res *service.StopResult) {
+	if res == nil {
+		res = &service.StopResult{OK: true}
+	}
+	safeErr := config.RedactSecrets(res.Error)
 	if r.asJS {
 		b, _ := json.MarshalIndent(map[string]any{
 			"action":       "stop",
@@ -267,13 +277,13 @@ func (r *Reporter) RenderStopSummary(res *service.StopResult) {
 			"pid":          res.PID,
 			"force_killed": res.ForceKilled,
 			"elapsed_secs": round1(res.Elapsed),
-			"error":        res.Error,
+			"error":        safeErr,
 		}, "", "  ")
 		fmt.Fprintln(r.out, string(b))
 		return
 	}
 	if !res.OK {
-		fmt.Fprintf(r.errW, "%s stop failed: %s\n", r.c("1;31", "✗"), res.Error)
+		fmt.Fprintf(r.errW, "%s stop failed: %s\n", r.c("1;31", "✗"), safeErr)
 		return
 	}
 	if !res.WasRunning {
@@ -323,6 +333,7 @@ func (r *Reporter) PrintDiagnosticLogs(paths *config.ResolvedPaths) {
 }
 
 func (r *Reporter) RenderFailure(msg string, paths *config.ResolvedPaths) {
+	msg = config.RedactSecrets(msg)
 	if r.asJS {
 		logs, errLogs := service.ReadDiagnosticLogs(paths)
 		b, _ := json.MarshalIndent(map[string]any{

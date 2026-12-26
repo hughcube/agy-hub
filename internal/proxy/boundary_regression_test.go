@@ -2,12 +2,17 @@ package proxy
 
 import (
 	"bufio"
+	"context"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/hughcube/agy-hub/internal/config"
 )
@@ -179,5 +184,127 @@ func TestWebSocket101StripsCORSAndCustomHopHeaders(t *testing.T) {
 	}
 	if resp.Header.Get("Sec-WebSocket-Accept") == "" {
 		t.Fatalf("expected Sec-WebSocket-Accept to be preserved even when listed in Connection")
+	}
+}
+
+func TestOnHTMLRequestPanicRecoveryAndStopDrains(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte("<!doctype html><html><head></head><body>ok</body></html>"))
+	}))
+	defer upstream.Close()
+	_, portStr, _ := net.SplitHostPort(strings.TrimPrefix(upstream.URL, "http://"))
+	upPort, _ := strconv.Atoi(portStr)
+
+	cfg := config.Default()
+	cfg.HubHost = "127.0.0.1"
+	cfg.HubPort = upPort
+	paths := config.ResolvePaths(cfg, t.TempDir(), "", config.Overrides{})
+	auth := NewAuthStore(cfg.HubHost, cfg.HubPort)
+	auth.SetSessionForTest("sess-test-123")
+
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var calls atomic.Int32
+	srv := NewServer(cfg, paths, auth, Hooks{
+		OnHTMLRequest: func() {
+			n := calls.Add(1)
+			started <- struct{}{}
+			if n == 1 {
+				panic("simulated hook panic")
+			}
+			<-release
+		},
+	})
+
+	// 1. First HTML request triggers a panicking OnHTMLRequest; server must recover cleanly.
+	rec1 := httptest.NewRecorder()
+	req1 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4401/", nil)
+	req1.Host = "127.0.0.1:4401"
+	srv.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("expected 200 on first HTML request, got %d", rec1.Code)
+	}
+	<-started
+
+	// 2. Second HTML request blocks inside OnHTMLRequest; Stop() must wait until it exits.
+	rec2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4401/", nil)
+	req2.Host = "127.0.0.1:4401"
+	srv.ServeHTTP(rec2, req2)
+	<-started
+
+	stopDone := make(chan struct{})
+	go func() {
+		srv.Stop(context.Background())
+		close(stopDone)
+	}()
+	select {
+	case <-stopDone:
+		t.Fatal("expected Stop() to wait for in-flight OnHTMLRequest goroutine")
+	case <-time.After(80 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-stopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop() did not finish after releasing OnHTMLRequest")
+	}
+
+	// 3. After Stop(), new HTML requests must not launch OnHTMLRequest again.
+	before := calls.Load()
+	rec3 := httptest.NewRecorder()
+	req3 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4401/", nil)
+	req3.Host = "127.0.0.1:4401"
+	srv.ServeHTTP(rec3, req3)
+	time.Sleep(50 * time.Millisecond)
+	if calls.Load() != before {
+		t.Fatalf("expected no OnHTMLRequest after Stop(), before=%d after=%d", before, calls.Load())
+	}
+}
+
+func TestProjectsCacheAndDiskCacheRejectSymlinks(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Default()
+	cfg.Sync.DBPath = filepath.Join(tmp, "state.db")
+	paths := config.ResolvePaths(cfg, tmp, "", config.Overrides{})
+
+	// 1. Symlinked project JSON file must be ignored by loadProjectsCached.
+	projDir := filepath.Join(tmp, "projects")
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	realProj := filepath.Join(tmp, "outside.json")
+	if err := os.WriteFile(realProj, []byte(`{"id":"secret-proj","name":"Leaked"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symProj := filepath.Join(projDir, "sym.json")
+	if err := os.Symlink(realProj, symProj); err != nil {
+		t.Skipf("symlink creation not permitted in this environment: %v", err)
+	}
+	auth := NewAuthStore(cfg.HubHost, cfg.HubPort)
+	srv := NewServer(cfg, paths, auth, Hooks{})
+	defer srv.Stop(context.Background())
+	raw, _ := srv.loadProjectsCached()
+	if strings.Contains(string(raw), "secret-proj") {
+		t.Fatalf("loadProjectsCached followed symlinked project file: %s", string(raw))
+	}
+
+	// 2. Symlinked static cache file must be rejected by UpstreamStaticCache.LoadDiskGZ.
+	sc := NewUpstreamStaticCache(16, 1<<20, filepath.Join(tmp, "static_cache"))
+	verDir := filepath.Join(tmp, "static_cache", "v1")
+	if err := os.MkdirAll(verDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	realGZ := filepath.Join(tmp, "outside.gz")
+	if err := os.WriteFile(realGZ, []byte("not-allowed"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	targetGZ := sc.DiskPath("v1", "/main.js")
+	if err := os.Symlink(realGZ, targetGZ); err != nil {
+		t.Skipf("symlink creation not permitted in this environment: %v", err)
+	}
+	if got := sc.LoadDiskGZ("v1", "/main.js"); got != nil {
+		t.Fatalf("expected LoadDiskGZ to reject symlinked cache file, got %q", string(got))
 	}
 }

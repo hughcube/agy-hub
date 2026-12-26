@@ -586,3 +586,35 @@ func TestParseChecksumForAssetStrictMatchingAndDuplicates(t *testing.T) {
 		t.Fatal("expected ParseChecksumForAsset to reject duplicate checksum entries")
 	}
 }
+
+func TestReplaceBinaryAtomicallyRejectsSymlinkTarget(t *testing.T) {
+	dir := t.TempDir()
+	realDst := filepath.Join(dir, "real-bin")
+	if err := os.WriteFile(realDst, []byte("old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tmpNew := filepath.Join(dir, "new.tmp")
+	if err := os.WriteFile(tmpNew, []byte("new"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkDst := filepath.Join(dir, "link-bin")
+	if err := os.Symlink(realDst, linkDst); err != nil {
+		t.Skipf("symlink creation not permitted in this environment: %v", err)
+	}
+	if err := replaceBinaryAtomically(linkDst, tmpNew); err == nil {
+		t.Fatalf("expected replaceBinaryAtomically to reject symlink target %s", linkDst)
+	}
+
+	// Ancestor directory symlink must also be rejected.
+	realDir := filepath.Join(dir, "real-dir")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	symDir := filepath.Join(dir, "sym-dir")
+	if err := os.Symlink(realDir, symDir); err != nil {
+		t.Skipf("dir symlink creation not permitted in this environment: %v", err)
+	}
+	if err := replaceBinaryAtomically(filepath.Join(symDir, "agy-hub"), tmpNew); err == nil {
+		t.Fatal("expected replaceBinaryAtomically to reject symlinked parent directory")
+	}
+}

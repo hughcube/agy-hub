@@ -69,7 +69,7 @@ if ($userPath -notlike "*$InstallDir*") {
 agy-hub version
 ```
 
-### Option 2: Install Globally with Go Toolchain (`Go 1.24+`)
+### Option 2: Install Globally with Go Toolchain (`Go 1.26+`)
 
 ```bash
 go install github.com/hughcube/agy-hub/cmd/agy-hub@latest

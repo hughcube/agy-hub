@@ -69,7 +69,7 @@ if ($userPath -notlike "*$InstallDir*") {
 agy-hub version
 ```
 
-### 方式二：使用 Go 工具链全局安装（`Go 1.24+`）
+### 方式二：使用 Go 工具链全局安装（`Go 1.26+`）
 
 ```bash
 go install github.com/hughcube/agy-hub/cmd/agy-hub@latest

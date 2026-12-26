@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"golang.org/x/sys/windows"
@@ -118,5 +119,20 @@ func TestFindOSLockOwnersNonexistentAndSymlink(t *testing.T) {
 		if supJunc || len(ownersJunc) != 0 {
 			t.Fatalf("expected (false, nil) for reparse point junction, got (%v, %v)", supJunc, ownersJunc)
 		}
+	}
+
+	// 4. Open file handle held by current process -> Restart Manager reports supported and includes current PID.
+	heldFile := filepath.Join(tmp, "held.lock")
+	f, err := os.OpenFile(heldFile, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString("lock"); err != nil {
+		t.Fatal(err)
+	}
+	supHeld, ownersHeld := FindOSLockOwners(heldFile, nil)
+	if !supHeld || !slices.Contains(ownersHeld, os.Getpid()) {
+		t.Fatalf("expected Restart Manager to report current PID %d for held file, got (%v, %v)", os.Getpid(), supHeld, ownersHeld)
 	}
 }

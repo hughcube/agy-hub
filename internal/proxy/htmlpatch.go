@@ -22,6 +22,7 @@ import (
 
 	"github.com/hughcube/agy-hub/internal/assets"
 	"github.com/hughcube/agy-hub/internal/config"
+	"github.com/hughcube/agy-hub/internal/fsguard"
 	"github.com/hughcube/agy-hub/internal/probe"
 )
 
@@ -737,7 +738,7 @@ func (c *UpstreamStaticCache) LoadDiskGZ(ver, key string) []byte {
 		return nil
 	}
 	c.diskMu.Lock()
-	b, err := os.ReadFile(p)
+	b, err := fsguard.ReadRegularFileNoFollow(p, MaxRewriteBodyBytes)
 	c.diskMu.Unlock()
 	if err != nil {
 		return nil

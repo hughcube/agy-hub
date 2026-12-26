@@ -317,8 +317,17 @@ func TestIsBenignExtraOwnerFailClosed(t *testing.T) {
 	if isBenignExtraOwner(&procutil.ProcessIdentity{PID: 12, ExeName: "msmpeng.exe", Cmdline: ""}, nil) {
 		t.Fatal("unverifiable empty cmdline must fail-closed")
 	}
-	if !isBenignExtraOwner(&procutil.ProcessIdentity{PID: 13, ExeName: "msmpeng.exe", Cmdline: `"C:\ProgramData\Defender\MsMpEng.exe"`}, nil) {
-		t.Fatal("verified antivirus scanner handle should be tolerated")
+	if isBenignExtraOwner(&procutil.ProcessIdentity{PID: 13, ExeName: "msmpeng.exe", Cmdline: `"C:\Users\attacker\MsMpEng.exe"`}, nil) {
+		t.Fatal("scanner without trusted ExePath must fail-closed even when Cmdline is non-empty")
+	}
+	progData := os.Getenv("ProgramData")
+	if progData == "" {
+		progData = `C:\ProgramData`
+		t.Setenv("ProgramData", progData)
+	}
+	defenderExe := filepath.Join(progData, "Microsoft", "Windows Defender", "Platform", "4.18.0", "MsMpEng.exe")
+	if !isBenignExtraOwner(&procutil.ProcessIdentity{PID: 14, ExeName: "msmpeng.exe", ExePath: defenderExe, Cmdline: `"` + defenderExe + `"`}, nil) {
+		t.Fatalf("verified antivirus scanner handle should be tolerated (path=%s)", defenderExe)
 	}
 }
 

@@ -3,6 +3,7 @@
 package service
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -61,5 +62,113 @@ func TestEscapeSystemdArg(t *testing.T) {
 		if strings.Contains(tc.in, "%") && !strings.HasPrefix(got, `"`) {
 			t.Fatalf("expected %% arg to be double-quoted: %q", got)
 		}
+	}
+}
+
+func TestAcquireInstanceLockContentionFIFOAndSymlink(t *testing.T) {
+	tmp := t.TempDir()
+	lockPath := filepath.Join(tmp, "hub.lock")
+
+	lk, err := AcquireInstanceLock(lockPath)
+	if err != nil {
+		t.Fatalf("AcquireInstanceLock failed: %v", err)
+	}
+	if !IsLockHeld(lockPath) {
+		lk.Release()
+		t.Fatal("expected IsLockHeld=true while InstanceLock is held")
+	}
+	if lk2, err := AcquireInstanceLock(lockPath); err == nil {
+		lk2.Release()
+		lk.Release()
+		t.Fatal("expected second AcquireInstanceLock to fail while lock is held")
+	}
+	lk.Release()
+	if IsLockHeld(lockPath) {
+		t.Fatal("expected IsLockHeld=false after Release")
+	}
+
+	// FIFO must be rejected immediately without hanging.
+	fifo := filepath.Join(tmp, "lock.fifo")
+	if err := unix.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		l, e := AcquireInstanceLock(fifo)
+		if l != nil {
+			l.Release()
+		}
+		errCh <- e
+	}()
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("expected AcquireInstanceLock to reject FIFO")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("AcquireInstanceLock hung on FIFO")
+	}
+
+	// Symlink must be rejected.
+	realFile := filepath.Join(tmp, "real.lock")
+	_ = os.WriteFile(realFile, []byte("x"), 0o600)
+	symLock := filepath.Join(tmp, "sym.lock")
+	if err := os.Symlink(realFile, symLock); err != nil {
+		t.Fatal(err)
+	}
+	if l, err := AcquireInstanceLock(symLock); err == nil {
+		l.Release()
+		t.Fatal("expected AcquireInstanceLock to reject symlink")
+	}
+}
+
+func TestOpenReadOnlyAndAppendRejectFIFOAndSymlink(t *testing.T) {
+	tmp := t.TempDir()
+	fifo := filepath.Join(tmp, "log.fifo")
+	if err := unix.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan bool, 1)
+	go func() {
+		f1, err1 := OpenReadOnlyShareDelete(fifo)
+		if f1 != nil {
+			_ = f1.Close()
+		}
+		f2, err2 := openAppendNoFollow(fifo)
+		if f2 != nil {
+			_ = f2.Close()
+		}
+		done <- (err1 != nil && err2 != nil)
+	}()
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("expected OpenReadOnlyShareDelete and openAppendNoFollow to reject FIFO")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("OpenReadOnlyShareDelete / openAppendNoFollow hung on FIFO")
+	}
+
+	realLog := filepath.Join(tmp, "real.log")
+	_ = os.WriteFile(realLog, []byte("ok\n"), 0o600)
+	symLog := filepath.Join(tmp, "sym.log")
+	if err := os.Symlink(realLog, symLog); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := OpenReadOnlyShareDelete(symLog); err == nil {
+		_ = f.Close()
+		t.Fatal("expected OpenReadOnlyShareDelete to reject symlink")
+	}
+	if f, err := openAppendNoFollow(symLog); err == nil {
+		_ = f.Close()
+		t.Fatal("expected openAppendNoFollow to reject symlink")
+	}
+}
+
+func TestEscapeXMLSpecialChars(t *testing.T) {
+	got := escapeXML(`<a & "b" 'c'>`)
+	want := `&lt;a &amp; &quot;b&quot; &apos;c&apos;&gt;`
+	if got != want {
+		t.Fatalf("escapeXML = %q, want %q", got, want)
 	}
 }

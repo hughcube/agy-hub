@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/hughcube/agy-hub/internal/config"
+	"github.com/hughcube/agy-hub/internal/fsguard"
 	"github.com/hughcube/agy-hub/internal/probe"
 )
 
@@ -540,6 +541,12 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		targetExe = exe
 	}
 	targetDir := filepath.Dir(targetExe)
+	if fsguard.IsUnsafeLink(targetDir, false) {
+		return nil, fmt.Errorf("refusing to upgrade under symlink/reparse directory: %s", targetDir)
+	}
+	if fsguard.IsUnsafeLink(targetExe, false) {
+		return nil, fmt.Errorf("refusing to overwrite symlink/reparse target binary: %s", targetExe)
+	}
 	targetMode := os.FileMode(0o755)
 	if st, err := os.Stat(targetExe); err == nil {
 		if m := st.Mode().Perm() &^ 0o022; m != 0 {
@@ -592,8 +599,11 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 }
 
 func replaceBinaryAtomically(targetExe, tmpPath string) error {
+	if fsguard.IsUnsafeLink(filepath.Dir(targetExe), false) || fsguard.IsUnsafeLink(targetExe, false) {
+		return fmt.Errorf("refusing to replace symlink/reparse binary: %s", targetExe)
+	}
 	if runtime.GOOS != "windows" {
-		if err := os.Rename(tmpPath, targetExe); err != nil {
+		if err := fsguard.RenameAtomic(tmpPath, targetExe); err != nil {
 			return fmt.Errorf("replace binary %s: %w", targetExe, err)
 		}
 		return nil
@@ -605,18 +615,20 @@ func replaceBinaryAtomically(targetExe, tmpPath string) error {
 	hadTarget := false
 	if _, err := os.Stat(targetExe); err == nil {
 		hadTarget = true
-		if err := os.Rename(targetExe, oldPath); err != nil {
+		if err := fsguard.RenameAtomic(targetExe, oldPath); err != nil {
 			// Fall back to a PID-qualified .old name if a prior .old file is still locked.
 			oldPath = fmt.Sprintf("%s.old.%d", targetExe, os.Getpid())
 			_ = os.Remove(oldPath)
-			if err2 := os.Rename(targetExe, oldPath); err2 != nil {
+			if err2 := fsguard.RenameAtomic(targetExe, oldPath); err2 != nil {
 				return fmt.Errorf("move active binary aside (%s -> %s): %w", targetExe, oldPath, err2)
 			}
 		}
 	}
-	if err := os.Rename(tmpPath, targetExe); err != nil {
+	if err := fsguard.RenameAtomic(tmpPath, targetExe); err != nil {
 		if hadTarget {
-			_ = os.Rename(oldPath, targetExe)
+			if rbErr := fsguard.RenameAtomic(oldPath, targetExe); rbErr != nil {
+				return fmt.Errorf("install upgraded binary (%s): %w; rollback from %s also failed: %v", targetExe, err, oldPath, rbErr)
+			}
 		}
 		return fmt.Errorf("install upgraded binary (%s): %w", targetExe, err)
 	}

@@ -748,3 +748,34 @@ func (l *lockedBuffer) Write(p []byte) (int, error) {
 	defer l.mu.Unlock()
 	return l.buf.Write(p)
 }
+
+func TestReporterRedactsSecretsInErrors(t *testing.T) {
+	cfg := config.Default()
+	paths := config.ResolvePaths(cfg, t.TempDir(), "", config.Overrides{})
+	secret := "super_secret_val_987654"
+	rawErr := "upstream failed: https://proxy.example.com/cb?token=" + secret + " #t=" + secret
+
+	var textBuf bytes.Buffer
+	rep := &Reporter{out: &textBuf, errW: &textBuf}
+	rep.OnProgress(service.ProgressEvent{
+		Stage: "probe_progress",
+		Data:  map[string]any{"streak": 0, "required": 3, "last_error": rawErr},
+	})
+	rep.RenderStartSummary(cfg, paths, &service.StartResult{OK: false, Error: rawErr})
+	rep.RenderStopSummary(&service.StopResult{OK: false, Error: rawErr})
+	rep.RenderRestartSummary(cfg, paths, &service.StopResult{OK: false, Error: rawErr}, nil)
+	rep.RenderFailure(rawErr, paths)
+	if strings.Contains(textBuf.String(), secret) {
+		t.Fatalf("expected Reporter text outputs to redact secret, got:\n%s", textBuf.String())
+	}
+
+	var jsBuf bytes.Buffer
+	repJS := &Reporter{asJS: true, out: &jsBuf, errW: &jsBuf}
+	repJS.RenderStartSummary(cfg, paths, &service.StartResult{OK: false, Error: rawErr})
+	repJS.RenderStopSummary(&service.StopResult{OK: false, Error: rawErr})
+	repJS.RenderRestartSummary(cfg, paths, &service.StopResult{OK: false, Error: rawErr}, nil)
+	repJS.RenderFailure(rawErr, paths)
+	if strings.Contains(jsBuf.String(), secret) {
+		t.Fatalf("expected Reporter JSON outputs to redact secret, got:\n%s", jsBuf.String())
+	}
+}

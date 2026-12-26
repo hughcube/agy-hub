@@ -26,6 +26,7 @@ import (
 
 	"github.com/hughcube/agy-hub/internal/assets"
 	"github.com/hughcube/agy-hub/internal/config"
+	"github.com/hughcube/agy-hub/internal/fsguard"
 	"github.com/hughcube/agy-hub/internal/probe"
 )
 
@@ -1157,7 +1158,7 @@ func (s *Server) loadProjectsCached() ([]byte, []byte) {
 			if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 				continue
 			}
-			b, err := os.ReadFile(filepath.Join(projDir, e.Name()))
+			b, err := fsguard.ReadRegularFileNoFollow(filepath.Join(projDir, e.Name()), 1<<20)
 			if err != nil {
 				continue
 			}
@@ -2173,7 +2174,22 @@ func (s *Server) proxyToHub(w http.ResponseWriter, r *http.Request, reqHost, req
 	isArtifactReq := IsArtifactPath(r.URL.Path)
 	if !isArtifactReq && r.Method == http.MethodGet && upResp.StatusCode == http.StatusOK && canDecodeUpCE && (pm == "text/html" || pm == "application/xhtml+xml") {
 		if s.hooks.OnHTMLRequest != nil {
-			go s.hooks.OnHTMLRequest()
+			s.wsMu.Lock()
+			if !s.wsStopped {
+				s.prefetchWG.Add(1)
+				s.wsMu.Unlock()
+				go func() {
+					defer s.prefetchWG.Done()
+					defer func() {
+						if rec := recover(); rec != nil {
+							slog.Warn("OnHTMLRequest hook panicked", "panic", rec)
+						}
+					}()
+					s.hooks.OnHTMLRequest()
+				}()
+			} else {
+				s.wsMu.Unlock()
+			}
 		}
 		waitCtx, waitCancel := context.WithTimeout(r.Context(), 1*time.Second)
 		defer waitCancel()

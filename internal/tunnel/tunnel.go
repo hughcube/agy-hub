@@ -11,7 +11,6 @@ import (
 	"io"
 	"log/slog"
 	"net"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +21,7 @@ import (
 	"golang.org/x/crypto/ssh/knownhosts"
 
 	"github.com/hughcube/agy-hub/internal/config"
+	"github.com/hughcube/agy-hub/internal/fsguard"
 	"github.com/hughcube/agy-hub/internal/keys"
 )
 
@@ -154,7 +154,7 @@ func matchHashedKnownHost(pattern, candidate string) bool {
 
 // knownHostsAlgorithms extracts unique host key algorithms from known_hosts matching dialHost / [dialHost]:port.
 func knownHostsAlgorithms(knownHostsPath, dialHost string, port int) []string {
-	data, err := os.ReadFile(knownHostsPath)
+	data, err := fsguard.ReadRegularFileNoFollow(knownHostsPath, 512*1024)
 	if err != nil || len(data) == 0 {
 		return nil
 	}
@@ -275,6 +275,13 @@ func (s *Supervisor) runGoSSHOnce(ctx context.Context) (int, time.Duration, bool
 		s.setLastError("parse private key failed: " + err.Error())
 		slog.Warn("gossh parse private key failed", "error", config.RedactSecrets(err.Error()))
 		return -1, time.Since(started), true
+	}
+	if khF, _, khErr := fsguard.OpenRegularNoFollow(s.paths.SSHKnownHostsPath); khErr != nil {
+		s.setLastError("unsafe or unreadable known_hosts: " + khErr.Error())
+		slog.Warn("gossh known_hosts safety check failed", "error", config.RedactSecrets(khErr.Error()))
+		return -1, time.Since(started), true
+	} else {
+		_ = khF.Close()
 	}
 	hostKeyCb, err := knownhosts.New(s.paths.SSHKnownHostsPath)
 	if err != nil {

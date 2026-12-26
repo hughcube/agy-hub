@@ -84,3 +84,55 @@ func TestTunnelAbortsWhenEnsureKnownHostsFails(t *testing.T) {
 		t.Fatalf("expected zero TCP dials when EnsureKnownHosts fails, got %d", dialed.Load())
 	}
 }
+
+func TestKnownHostsAlgorithmsRejectsSymlinkAndLowDelayQoS(t *testing.T) {
+	tmp := t.TempDir()
+	realKH := filepath.Join(tmp, "real_kh")
+	line := "[tunnel.example.com]:50101 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n"
+	if err := os.WriteFile(realKH, []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	algos := knownHostsAlgorithms(realKH, "tunnel.example.com", 50101)
+	if len(algos) != 1 || algos[0] != "ssh-ed25519" {
+		t.Fatalf("knownHostsAlgorithms(real) = %v, want [ssh-ed25519]", algos)
+	}
+
+	symKH := filepath.Join(tmp, "sym_kh")
+	if err := os.Symlink(realKH, symKH); err == nil {
+		if symAlgos := knownHostsAlgorithms(symKH, "tunnel.example.com", 50101); len(symAlgos) != 0 {
+			t.Fatalf("expected knownHostsAlgorithms to reject symlink, got %v", symAlgos)
+		}
+	}
+
+	// Smoke-test setLowDelayQoS on real IPv4 and IPv6 loopback TCP sockets.
+	for _, network := range []string{"tcp4", "tcp6"} {
+		addr := "127.0.0.1:0"
+		if network == "tcp6" {
+			addr = "[::1]:0"
+		}
+		ln, err := net.Listen(network, addr)
+		if err != nil {
+			continue // IPv6 loopback may be unavailable in some CI containers
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			if c, err := ln.Accept(); err == nil {
+				_ = c.Close()
+			}
+		}()
+		c, err := net.DialTimeout(network, ln.Addr().String(), 2*time.Second)
+		if err != nil {
+			_ = ln.Close()
+			<-done
+			if network == "tcp6" {
+				continue // IPv6 loopback dial may be restricted by host firewall/sandbox
+			}
+			t.Fatalf("dial %s failed: %v", network, err)
+		}
+		setLowDelayQoS(c)
+		_ = c.Close()
+		<-done
+		_ = ln.Close()
+	}
+}
