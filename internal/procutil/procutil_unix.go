@@ -47,7 +47,15 @@ func IsPIDAlive(pid int) bool {
 		return false
 	}
 	if runtime.GOOS == "linux" {
-		if st := linuxProcState(pid); st == "Z" || st == "X" {
+		st, err := linuxProcState(pid)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return false
+			}
+			// EACCES (e.g. hidepid=2) cannot be distinguished from live; keep kill(pid, 0) result.
+			return true
+		}
+		if st == "Z" || st == "X" {
 			return false
 		}
 	} else if runtime.GOOS == "darwin" {
@@ -66,25 +74,29 @@ func IsPIDAlive(pid int) bool {
 	return true
 }
 
-func linuxProcStatFields(pid int) []string {
+func linuxProcStatFields(pid int) ([]string, error) {
 	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	s := string(b)
 	idx := strings.LastIndexByte(s, ')')
 	if idx < 0 || idx+2 >= len(s) {
-		return nil
+		return nil, nil
 	}
-	return strings.Fields(s[idx+2:])
+	return strings.Fields(s[idx+2:]), nil
 }
 
-func linuxProcState(pid int) string {
-	fields := linuxProcStatFields(pid)
-	if len(fields) == 0 {
-		return ""
+func linuxProcState(pid int) (string, error) {
+	fields, err := linuxProcStatFields(pid)
+	if err != nil || len(fields) == 0 {
+		return "", err
 	}
-	return fields[0]
+	return fields[0], nil
+}
+
+func normalizeDarwinLstart(s string) string {
+	return strings.Join(strings.Fields(s), " ")
 }
 
 // GetPIDCreateTime returns a stable creation-time fingerprint on Linux/macOS.
@@ -93,7 +105,10 @@ func GetPIDCreateTime(pid int) string {
 		return ""
 	}
 	if runtime.GOOS == "linux" {
-		fields := linuxProcStatFields(pid)
+		fields, err := linuxProcStatFields(pid)
+		if err != nil {
+			return ""
+		}
 		// After ') ', field[0]=state, field[1]=ppid, ..., field[19]=starttime (22nd field overall).
 		if len(fields) > 19 {
 			return "linux:" + fields[19]
@@ -101,25 +116,128 @@ func GetPIDCreateTime(pid int) string {
 		return ""
 	}
 	if runtime.GOOS == "darwin" {
-		out, err := runPS("-ww", "-o", "lstart=", "-p", strconv.Itoa(pid))
+		out, err := runPS("-ww", "-p", strconv.Itoa(pid), "-o", "state=,lstart=")
 		if err != nil {
 			return ""
 		}
-		s := strings.TrimSpace(out)
-		if s != "" {
-			return "darwin:" + s
+		st, lstart, _, ok := parseDarwinStateLstartComm(out)
+		if !ok || st == "" || strings.HasPrefix(st, "Z") || lstart == "" {
+			return ""
 		}
+		return "darwin:" + lstart
 	}
 	return ""
 }
 
+// parseDarwinStateLstartComm parses a single line from `ps -ww -p <pid> -o state=,lstart=,comm=`.
+// `state` is 1 whitespace-delimited token and `lstart` is 5 fixed tokens (e.g. "Sat Dec 26 17:00:00 2026");
+// the remainder preserves spaces in the executable path.
+func parseDarwinStateLstartComm(line string) (state, lstart, comm string, ok bool) {
+	s := strings.TrimSpace(line)
+	if s == "" {
+		return "", "", "", false
+	}
+	tokens := make([]string, 0, 6)
+	i := 0
+	for len(tokens) < 6 && i < len(s) {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		if i >= len(s) {
+			break
+		}
+		start := i
+		for i < len(s) && s[i] != ' ' && s[i] != '\t' {
+			i++
+		}
+		tokens = append(tokens, s[start:i])
+	}
+	if len(tokens) < 6 {
+		return "", "", "", false
+	}
+	state = tokens[0]
+	lstart = strings.Join(tokens[1:6], " ")
+	comm = strings.TrimSpace(s[i:])
+	return state, lstart, comm, true
+}
+
+// splitQuotedArgs tokenizes command-line arguments while respecting single/double quotes and backslash escapes.
+func splitQuotedArgs(s string) []string {
+	var args []string
+	var cur strings.Builder
+	var quote byte
+	inTok := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if quote != 0 {
+			if ch == '\\' && quote == '"' && i+1 < len(s) {
+				i++
+				cur.WriteByte(s[i])
+				continue
+			}
+			if ch == quote {
+				quote = 0
+				continue
+			}
+			cur.WriteByte(ch)
+			continue
+		}
+		switch ch {
+		case ' ', '\t', '\r', '\n':
+			if inTok {
+				args = append(args, cur.String())
+				cur.Reset()
+				inTok = false
+			}
+		case '"', '\'':
+			quote = ch
+			inTok = true
+		case '\\':
+			if i+1 < len(s) {
+				i++
+				cur.WriteByte(s[i])
+				inTok = true
+			}
+		default:
+			cur.WriteByte(ch)
+			inTok = true
+		}
+	}
+	if inTok {
+		args = append(args, cur.String())
+	}
+	if quote != 0 {
+		// BSD/macOS `ps -o args=` outputs raw argv joined by spaces without shell escaping;
+		// an unbalanced apostrophe/quote (e.g. `/Users/Bob's/repo server`) must not swallow trailing tokens.
+		return strings.Fields(s)
+	}
+	return args
+}
+
+// buildDarwinArgs preserves an executable path containing spaces as argv[0] when ps args= starts with exePath.
+func buildDarwinArgs(exePath, cmdline string) []string {
+	if exePath != "" && strings.HasPrefix(cmdline, exePath) {
+		rest := cmdline[len(exePath):]
+		if rest == "" {
+			return []string{exePath}
+		}
+		if rest[0] == ' ' || rest[0] == '\t' {
+			return append([]string{exePath}, splitQuotedArgs(rest)...)
+		}
+	}
+	return nil
+}
+
 // GetProcessIdentity queries executable path, command line, and creation time on Linux/macOS.
 func GetProcessIdentity(pid int) *ProcessIdentity {
-	if pid <= 0 || !IsPIDAlive(pid) {
+	if pid <= 0 {
 		return nil
 	}
-	ctime := GetPIDCreateTime(pid)
 	if runtime.GOOS == "linux" {
+		if !IsPIDAlive(pid) {
+			return nil
+		}
+		ctime := GetPIDCreateTime(pid)
 		exePath, _ := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
 		exePath = strings.TrimSuffix(exePath, " (deleted)")
 		rawCmd, _ := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
@@ -142,16 +260,24 @@ func GetProcessIdentity(pid int) *ProcessIdentity {
 			CreateTime: ctime,
 		}
 	}
-	// Pass -ww so BSD/Darwin ps does not truncate args=/comm= at 79 columns when stdout is not a TTY.
-	commOut, err := runPS("-ww", "-p", strconv.Itoa(pid), "-o", "comm=")
+	// On macOS/BSD, combine state + lstart + comm into a single ps call to reduce fork overhead
+	// and narrow the cross-call TOCTOU window, then fetch args=.
+	metaOut, err := runPS("-ww", "-p", strconv.Itoa(pid), "-o", "state=,lstart=,comm=")
 	if err != nil {
 		return nil
+	}
+	st, lstart, exePath, ok := parseDarwinStateLstartComm(metaOut)
+	if !ok || st == "" || strings.HasPrefix(st, "Z") {
+		return nil
+	}
+	ctime := ""
+	if runtime.GOOS == "darwin" && lstart != "" {
+		ctime = "darwin:" + lstart
 	}
 	argsOut, err := runPS("-ww", "-p", strconv.Itoa(pid), "-o", "args=")
 	if err != nil {
 		return nil
 	}
-	exePath := strings.TrimSpace(commOut)
 	cmdline := strings.TrimSpace(argsOut)
 	if exePath == "" && cmdline != "" {
 		if fields := strings.Fields(cmdline); len(fields) > 0 {
@@ -163,6 +289,7 @@ func GetProcessIdentity(pid int) *ProcessIdentity {
 		ExePath:    exePath,
 		ExeName:    normalizeExeName(exePath),
 		Cmdline:    cmdline,
+		Args:       buildDarwinArgs(exePath, cmdline),
 		CreateTime: ctime,
 	}
 }
@@ -172,8 +299,8 @@ func parentPID(pid int) int {
 		return 0
 	}
 	if runtime.GOOS == "linux" {
-		fields := linuxProcStatFields(pid)
-		if len(fields) > 1 {
+		fields, err := linuxProcStatFields(pid)
+		if err == nil && len(fields) > 1 {
 			if p, err := strconv.Atoi(fields[1]); err == nil {
 				return p
 			}

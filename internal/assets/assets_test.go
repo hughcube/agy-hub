@@ -264,10 +264,30 @@ Object.defineProperty(FakeImg.prototype, 'srcset', {
   set(v) { this._srcset = v; },
   configurable: true
 });
+function FakeIframe() { FakeEl.call(this); }
+FakeIframe.prototype = Object.create(FakeEl.prototype);
+Object.defineProperty(FakeIframe.prototype, 'srcdoc', {
+  get() { return this._srcdoc || ''; },
+  set(v) { this._srcdoc = v; },
+  configurable: true
+});
+function FakeXHR() { this.readyState = 0; this._listeners = {}; }
+FakeXHR.prototype.open = function(m, u) { this._opened = [m, u]; this.readyState = 1; };
+FakeXHR.prototype.send = function() { this._sent = true; };
+FakeXHR.prototype.setRequestHeader = function() {};
+FakeXHR.prototype.abort = function() {};
+FakeXHR.prototype.addEventListener = function(k, fn) { (this._listeners[k] = this._listeners[k] || []).push(fn); };
+FakeXHR.prototype.dispatchEvent = function(ev) {
+  const name = ev && ev.type ? ev.type : String(ev);
+  if (typeof this['on' + name] === 'function') this['on' + name](ev);
+  for (const fn of (this._listeners[name] || [])) fn(ev);
+  return true;
+};
+function FakeEvent(type) { this.type = type; }
 
 const listeners = {};
 const sandbox = {
-  console, setTimeout, clearTimeout, setInterval, clearInterval, URL, URLSearchParams, TextEncoder, Uint8Array, Promise, Date, Math, JSON, Object, Array, RegExp, Error, Response, Headers, Request,
+  console, setTimeout, clearTimeout, setInterval, clearInterval, URL, URLSearchParams, TextEncoder, Uint8Array, Promise, Date, Math, JSON, Object, Array, RegExp, Error, Response, Headers, Request, Event: FakeEvent,
   location: { origin: 'https://agy.example.com', protocol: 'https:', host: 'agy.example.com', hostname: 'agy.example.com', pathname: '/', search: '', href: 'https://agy.example.com/', reload: () => {} },
   open: (u) => { openCalls.push(u); return { closed: false }; },
   navigator: { sendBeacon: () => { throw new Error('must not leak cross-origin beacon'); } },
@@ -283,6 +303,8 @@ const sandbox = {
   },
   Element: FakeEl,
   HTMLImageElement: FakeImg,
+  HTMLIFrameElement: FakeIframe,
+  XMLHttpRequest: FakeXHR,
   WebSocket: FakeWS,
   RTCPeerConnection: FakeRTC,
   fetch: rawFetch,
@@ -328,8 +350,54 @@ assert.strictEqual(sandbox.window.open({ toString: () => 'https://accounts.googl
 const allowedPopup = sandbox.window.open('/c/123', '_blank');
 assert.ok(allowedPopup && openCalls.length === 1);
 
-// 6. Telemetry RPC silently intercepted, blocked Google fetch returns 204 without TypeError, and /__agy_ext_raw/ 502 does not open offline circuit
+// 5b. iframe.srcdoc rewrites allowlisted gstatic, blocks all BLK_DOMAINS (including userinfo, comma-separated srcset, entity quotes/hex entities, bare semicolons, JSON/object/array delimiters), and preserves non-Google / same-origin URLs
+const iframe = new sandbox.HTMLIFrameElement();
+iframe.srcdoc = '<img src="https://www.gstatic.com/a.png#v1"><img srcset="https://www.gstatic.com/a.png,https://accounts.google.com/b.png"><script src="https://user:pass@accounts.google.com/gsi/client"></script><script src="https://www.googletagmanager.com/gtag/js"></script><a href="https://google.com.evil.com/a">ok</a><img src="https://agy.example.com/proxy//google.com/a.png"><div style="background:url(&quot;https://accounts.google.com/a.png&quot;)"></div><div style="background:url(&#x27;https://accounts.google.com/x.png&#x27;)"></div><a href=&quot;https://accounts.google.com&quot;>x</a><script>var u = https://accounts.google.com; var o = {u:https://accounts.google.com}; var a = [https://accounts.google.com];</script>';
+assert(iframe.srcdoc.includes('/__agy_ext_raw/www.gstatic.com/a.png#v1'), 'expected gstatic rewrite with hash in srcdoc: ' + iframe.srcdoc);
+assert(iframe.srcdoc.includes('/__agy_ext_raw/www.gstatic.com/a.png,https://agy.example.com/__agy_assets/noop/blocked'), 'expected comma-separated srcset rewrite without swallowing comma: ' + iframe.srcdoc);
+assert(iframe.srcdoc.includes('url(&quot;https://agy.example.com/__agy_assets/noop/blocked&quot;)'), 'expected entity quotes preserved intact in srcdoc: ' + iframe.srcdoc);
+assert(iframe.srcdoc.includes('url(&#x27;https://agy.example.com/__agy_assets/noop/blocked&#x27;)'), 'expected hex entity quotes preserved intact in srcdoc: ' + iframe.srcdoc);
+assert(iframe.srcdoc.includes('href=&quot;https://agy.example.com/__agy_assets/noop/blocked&quot;'), 'expected bare-origin entity-quoted Google URL blocked in srcdoc: ' + iframe.srcdoc);
+assert(iframe.srcdoc.includes('var u = https://agy.example.com/__agy_assets/noop/blocked;'), 'expected trailing semicolon preserved in srcdoc: ' + iframe.srcdoc);
+assert(iframe.srcdoc.includes('{u:https://agy.example.com/__agy_assets/noop/blocked}'), 'expected object-delimited URL blocked with } preserved: ' + iframe.srcdoc);
+assert(iframe.srcdoc.includes('[https://agy.example.com/__agy_assets/noop/blocked]'), 'expected array-delimited URL blocked with ] preserved: ' + iframe.srcdoc);
+assert(!iframe.srcdoc.includes('accounts.google.com'), 'expected accounts.google.com (userinfo/srcset/entity-quoted/object/array) blocked in srcdoc: ' + iframe.srcdoc);
+assert(!iframe.srcdoc.includes('googletagmanager.com'), 'expected googletagmanager.com blocked in srcdoc: ' + iframe.srcdoc);
+assert(iframe.srcdoc.includes('https://google.com.evil.com/a'), 'expected non-Google suffix domain preserved in srcdoc: ' + iframe.srcdoc);
+assert(iframe.srcdoc.includes('https://agy.example.com/proxy//google.com/a.png'), 'expected same-origin URL with // preserved in srcdoc: ' + iframe.srcdoc);
+
+// 5c. XMLHttpRequest blocked/noop open() -> readyState 1 (both onreadystatechange & addEventListener), send() -> readyState 4, abort() -> readyState 0, and reuse for same-origin
+const xhr = new sandbox.XMLHttpRequest();
+let xhrStateChanges = 0;
+const xhrListenerStates = [];
+let xhrEvents = [];
+xhr.onreadystatechange = function() { xhrStateChanges++; };
+xhr.addEventListener('readystatechange', () => { xhrListenerStates.push(xhr.readyState); });
+xhr.addEventListener('error', () => { xhrEvents.push('error'); });
+xhr.addEventListener('loadend', () => { xhrEvents.push('loadend'); });
+xhr.open('GET', 'https://accounts.google.com/signin');
+assert.strictEqual(xhr.readyState, 1);
+assert.strictEqual(xhrStateChanges, 1);
+assert.deepStrictEqual(xhrListenerStates, [1]);
+xhr.send();
+const xhrAbort = new sandbox.XMLHttpRequest();
+let abortFired = false;
+xhrAbort.addEventListener('loadend', () => { abortFired = true; });
+xhrAbort.open('GET', 'https://accounts.google.com/abort-me');
+xhrAbort.send();
+xhrAbort.abort();
+assert.strictEqual(xhrAbort.readyState, 0);
+
+// 6. Telemetry RPC silently intercepted, blocked Google fetch returns 204 without TypeError, /__agy_ext_raw/ 502 does not open offline circuit, and async XHR send completes cleanly
 sandbox.fetch('/exa.seat_management_pb.SeatManagementService/RecordError', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).then(async (resp) => {
+  await new Promise((r) => setTimeout(r, 30));
+  assert.strictEqual(xhr.readyState, 4);
+  assert.strictEqual(xhr.status, 0);
+  assert.deepStrictEqual(xhrListenerStates, [1, 4]);
+  assert.deepStrictEqual(xhrEvents, ['error', 'loadend']);
+  assert.strictEqual(abortFired, false);
+  xhr.open('GET', '/api/same-origin');
+  assert.deepStrictEqual(xhr._opened, ['GET', '/api/same-origin']);
   assert.strictEqual(resp.status, 200);
   assert.strictEqual(fetchCalls.length, 0);
   const blkResp = await sandbox.fetch('https://accounts.google.com/signin');

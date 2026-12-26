@@ -38,21 +38,35 @@
   function rwDoc(s) {
     if (typeof s !== 'string' || (s.indexOf('://') === -1 && s.indexOf('//') === -1)) return s;
     var o = location.origin;
-    return s
-      .replace(
-        /(?:https?:)?\/\/(www\.gstatic\.com|fonts\.gstatic\.com|lh[3-6]\.googleusercontent\.com)\//gi,
-        function (_, h) {
-          return o + '/__agy_ext_raw/' + h.toLowerCase() + '/';
+    // Match full URL tokens at HTML/CSS/JS delimiters without splitting HTML entities (e.g. &quot;, &#x27;, &amp;),
+    // then strip trailing entity quotes or bare semicolons back into `trail` before URL parsing.
+    return s.replace(/(^|[\s"'=(,;`:[\]{])((?:https?:)?\/\/[^\s"'<>),`\]}]+)/gi, function (full, pre, rawUrl) {
+      var trail = '';
+      for (;;) {
+        var entMatch = rawUrl.match(/((?:&quot;|&apos;|&#0*39;|&#0*34;|&#x0*27;|&#x0*22;|&lt;|&gt;)+)$/i);
+        if (entMatch) {
+          trail = entMatch[1] + trail;
+          rawUrl = rawUrl.slice(0, rawUrl.length - entMatch[1].length);
+          continue;
         }
-      )
-      .replace(
-        /(?:https?:)?\/\/fonts\.googleapis\.com\/css2?\?[^"'\s<>)]+/gi,
-        o + '/__agy_assets/empty.css'
-      )
-      .replace(
-        /(?:https?:)?\/\/(?:csp\.withgoogle\.com|feedback-pa\.googleapis\.com|apis\.google\.com)\/[^"'\s<>)]*/gi,
-        o + '/__agy_assets/noop/blocked'
-      );
+        if (rawUrl.charAt(rawUrl.length - 1) === ';') {
+          trail = ';' + trail;
+          rawUrl = rawUrl.slice(0, -1);
+          continue;
+        }
+        break;
+      }
+      if (!rawUrl) return full;
+      try {
+        var u = new URL(rawUrl, location.href);
+        if (u.origin === location.origin) return full;
+        var h = u.hostname.toLowerCase().replace(/\.+$/, '');
+        if (h === 'fonts.googleapis.com') return pre + o + '/__agy_assets/empty.css' + trail;
+        if (H.indexOf(h) !== -1) return pre + o + '/__agy_ext_raw/' + h + u.pathname + u.search + u.hash + trail;
+        if (isNoopUrl(u.href) || isBlk(u.href)) return pre + o + '/__agy_assets/noop/blocked' + trail;
+      } catch (e) {}
+      return full;
+    });
   }
 
   function isNoopUrl(v) {
@@ -2732,6 +2746,18 @@
       this.__agyNoop = !rewrittenToBlocked && (wasNoop || isNoopUrl(fixedU));
       this.__agyBlk = rewrittenToBlocked || this.__agyNoop || isBlk(fixedU);
       if (!this.__agyBlk) return xo.apply(this, arguments);
+      // Mirror XMLHttpRequest OPENED state (readyState === 1) for blocked/noop requests so callers inspecting
+      // readyState or listening via onreadystatechange / addEventListener observe standard XHR state transitions.
+      try {
+        Object.defineProperty(this, 'readyState', { value: 1, configurable: true });
+      } catch (e) {}
+      try {
+        if (typeof this.dispatchEvent === 'function' && typeof Event === 'function') {
+          this.dispatchEvent(new Event('readystatechange'));
+        } else if (typeof this.onreadystatechange === 'function') {
+          this.onreadystatechange();
+        }
+      } catch (e) {}
     };
     XMLHttpRequest.prototype.setRequestHeader = function () {
       if (this.__agyBlk) return;
@@ -2743,6 +2769,9 @@
           clearTimeout(this.__agyTmr);
           this.__agyTmr = null;
         }
+        try {
+          Object.defineProperty(this, 'readyState', { value: 0, configurable: true });
+        } catch (e) {}
         return;
       }
       return xa.apply(this, arguments);

@@ -3,17 +3,60 @@
 package takeover
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"syscall"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/hughcube/agy-hub/internal/procutil"
 )
+
+func TestTakeoverLockHelperProcess(t *testing.T) {
+	mode := os.Getenv("GO_WANT_TAKEOVER_LOCK_HELPER")
+	if mode == "" {
+		return
+	}
+	lockPath := os.Getenv("AGY_TEST_LOCK_FILE")
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "open failed: %v\n", err)
+		os.Exit(2)
+	}
+	defer f.Close()
+
+	switch mode {
+	case "flock":
+		if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+			fmt.Fprintf(os.Stderr, "flock failed: %v\n", err)
+			os.Exit(3)
+		}
+	case "fcntl":
+		fl := unix.Flock_t{
+			Type:   unix.F_WRLCK,
+			Whence: int16(os.SEEK_SET),
+			Start:  0,
+			Len:    1,
+		}
+		if err := unix.FcntlFlock(f.Fd(), unix.F_SETLK, &fl); err != nil {
+			fmt.Fprintf(os.Stderr, "fcntl failed: %v\n", err)
+			os.Exit(4)
+		}
+	default:
+		os.Exit(5)
+	}
+	_, _ = fmt.Fprintln(os.Stdout, "LOCKED")
+	time.Sleep(30 * time.Second)
+	os.Exit(0)
+}
 
 func TestIsPresenceLockHeldRejectsFIFOAndSymlink(t *testing.T) {
 	tmp := t.TempDir()
@@ -153,5 +196,131 @@ func TestClassifyKillError(t *testing.T) {
 	}
 	if got := classifyKillError(unix.EINVAL); got != "terminate_failed" {
 		t.Fatalf("EINVAL -> %q, want terminate_failed", got)
+	}
+}
+
+func startLockHelper(t *testing.T, mode, lockPath string) *exec.Cmd {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestTakeoverLockHelperProcess$")
+	cmd.Env = append(os.Environ(),
+		"GO_WANT_TAKEOVER_LOCK_HELPER="+mode,
+		"AGY_TEST_LOCK_FILE="+lockPath,
+	)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("failed to start lock helper (%s): %v", mode, err)
+	}
+	t.Cleanup(func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	})
+	ready := make(chan string, 1)
+	go func() {
+		sc := bufio.NewScanner(stdout)
+		if sc.Scan() {
+			ready <- sc.Text()
+		} else {
+			ready <- ""
+		}
+	}()
+	select {
+	case line := <-ready:
+		if line != "LOCKED" {
+			t.Fatalf("lock helper (%s) failed to signal LOCKED, got %q", mode, line)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for lock helper (%s) to acquire lock", mode)
+	}
+	return cmd
+}
+
+func TestRealCrossProcessFlockAndFindOSLockOwners(t *testing.T) {
+	lockPath := filepath.Join(t.TempDir(), "presence.lock")
+	if err := os.WriteFile(lockPath, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if IsPresenceLockHeld(lockPath) {
+		t.Fatal("expected unlocked file to report IsPresenceLockHeld=false")
+	}
+
+	cmd := startLockHelper(t, "flock", lockPath)
+	childPID := cmd.Process.Pid
+
+	if !IsPresenceLockHeld(lockPath) {
+		t.Fatalf("expected IsPresenceLockHeld=true while child %d holds flock", childPID)
+	}
+
+	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
+		sup, owners := FindOSLockOwners(lockPath, []int{childPID})
+		if !sup {
+			// On Linux containers with OverlayFS dev mismatch, findLinuxLockOwners intentionally fails closed;
+			// only treat unsupported as fatal on macOS where lsof should succeed when available.
+			if runtime.GOOS == "darwin" {
+				if _, err := exec.LookPath("lsof"); err == nil {
+					t.Fatalf("expected FindOSLockOwners to succeed on macOS with lsof, got sup=false")
+				}
+			}
+		} else if !slices.Contains(owners, childPID) {
+			t.Fatalf("expected FindOSLockOwners on %s to include child PID %d, got %v", runtime.GOOS, childPID, owners)
+		}
+	}
+
+	_ = cmd.Process.Kill()
+	_ = cmd.Wait()
+	if IsPresenceLockHeld(lockPath) {
+		t.Fatal("expected IsPresenceLockHeld=false after lock holder exited")
+	}
+}
+
+func TestRealCrossProcessFcntlRecordLock(t *testing.T) {
+	lockPath := filepath.Join(t.TempDir(), "fcntl.lock")
+	if err := os.WriteFile(lockPath, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := startLockHelper(t, "fcntl", lockPath)
+	if !IsPresenceLockHeld(lockPath) {
+		t.Fatalf("expected IsPresenceLockHeld=true while child %d holds fcntl F_WRLCK", cmd.Process.Pid)
+	}
+	_ = cmd.Process.Kill()
+	_ = cmd.Wait()
+	if IsPresenceLockHeld(lockPath) {
+		t.Fatal("expected IsPresenceLockHeld=false after fcntl holder exited")
+	}
+}
+
+func TestIsUnsafeLinkPathUnixEACCESAndTerminateVerifiedGuard(t *testing.T) {
+	if os.Geteuid() != 0 {
+		dir := filepath.Join(t.TempDir(), "sealed")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(dir, "p.lock")
+		if err := os.WriteFile(target, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+		if !isUnsafeLinkPath(target) {
+			t.Fatalf("expected isUnsafeLinkPath to fail closed on EACCES for %s", target)
+		}
+	}
+
+	// terminatePIDVerified must refuse to signal a non-agy process or mismatched create time.
+	selfPID := os.Getpid()
+	selfCTime := procutil.GetPIDCreateTime(selfPID)
+	ok, reason, _ := terminatePIDVerified(selfPID, selfCTime, nil)
+	if ok || reason != "process_identity_mismatch" {
+		t.Fatalf("expected process_identity_mismatch for non-agy self PID, got (%v, %q)", ok, reason)
+	}
+	ok2, reason2, _ := terminatePIDVerified(selfPID, "wrong-ctime", nil)
+	if ok2 || reason2 != "process_identity_mismatch" {
+		t.Fatalf("expected process_identity_mismatch for wrong ctime, got (%v, %q)", ok2, reason2)
 	}
 }

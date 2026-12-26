@@ -49,9 +49,20 @@ func ReadRegularFileNoFollow(path string, maxBytes int64) ([]byte, error) {
 	return data, nil
 }
 
+// RenameAtomic atomically moves tmpPath to dstPath, retrying transient Windows sharing/access errors.
+func RenameAtomic(tmpPath, dstPath string) error {
+	return renameAtomic(tmpPath, dstPath)
+}
+
 // AtomicWriteFile safely writes data to path via a same-directory temp file and atomic rename.
 // It rejects symlinks/reparse points on both the target file and any ancestor directory.
 func AtomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	return AtomicWriteFileWithPrep(path, data, perm, nil)
+}
+
+// AtomicWriteFileWithPrep is like AtomicWriteFile but invokes prepFn(tmpPath) on the newly created
+// temp file before writing data (for example, to lock Windows DACLs before private key bytes are written).
+func AtomicWriteFileWithPrep(path string, data []byte, perm os.FileMode, prepFn func(tmpPath string) error) error {
 	dir := filepath.Dir(path)
 	if isUnsafeLink(dir, false) {
 		return fmt.Errorf("refusing to write under symlink/reparse directory: %s", dir)
@@ -77,6 +88,12 @@ func AtomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	}
 	if runtime.GOOS != "windows" {
 		if err := tmp.Chmod(perm); err != nil {
+			cleanup()
+			return err
+		}
+	}
+	if prepFn != nil {
+		if err := prepFn(tmpName); err != nil {
 			cleanup()
 			return err
 		}

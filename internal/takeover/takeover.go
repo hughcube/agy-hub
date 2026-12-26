@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/hughcube/agy-hub/internal/config"
+	"github.com/hughcube/agy-hub/internal/fsguard"
 	"github.com/hughcube/agy-hub/internal/procutil"
 	"github.com/hughcube/agy-hub/internal/syncer"
 )
@@ -230,12 +231,17 @@ func (c *Coordinator) scanCLIDaemonFiles() []daemonFileInfo {
 			continue
 		}
 		full := filepath.Join(c.daemonDir, name)
-		fi, err := os.Lstat(full)
-		if err != nil || isUnsafeLinkPath(full) || !fi.Mode().IsRegular() || fi.Size() > 64*1024 {
+		f, fi, err := fsguard.OpenRegularNoFollow(full)
+		if err != nil {
 			continue
 		}
-		b, err := os.ReadFile(full)
-		if err != nil {
+		if fi.Size() > 64*1024 {
+			_ = f.Close()
+			continue
+		}
+		b, readErr := io.ReadAll(io.LimitReader(f, 64*1024+1))
+		_ = f.Close()
+		if readErr != nil || len(b) > 64*1024 {
 			continue
 		}
 		var raw map[string]any
@@ -813,6 +819,10 @@ func splitCmdlineArgs(cmdline string) []string {
 	if inTok {
 		args = append(args, cur.String())
 	}
+	if quote != 0 {
+		// Do not let an unbalanced apostrophe/quote in a path swallow trailing subcommands (e.g. `server`).
+		return strings.Fields(cmdline)
+	}
 	return args
 }
 
@@ -830,22 +840,20 @@ func isBenignExtraOwner(ident *procutil.ProcessIdentity, cliServerPIDs map[int]b
 	if lowExe == "" || lowExe == "agy" || lowExe == "agy.exe" {
 		return false
 	}
-	cmd := strings.TrimSpace(ident.Cmdline)
-	if cmd == "" {
-		return isTrustedWindowsSystemScanner(ident.ExeName, ident.ExePath)
-	}
-	low := strings.ToLower(cmd)
-	for _, h := range []string{"--hub", "--server", "cli-server", "--type=", "electron", "antigravity.exe", "antigravity.app", "code.exe", "vscode", "cursor.exe", "windsurf.exe"} {
-		if strings.Contains(low, h) {
-			return false
-		}
-	}
-	switch lowExe {
-	case "msmpeng.exe", "mpdefendercoreservice.exe", "searchindexer.exe", "searchprotocolhost.exe", "searchfilterhost.exe":
-		return true
-	default:
+	// Always verify the executable path against trusted Windows system scanner directories,
+	// regardless of whether Cmdline is readable (prevents non-system binaries with matching names from bypassing).
+	if !isTrustedWindowsSystemScanner(ident.ExeName, ident.ExePath) {
 		return false
 	}
+	if cmd := strings.TrimSpace(ident.Cmdline); cmd != "" {
+		low := strings.ToLower(cmd)
+		for _, h := range []string{"--hub", "--server", "cli-server", "--type=", "electron", "antigravity.exe", "antigravity.app", "code.exe", "vscode", "cursor.exe", "windsurf.exe"} {
+			if strings.Contains(low, h) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func isTrustedWindowsSystemScanner(exeName, exePath string) bool {
@@ -873,31 +881,40 @@ func isTrustedWindowsSystemScanner(exeName, exePath string) bool {
 		return strings.TrimRight(r, `\`)
 	}
 
-	var allowedDirs []string
 	switch lowName {
 	case "msmpeng.exe", "mpdefendercoreservice.exe":
 		if r := cleanEnvRoot("ProgramData"); r != "" {
-			allowedDirs = append(allowedDirs, r+`\microsoft\windows defender\platform\`)
+			prefix := r + `\microsoft\windows defender\platform\`
+			if strings.HasPrefix(lowPath, prefix) {
+				rem := lowPath[len(prefix):]
+				// Require exactly one non-empty version directory segment: <ver>\<exeName>.
+				if slash := strings.IndexByte(rem, '\\'); slash > 0 && rem[slash+1:] == lowName {
+					verSeg := strings.TrimSpace(rem[:slash])
+					if verSeg != "" && verSeg != "." {
+						return true
+					}
+				}
+			}
 		}
 		if r := cleanEnvRoot("ProgramFiles"); r != "" {
-			allowedDirs = append(allowedDirs, r+`\windows defender\`)
+			if lowPath == r+`\windows defender\`+lowName {
+				return true
+			}
 		}
+		return false
 	case "searchindexer.exe", "searchprotocolhost.exe", "searchfilterhost.exe":
 		for _, k := range []string{"SystemRoot", "WINDIR"} {
 			if r := cleanEnvRoot(k); r != "" {
-				allowedDirs = append(allowedDirs, r+`\system32\`)
+				// Require direct System32 root (never writable subdirectories such as System32\Tasks or spool).
+				if lowPath == r+`\system32\`+lowName {
+					return true
+				}
 			}
 		}
+		return false
 	default:
 		return false
 	}
-
-	for _, dir := range allowedDirs {
-		if strings.HasPrefix(lowPath, dir) {
-			return true
-		}
-	}
-	return false
 }
 
 var knownValueFlags = map[string]bool{
@@ -1792,7 +1809,9 @@ func (c *Coordinator) Execute(ctx context.Context, cid, confirmToken string, all
 	// Explicitly pre-warm the target conversation before RefreshAndInspect when Hub has not loaded it yet,
 	// so cold-start or beyond-top-N conversations are loaded cleanly instead of falling through unloaded.
 	prewarmedTarget := false
+	attemptedPrewarm := false
 	if c.cb.PrewarmCID != nil && (!entry.HubLoadedCID || (c.cb.IsCIDLoaded != nil && !c.cb.IsCIDLoaded(cidS))) {
+		attemptedPrewarm = true
 		prewarmedTarget = c.cb.PrewarmCID(ctx, cidS)
 	}
 
@@ -1851,9 +1870,11 @@ func (c *Coordinator) Execute(ctx context.Context, cid, confirmToken string, all
 	unverifiableFresh := hubLoaded && (dbSteps == nil || refreshFailed)
 	needRestart := forceHubRestart || stepsStale || knownStale || unverifiableFresh
 
-	// Fail-Closed: if Hub has not loaded the conversation and both PrewarmCID and RefreshAndInspect failed,
-	// do not silently report 200 success.
-	if !hubLoaded && !prewarmedTarget && refreshFailed {
+	// Fail-Closed: if Hub does not need a restart, has not loaded the conversation, and either
+	// RefreshAndInspect failed (even if an earlier PrewarmCID succeeded before a session reset)
+	// or PrewarmCID was attempted while IsCIDLoaded still reports unloaded, do not silently return 200.
+	// When needRestart is true (e.g. force_hub_restart or knownStale), allow the restart path below.
+	if !needRestart && !hubLoaded && (refreshFailed || (attemptedPrewarm && c.cb.IsCIDLoaded != nil)) {
 		return 503, map[string]any{
 			"ok":            false,
 			"reason":        "sync_failed_after_unlock",
@@ -2017,9 +2038,18 @@ func (c *Coordinator) finalVerifyAndQuiesce(ctx context.Context, entry *confirmE
 		// Restart Manager / lsof on every tick when the historical trajectory list has not changed.
 		verifiedIdleKey := strings.Join(analysis.UnrelatedIdleCIDs, ",")
 		for time.Now().Before(deadline) {
-			time.Sleep(200 * time.Millisecond)
+			timer := time.NewTimer(200 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return false, "cli_busy_timeout", map[string]any{"detail": "takeover cancelled while waiting for CLI to become idle"}
+			case <-timer.C:
+			}
 			r2, err := c.cliRPCPost(ctx, entry.HTTPPort, entry.CSRFToken, "GetAllCascadeTrajectories", map[string]any{})
 			if err != nil {
+				if ctx.Err() != nil {
+					return false, "cli_busy_timeout", map[string]any{"detail": "takeover cancelled while waiting for CLI to become idle"}
+				}
 				continue
 			}
 			s2, _ := r2["trajectorySummaries"].(map[string]any)
@@ -2047,7 +2077,13 @@ func (c *Coordinator) finalVerifyAndQuiesce(ctx context.Context, entry *confirmE
 			return false, "cli_busy_timeout", map[string]any{"detail": "CLI did not become idle after cancel"}
 		}
 		// Fail-Closed PostCancelQuiet re-verification
-		time.Sleep(PostCancelQuiet)
+		quietTimer := time.NewTimer(PostCancelQuiet)
+		select {
+		case <-ctx.Done():
+			quietTimer.Stop()
+			return false, "cli_busy_timeout", map[string]any{"detail": "takeover cancelled during post-cancel quiet window"}
+		case <-quietTimer.C:
+		}
 		r3, err := c.cliRPCPost(ctx, entry.HTTPPort, entry.CSRFToken, "GetAllCascadeTrajectories", map[string]any{})
 		if err != nil {
 			slog.Warn("takeover post-cancel quiet verification RPC failed", "cid", entry.CID, "pid", entry.PID, "error", config.RedactSecrets(err.Error()))
@@ -2100,18 +2136,17 @@ func (c *Coordinator) cleanupStaleDaemonFile(entry *confirmEntry, preFI os.FileI
 	if !os.SameFile(preFI, curFI) || curFI.ModTime().UnixNano() != preFI.ModTime().UnixNano() || curFI.Size() != preFI.Size() {
 		return
 	}
-	f, err := os.Open(entry.DaemonFile)
+	f, openedFI, err := fsguard.OpenRegularNoFollow(entry.DaemonFile)
 	if err != nil {
 		return
 	}
-	openedFI, statErr := f.Stat()
 	var raw []byte
 	var readErr error
-	if statErr == nil && os.SameFile(curFI, openedFI) && openedFI.Size() <= 64*1024 {
+	if os.SameFile(curFI, openedFI) && openedFI.Size() <= 64*1024 {
 		raw, readErr = io.ReadAll(io.LimitReader(f, 64*1024+1))
 	}
 	_ = f.Close()
-	if statErr != nil || !os.SameFile(curFI, openedFI) || readErr != nil || len(raw) > 64*1024 {
+	if !os.SameFile(curFI, openedFI) || readErr != nil || len(raw) > 64*1024 {
 		return
 	}
 	var parsed map[string]any
@@ -2184,28 +2219,8 @@ func (c *Coordinator) writeTakeoverEvent(pid int, cid, createTime string) string
 	if err != nil {
 		return ""
 	}
-	tmpFile, err := os.CreateTemp(c.eventsDir, fmt.Sprintf(".%d.%d.*.tmp", pid, os.Getpid()))
-	if err != nil {
-		slog.Debug("create takeover event temp failed", "error", err)
-		return ""
-	}
-	tmp := tmpFile.Name()
-	if runtime.GOOS != "windows" {
-		_ = tmpFile.Chmod(0o600)
-	}
-	if _, err := tmpFile.Write(data); err != nil {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmp)
-		slog.Debug("write takeover event temp failed", "error", err)
-		return ""
-	}
-	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmp)
-		slog.Debug("close takeover event temp failed", "error", err)
-		return ""
-	}
-	if err := os.Rename(tmp, target); err != nil {
-		_ = os.Remove(tmp)
+	if err := fsguard.AtomicWriteFile(target, data, 0o600); err != nil {
+		slog.Debug("write takeover event failed", "error", err)
 		return ""
 	}
 	return target

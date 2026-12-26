@@ -109,14 +109,18 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 		return buildDaemonRunArgs(ov, debugFlag, paths, launchMode, noProbe, hubPort, proxyPort, proxyHost)
 	}
 
-	// Best-effort cleanup of any leftover .old executable from a prior Windows self-upgrade.
-	updater.CleanupOldBinary()
-
 	root := &cobra.Command{
 		Use:           "agy-hub",
 		Short:         "Zero-leak transparent reverse proxy, session syncer & SSH tunnel daemon for Antigravity Hub",
 		SilenceUsage:  true,
 		SilenceErrors: true,
+		PersistentPreRun: func(cmd *cobra.Command, args []string) {
+			switch cmd.Name() {
+			case "start", "run", "restart", "upgrade":
+				// Best-effort cleanup of any leftover .old executable from a prior Windows self-upgrade.
+				updater.CleanupOldBinary()
+			}
+		},
 	}
 
 	pf := root.PersistentFlags()
@@ -240,7 +244,7 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 			if len(errs) > 0 {
 				var msgs []string
 				for _, e := range errs {
-					msgs = append(msgs, e.Error())
+					msgs = append(msgs, config.RedactSecrets(e.Error()))
 				}
 				combined := errors.New(strings.Join(msgs, "; "))
 				if hasCfgErr {
@@ -325,7 +329,7 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 					if st.LastStatus != nil {
 						statusStr = fmt.Sprintf("%d", *st.LastStatus)
 					}
-					fmt.Printf("probe attempt=%d streak=%d/%d status=%s err=%s\n", st.Attempts, st.Streak, st.Required, statusStr, st.LastError)
+					fmt.Printf("probe attempt=%d streak=%d/%d status=%s err=%s\n", st.Attempts, st.Streak, st.Required, statusStr, config.RedactSecrets(st.LastError))
 				}
 			})
 			if ctx.Err() != nil {
@@ -594,7 +598,7 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 				"recent_err_logs":   recentErrLogs,
 			}
 			if configErrStr != "" {
-				info["config_error"] = configErrStr
+				info["config_error"] = config.RedactSecrets(configErrStr)
 			}
 			if statusJSON {
 				b, _ := json.MarshalIndent(info, "", "  ")
@@ -602,7 +606,7 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 				return nil
 			}
 			if configErrStr != "" {
-				fmt.Printf("Config Warn: %s\n", configErrStr)
+				fmt.Printf("Config Warn: %s\n", config.RedactSecrets(configErrStr))
 			}
 			stateLabel := "stopped"
 			if running {
@@ -657,16 +661,17 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 				if paths.SSHKeyExplicit {
 					keyOrigin = "explicit"
 				}
+				safeCfg := cfg.RedactedClone()
 				if st != nil && running {
 					errSuffix := ""
 					if st.SSHLastError != "" {
 						errSuffix = fmt.Sprintf(", last_error=%q", config.RedactSecrets(st.SSHLastError))
 					}
 					fmt.Printf("Tunnel:    gossh %s@%s:%d -> remote:%d (state=%s, reconnects=%d%s)\n",
-						cfg.SSH.User, cfg.SSH.Host, cfg.SSH.Port, cfg.SSH.RemotePort, st.SSHState, st.SSHReconnects, errSuffix)
+						safeCfg.SSH.User, safeCfg.SSH.Host, safeCfg.SSH.Port, safeCfg.SSH.RemotePort, st.SSHState, st.SSHReconnects, errSuffix)
 				} else {
 					fmt.Printf("Tunnel:    gossh %s@%s:%d -> remote:%d (state=stopped, reconnects=0)\n",
-						cfg.SSH.User, cfg.SSH.Host, cfg.SSH.Port, cfg.SSH.RemotePort)
+						safeCfg.SSH.User, safeCfg.SSH.Host, safeCfg.SSH.Port, safeCfg.SSH.RemotePort)
 				}
 				fmt.Printf("SSH Key:   %s (%s, ready=%v)\n", paths.SSHKeyPath, keyOrigin, keyReady)
 			}

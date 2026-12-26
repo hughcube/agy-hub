@@ -69,15 +69,6 @@ func readRegularPrivateKeyNoFollow(keyPath string) ([]byte, error) {
 	return data, nil
 }
 
-func currentWindowsSID() string {
-	tok := windows.GetCurrentProcessToken()
-	u, err := tok.GetTokenUser()
-	if err != nil || u == nil || u.User.Sid == nil {
-		return ""
-	}
-	return u.User.Sid.String()
-}
-
 func lockKeyACLUnix(_ string) error { return nil }
 
 func lockKeyACLNative(keyPath string) error {
@@ -155,6 +146,7 @@ func lockKeyACLWindows(keyPath string, _ bool) error {
 	psScript := `$ErrorActionPreference = 'Stop';` +
 		`$p = [System.Environment]::GetEnvironmentVariable('AGY_LOCK_PATH');` +
 		`$item = Get-Item -LiteralPath $p -Force;` +
+		`if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 -or $item.PSIsContainer) { throw 'refusing to set DACL on reparse point or directory' };` +
 		`$acl = $item.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access);` +
 		`$acl.SetAccessRuleProtection($true, $false);` +
 		`foreach ($r in @($acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))) { [void]$acl.RemoveAccessRuleSpecific($r) };` +

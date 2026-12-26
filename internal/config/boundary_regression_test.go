@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -52,5 +53,31 @@ func TestIsSensitiveEnvKeyAllowsPWD(t *testing.T) {
 	}
 	if !IsSensitiveEnvKey("DB_PWD") || !IsSensitiveEnvKey("API_TOKEN") {
 		t.Fatalf("DB_PWD and API_TOKEN must remain classified as sensitive secrets")
+	}
+}
+
+func TestRedactSecretsQueryPreservesFragment(t *testing.T) {
+	in := "https://example.com/cb?token=secret123#section-1"
+	got := RedactSecrets(in)
+	want := "https://example.com/cb?token=[REDACTED]#section-1"
+	if got != want {
+		t.Fatalf("RedactSecrets(%q) = %q, want %q", in, got, want)
+	}
+}
+
+func TestValidateRedactsSSHCredentials(t *testing.T) {
+	cfg := Default()
+	cfg.SSH.Host = "ssh_user:ssh_secret_pw_999@bad host"
+	cfg.SSH.User = "alice:user_secret_pw_888@host"
+	err := cfg.Validate(nil)
+	if err == nil {
+		t.Fatal("expected validation error for invalid ssh.host/ssh.user")
+	}
+	if strings.Contains(err.Error(), "ssh_secret_pw_999") || strings.Contains(err.Error(), "user_secret_pw_888") {
+		t.Fatalf("expected ssh validation error to redact credentials, got: %v", err)
+	}
+	rc := cfg.RedactedClone()
+	if strings.Contains(rc.SSH.Host, "ssh_secret_pw_999") || strings.Contains(rc.SSH.User, "user_secret_pw_888") {
+		t.Fatalf("expected RedactedClone to redact ssh credentials, got host=%q user=%q", rc.SSH.Host, rc.SSH.User)
 	}
 }

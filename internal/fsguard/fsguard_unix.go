@@ -3,6 +3,7 @@
 package fsguard
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -16,7 +17,7 @@ func isDarwinSystemRootLink(path string) bool {
 		return false
 	}
 	clean := filepath.Clean(path)
-	if clean != "/tmp" && clean != "/var" {
+	if clean != "/tmp" && clean != "/var" && clean != "/etc" {
 		return false
 	}
 	resolved, err := filepath.EvalSymlinks(clean)
@@ -40,7 +41,14 @@ func isUnsafeLink(path string, rejectHardlink bool) bool {
 			return false
 		}
 		if !isDarwinSystemRootLink(cur) {
-			if fi, err := os.Lstat(cur); err == nil {
+			fi, err := os.Lstat(cur)
+			if err != nil {
+				// Fail closed on unexpected stat errors (e.g. EACCES) to match Windows semantics;
+				// only missing paths (ENOENT/ENOTDIR) may be skipped while traversing ancestors.
+				if !os.IsNotExist(err) && !errors.Is(err, syscall.ENOTDIR) {
+					return true
+				}
+			} else {
 				if fi.Mode()&os.ModeSymlink != 0 {
 					return true
 				}

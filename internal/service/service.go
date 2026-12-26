@@ -20,6 +20,7 @@ import (
 	"gopkg.in/natefinch/lumberjack.v2"
 
 	"github.com/hughcube/agy-hub/internal/config"
+	"github.com/hughcube/agy-hub/internal/fsguard"
 	"github.com/hughcube/agy-hub/internal/probe"
 	"github.com/hughcube/agy-hub/internal/procutil"
 )
@@ -158,18 +159,6 @@ var (
 	checkPIDAlive     = procutil.IsPIDAlive
 	readPIDCreateTime = procutil.GetPIDCreateTime
 )
-
-func isDarwinSystemRootLink(path string) bool {
-	if runtime.GOOS != "darwin" {
-		return false
-	}
-	clean := filepath.Clean(path)
-	if clean != "/tmp" && clean != "/var" {
-		return false
-	}
-	resolved, err := filepath.EvalSymlinks(clean)
-	return err == nil && resolved == "/private"+clean
-}
 
 // IsUnsafeLink reports whether path is a symlink or (on Windows) an NTFS junction/reparse point.
 func IsUnsafeLink(path string) bool {
@@ -353,49 +342,7 @@ func ReadState(paths *config.ResolvedPaths) *DaemonState {
 }
 
 func atomicWrite(path string, data []byte, mode os.FileMode) error {
-	dir := filepath.Dir(path)
-	if isSymlink(dir) {
-		return fmt.Errorf("refusing to write under symlink directory: %s", dir)
-	}
-	if isSymlink(path) {
-		return fmt.Errorf("refusing to write symlink file: %s", path)
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if runtime.GOOS != "windows" {
-		_ = os.Chmod(tmpName, mode)
-	}
-	maxAttempts := 1
-	if runtime.GOOS == "windows" {
-		// Retry transient sharing violations from concurrent state/log readers on Windows.
-		maxAttempts = 6
-	}
-	var renameErr error
-	for attempt := 0; attempt < maxAttempts; attempt++ {
-		if renameErr = os.Rename(tmpName, path); renameErr == nil {
-			return nil
-		}
-		if attempt+1 < maxAttempts {
-			time.Sleep(40 * time.Millisecond)
-		}
-	}
-	_ = os.Remove(tmpName)
-	return renameErr
+	return fsguard.AtomicWriteFile(path, data, mode)
 }
 
 // IsInsideDaemonTree detects if the current CLI command is executing inside the managed daemon or `agy --hub` subtree.

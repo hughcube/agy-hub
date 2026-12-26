@@ -289,53 +289,17 @@ func generateED25519Pair(keyPath, pubPath string) (string, error) {
 }
 
 func writePrivateBytes(path string, data []byte) error {
-	if isUnsafeLink(path, false) {
-		return fmt.Errorf("refusing to write symlink/reparse private key: %s", path)
+	if isUnsafeLink(path, true) {
+		return fmt.Errorf("refusing to write symlink/reparse/hardlinked private key: %s", path)
 	}
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".tunnel.key.*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-	}
-
-	// Harden permissions on the open handle BEFORE writing private key bytes (eliminating close/reopen TOCTOU).
-	if runtime.GOOS != "windows" {
-		if err := tmp.Chmod(0o600); err != nil {
-			cleanup()
-			return err
-		}
-		if _, err := tmp.Write(data); err != nil {
-			cleanup()
-			return err
-		}
-		if err := tmp.Close(); err != nil {
-			_ = os.Remove(tmpName)
-			return err
-		}
-	} else {
-		if err := LockKeyACL(tmpName, true); err != nil {
-			cleanup()
-			return err
-		}
-		if _, err := tmp.Write(data); err != nil {
-			cleanup()
-			return err
-		}
-		if err := tmp.Close(); err != nil {
-			_ = os.Remove(tmpName)
-			return err
+	var prepFn func(string) error
+	if runtime.GOOS == "windows" {
+		// Harden Windows DACL on the temp file before writing private key bytes.
+		prepFn = func(tmpPath string) error {
+			return LockKeyACL(tmpPath, true)
 		}
 	}
-	if err := os.Rename(tmpName, path); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	return nil
+	return fsguard.AtomicWriteFileWithPrep(path, data, 0o600, prepFn)
 }
 
 func atomicWriteFile(path string, data []byte, mode os.FileMode) error {

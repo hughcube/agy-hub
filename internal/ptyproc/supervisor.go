@@ -228,7 +228,6 @@ type Supervisor struct {
 	pid                  int
 	pidCreateTime        string
 	proc                 *PTYProcess
-	activeBootstrap      string
 	activeRunCancel      context.CancelFunc
 	state                string
 	restarts             int
@@ -512,9 +511,6 @@ func (s *Supervisor) runOnce(ctx context.Context, exe string, env []string) (int
 				if m := bannerRe.FindStringSubmatch(line); len(m) == 2 {
 					tok := m[1]
 					if s.auth.SetBootstrap(tok) {
-						s.mu.Lock()
-						s.activeBootstrap = tok
-						s.mu.Unlock()
 						slog.Info("captured authoritative hub bootstrapToken from PTY banner")
 						s.exchangeAsync(tok, runCtx)
 						if s.onStateChange != nil {
@@ -623,7 +619,6 @@ loop:
 	s.proc = nil
 	s.pid = 0
 	s.pidCreateTime = ""
-	s.activeBootstrap = ""
 	s.activeRunCancel = nil
 	s.mu.Unlock()
 

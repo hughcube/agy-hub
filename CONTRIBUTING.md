@@ -4,7 +4,7 @@ Thank you for your interest in contributing to `agy-hub`!
 
 ## Development Prerequisites
 
-- Go 1.24+ (`CGO_ENABLED=0` pure-Go builds)
+- Go 1.26+ (`CGO_ENABLED=0` pure-Go builds)
 - Node.js 20+ (optional, for checking embedded `internal/assets/privacy_guard.js`)
 
 ## Local Verification
