@@ -2472,3 +2472,74 @@ func TestProxyAuditRegressions405AllowHealthProbeAndStaticCap(t *testing.T) {
 		t.Fatalf("expected 413 handler to drain <=64KB body to prevent TCP RST, remaining=%d", bigBody.Len())
 	}
 }
+
+func TestStaticCacheKeyIncludesHubVersionAndStripsSetCookie(t *testing.T) {
+	var ver atomic.Value
+	ver.Store("2.43.0")
+	var cssHits atomic.Int32
+
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Set-Cookie", "internal_sid=secret; Path=/")
+		if r.URL.Path == "/jetbox.css" {
+			n := cssHits.Add(1)
+			w.Header().Set("Content-Type", "text/css; charset=utf-8")
+			fmt.Fprintf(w, "body { content: 'hit-%d-ver-%s'; }", n, ver.Load().(string))
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer up.Close()
+
+	u, _ := url.Parse(up.URL)
+	_, portStr, _ := net.SplitHostPort(u.Host)
+	hubPort, _ := strconv.Atoi(portStr)
+
+	cfg := config.Default()
+	cfg.HubHost = "127.0.0.1"
+	cfg.HubPort = hubPort
+	cfg.ProxyHost = "127.0.0.1"
+	cfg.ProxyPort = 4401
+	paths := config.ResolvePaths(cfg, t.TempDir(), filepath.Join(t.TempDir(), "config.json"), config.Overrides{})
+	auth := NewAuthStore("127.0.0.1", hubPort)
+	srv := NewServer(cfg, paths, auth, Hooks{
+		HubVersionProvider: func() string { return ver.Load().(string) },
+	})
+	defer srv.Stop(context.Background())
+
+	doReq := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4401"+path, nil)
+		req.Host = "127.0.0.1:4401"
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. First fetch under v2.43.0 populates staticCache and must strip Set-Cookie.
+	r1 := doReq("/jetbox.css?v=same")
+	if r1.Code != 200 || !strings.Contains(r1.Body.String(), "2.43.0") {
+		t.Fatalf("unexpected r1: code=%d body=%q", r1.Code, r1.Body.String())
+	}
+	if r1.Header().Get("Set-Cookie") != "" {
+		t.Fatalf("expected Set-Cookie to be stripped on cached static response, got %q", r1.Header().Get("Set-Cookie"))
+	}
+
+	// 2. Second fetch under same hub version must hit staticCache.
+	r2 := doReq("/jetbox.css?v=same")
+	if r2.Code != 200 || cssHits.Load() != 1 {
+		t.Fatalf("expected cache hit under same version, code=%d hits=%d", r2.Code, cssHits.Load())
+	}
+
+	// 3. After Hub upgrade to v2.44.0, same ?v= must miss old staticCache entry and fetch new version.
+	ver.Store("2.44.0")
+	r3 := doReq("/jetbox.css?v=same")
+	if r3.Code != 200 || cssHits.Load() != 2 || !strings.Contains(r3.Body.String(), "2.44.0") {
+		t.Fatalf("expected hub version switch to bust staticCache, code=%d hits=%d body=%q", r3.Code, cssHits.Load(), r3.Body.String())
+	}
+
+	// 4. General passthrough response must also strip Set-Cookie.
+	r4 := doReq("/plain")
+	if r4.Code != 200 || r4.Header().Get("Set-Cookie") != "" {
+		t.Fatalf("expected Set-Cookie stripped on passthrough, code=%d set-cookie=%q", r4.Code, r4.Header().Get("Set-Cookie"))
+	}
+}

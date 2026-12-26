@@ -640,13 +640,18 @@ func EnvSliceToMap(env []string) map[string]string {
 	return m
 }
 
+// KnownHostsTarget returns the normalized host[:port] token used in OpenSSH known_hosts.
+func (s *SSHConfig) KnownHostsTarget() string {
+	cleanHost := strings.Trim(strings.TrimSpace(s.Host), "[]")
+	if s.Port != 22 {
+		return fmt.Sprintf("[%s]:%d", cleanHost, s.Port)
+	}
+	return cleanHost
+}
+
 // KnownHostsEntry formats the single-line OpenSSH known_hosts entry.
 func (s *SSHConfig) KnownHostsEntry() string {
-	target := s.Host
-	if s.Port != 22 {
-		target = fmt.Sprintf("[%s]:%d", s.Host, s.Port)
-	}
-	return fmt.Sprintf("%s %s", target, strings.TrimSpace(s.HostKey))
+	return fmt.Sprintf("%s %s", s.KnownHostsTarget(), strings.TrimSpace(s.HostKey))
 }
 
 type lenientEnvMap map[string]*string
@@ -663,8 +668,28 @@ func (m *lenientEnvMap) UnmarshalJSON(data []byte) error {
 	if err := dec.Decode(&raw); err != nil {
 		return fmt.Errorf("hub.env must be a JSON object: %w", err)
 	}
-	out := make(map[string]*string, len(raw))
+	// Merge onto existing defaults so setting a single custom hub.env key
+	// does not silently wipe default safety entries (e.g. AI_HOOK_NO_GUI=1).
+	// Users can still remove any default key explicitly via null.
+	out := make(map[string]*string, len(*m)+len(raw))
+	for k, v := range *m {
+		if v == nil {
+			out[k] = nil
+		} else {
+			cp := *v
+			out[k] = &cp
+		}
+	}
 	for k, v := range raw {
+		// On Windows, environment variable names are case-insensitive; remove any case-variant
+		// default key before writing k so BuildEnv does not hit non-deterministic map iteration.
+		if runtime.GOOS == "windows" {
+			for existingKey := range out {
+				if existingKey != k && strings.EqualFold(existingKey, k) {
+					delete(out, existingKey)
+				}
+			}
+		}
 		switch val := v.(type) {
 		case nil:
 			out[k] = nil

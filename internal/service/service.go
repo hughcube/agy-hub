@@ -418,6 +418,33 @@ type StartResult struct {
 
 // StartDaemon launches a detached background `agy-hub run --daemon` process and optionally waits until Hub is ready.
 func StartDaemon(cfg *config.Config, paths *config.ResolvedPaths, runArgs []string, waitReady bool, onProgress ProgressCallback) *StartResult {
+	return startDaemonInternal(cfg, paths, runArgs, waitReady, onProgress, false, nil)
+}
+
+// StartDaemonForHandoff launches a replacement daemon during in-tree self-handoff without
+// deleting a concurrent stop.flag or a newly queued restart.flag.
+func StartDaemonForHandoff(cfg *config.Config, paths *config.ResolvedPaths, runArgs []string, consumedRestartBytes []byte) *StartResult {
+	return startDaemonInternal(cfg, paths, runArgs, false, nil, true, consumedRestartBytes)
+}
+
+func resolveSelfExecutable() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	// On Linux, replacing the active binary in-place (e.g., via `agy-hub upgrade`) causes
+	// /proc/self/exe to report "<path> (deleted)". Strip that suffix so self-handoff execs
+	// the newly installed binary at the original path.
+	if runtime.GOOS == "linux" && strings.HasSuffix(exe, " (deleted)") {
+		candidate := strings.TrimSuffix(exe, " (deleted)")
+		if st, serr := os.Stat(candidate); serr == nil && !st.IsDir() {
+			return candidate, nil
+		}
+	}
+	return exe, nil
+}
+
+func startDaemonInternal(cfg *config.Config, paths *config.ResolvedPaths, runArgs []string, waitReady bool, onProgress ProgressCallback, handoff bool, consumedRestartBytes []byte) *StartResult {
 	t0 := time.Now()
 	emit := func(stage string, data map[string]any) {
 		if onProgress != nil {
@@ -469,10 +496,21 @@ func StartDaemon(cfg *config.Config, paths *config.ResolvedPaths, runArgs []stri
 
 	emit("config_validated", map[string]any{"mode": cfg.LaunchMode, "config": paths.ConfigFile})
 
-	removeIfNotSymlink(paths.StopFlag)
-	removeIfNotSymlink(paths.RestartFlag)
+	if handoff {
+		if st, err := os.Lstat(paths.StopFlag); err == nil && !isUnsafeLink(paths.StopFlag) && st.Mode().IsRegular() {
+			return &StartResult{OK: true, Elapsed: time.Since(t0).Seconds()}
+		}
+		if len(consumedRestartBytes) > 0 && !isUnsafeLink(paths.RestartFlag) {
+			if cur, err := os.ReadFile(paths.RestartFlag); err == nil && string(cur) == string(consumedRestartBytes) {
+				removeIfNotSymlink(paths.RestartFlag)
+			}
+		}
+	} else {
+		removeIfNotSymlink(paths.StopFlag)
+		removeIfNotSymlink(paths.RestartFlag)
+	}
 
-	exe, err := os.Executable()
+	exe, err := resolveSelfExecutable()
 	if err != nil {
 		return &StartResult{OK: false, Error: fmt.Sprintf("resolve executable: %v", err), Elapsed: time.Since(t0).Seconds()}
 	}

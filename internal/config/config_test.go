@@ -873,3 +873,59 @@ func TestConfigPercentPathCLITunnelOverrideAndBuildEnv(t *testing.T) {
 		t.Fatalf("RedactedClone leaked secret in extra_args: %v", red.Hub.ExtraArgs)
 	}
 }
+
+func TestHubEnvMergesDefaultsAndKnownHostsStripsIPv6Brackets(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "env_merge.json")
+	if err := os.WriteFile(cfgPath, []byte(`{
+		"hub": {
+			"env": {
+				"CUSTOM_KEY": "abc"
+			}
+		}
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err := Load(Overrides{HomeDir: tmp, ConfigFile: cfgPath}, true)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if v := cfg.Hub.Env["CUSTOM_KEY"]; v == nil || *v != "abc" {
+		t.Fatalf("expected CUSTOM_KEY=abc, got %v", v)
+	}
+	if v := cfg.Hub.Env["AI_HOOK_NO_GUI"]; v == nil || *v != "1" {
+		t.Fatalf("expected default AI_HOOK_NO_GUI=1 to be preserved on partial hub.env, got %v", v)
+	}
+	if v, ok := cfg.Hub.Env["AGY_DANGEROUSLY_SKIP_PERMISSIONS"]; !ok || v != nil {
+		t.Fatalf("expected default AGY_DANGEROUSLY_SKIP_PERMISSIONS=nil to be preserved, got %v (present=%v)", v, ok)
+	}
+
+	// On Windows, case-variant overrides (e.g. "ai_hook_no_gui": "0") must replace the uppercase default deterministically.
+	if runtime.GOOS == "windows" {
+		ciPath := filepath.Join(tmp, "env_case.json")
+		if err := os.WriteFile(ciPath, []byte(`{"hub":{"env":{"ai_hook_no_gui":"0"}}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfgCI, _, err := Load(Overrides{HomeDir: tmp, ConfigFile: ciPath}, true)
+		if err != nil {
+			t.Fatalf("Load failed: %v", err)
+		}
+		if _, dup := cfgCI.Hub.Env["AI_HOOK_NO_GUI"]; dup {
+			t.Fatalf("expected uppercase AI_HOOK_NO_GUI default to be replaced by lowercase override on Windows, env=%v", cfgCI.Hub.Env)
+		}
+		envMap := EnvSliceToMap(cfgCI.Hub.BuildEnv([]string{}))
+		if envMap["ai_hook_no_gui"] != "0" {
+			t.Fatalf("expected deterministic ai_hook_no_gui=0, got %v", envMap)
+		}
+	}
+
+	sshCfg := SSHConfig{
+		Host:    "[2001:db8::1]",
+		Port:    2222,
+		HostKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITEST",
+	}
+	want := "[2001:db8::1]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITEST"
+	if got := sshCfg.KnownHostsEntry(); got != want {
+		t.Fatalf("KnownHostsEntry() = %q, want %q", got, want)
+	}
+}

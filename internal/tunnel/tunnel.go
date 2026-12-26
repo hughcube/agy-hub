@@ -161,7 +161,10 @@ func knownHostsAlgorithms(knownHostsPath, dialHost string, port int) []string {
 	}
 	bracketed := fmt.Sprintf("[%s]:%d", cleanHost, port)
 	normalized := knownhosts.Normalize(net.JoinHostPort(cleanHost, strconv.Itoa(port)))
-	candidates := []string{cleanHost, bracketed, normalized}
+	candidates := []string{bracketed, normalized}
+	if port == 22 {
+		candidates = append(candidates, cleanHost)
+	}
 
 	seen := make(map[string]bool)
 	var algos []string

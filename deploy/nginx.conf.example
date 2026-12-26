@@ -3,7 +3,7 @@
 
 map $http_upgrade $connection_upgrade {
     default upgrade;
-    ''      close;
+    ''      "";
 }
 
 proxy_cache_path /var/cache/nginx/agy_static levels=1:2 keys_zone=agy_static:32m max_size=512m inactive=30d use_temp_path=off;
@@ -16,6 +16,8 @@ upstream agy_hub_tunnel {
 server {
     listen 443 ssl;
     http2 on;
+    # Make sure `public_url` in ~/.config/agy/hub/config.json matches this host (e.g. "https://agy.example.com/"),
+    # otherwise agy-hub's DNS-rebinding Host allowlist will reject requests with 403.
     server_name agy.example.com;
 
     ssl_certificate     /etc/nginx/ssl/agy.example.com.pem;

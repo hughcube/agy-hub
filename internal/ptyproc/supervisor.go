@@ -29,9 +29,10 @@ const (
 )
 
 var (
-	ansiCSIRe       = regexp.MustCompile(`\x1b\[[0-9;:?><= ]*[a-zA-Z~@]`)
-	ansiOSCRe       = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
-	serverVersionRe = regexp.MustCompile(`Server\s+version:\s*([0-9A-Za-z._-]+)`)
+	ansiCursorRightRe = regexp.MustCompile(`\x1b\[\d*C`)
+	ansiCSIRe         = regexp.MustCompile(`\x1b\[[0-9;:?><= ]*[a-zA-Z~@]`)
+	ansiOSCRe         = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
+	serverVersionRe   = regexp.MustCompile(`Server\s+version:\s*([0-9A-Za-z._-]+)`)
 )
 
 // AuthExchanger is the minimal interface needed from proxy.AuthStore.
@@ -45,7 +46,11 @@ type AuthExchanger interface {
 }
 
 func StripANSI(s string) string {
-	return ansiCSIRe.ReplaceAllString(ansiOSCRe.ReplaceAllString(s, ""), "")
+	// Windows ConPTY often optimizes spaces into CSI cursor-forward sequences (\x1b[nC).
+	// Preserve a single space so adjacent banner words (e.g. "Server version:") do not fuse.
+	s = ansiOSCRe.ReplaceAllString(s, "")
+	s = ansiCursorRightRe.ReplaceAllString(s, " ")
+	return ansiCSIRe.ReplaceAllString(s, "")
 }
 
 // ResolveAgyExecutable finds the native `agy` binary across Windows/macOS/Linux.
@@ -406,7 +411,7 @@ func (s *Supervisor) buildBannerTokenRe() *regexp.Regexp {
 			hostAlts = append(hostAlts, regexp.QuoteMeta("["+hh+"]"))
 		}
 	}
-	pat := fmt.Sprintf(`(?i)(?:Open in your browser:|https?://(?:%s):%d/)\S*?#t=([a-zA-Z0-9_.\-=]{7,}[a-zA-Z0-9_\-=])`,
+	pat := fmt.Sprintf(`(?i)(?:Open in your browser:\s*|https?://(?:%s):%d/)\S*?#t=([a-zA-Z0-9_.\-=]{7,}[a-zA-Z0-9_\-=])`,
 		strings.Join(hostAlts, "|"), s.cfg.HubPort)
 	return regexp.MustCompile(pat)
 }
@@ -555,7 +560,7 @@ loop:
 		s.state = "restarting"
 	}
 	grace := 2500 * time.Millisecond
-	if s.restartRequested {
+	if s.restartRequested && ctx.Err() == nil {
 		grace = SoftRestartGrace
 	}
 	s.mu.Unlock()

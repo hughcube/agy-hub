@@ -715,3 +715,41 @@ func TestActivityConnTracksInboundReadActivity(t *testing.T) {
 		t.Fatalf("expected lastReadAge to reset on Read, got %v", age)
 	}
 }
+
+func TestKnownHostsAlgorithmsNon22ExcludesBareHost(t *testing.T) {
+	tmp := t.TempDir()
+	khPath := filepath.Join(tmp, "known_hosts")
+
+	_, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edPub, err := ssh.NewPublicKey(edPriv.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecdsaPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecdsaPub, err := ssh.NewPublicKey(&ecdsaPriv.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	content := fmt.Sprintf("tunnel.example.com %s[tunnel.example.com]:2222 %s",
+		string(ssh.MarshalAuthorizedKey(ecdsaPub)),
+		string(ssh.MarshalAuthorizedKey(edPub)),
+	)
+	if err := os.WriteFile(khPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	algos := knownHostsAlgorithms(khPath, "tunnel.example.com", 2222)
+	if !slices.Contains(algos, ssh.KeyAlgoED25519) {
+		t.Fatalf("expected ed25519 for port 2222, got %v", algos)
+	}
+	if slices.Contains(algos, ssh.KeyAlgoECDSA256) {
+		t.Fatalf("port 2222 must not inherit bare port-22 host algorithm, got %v", algos)
+	}
+}

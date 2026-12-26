@@ -1,6 +1,7 @@
 package keys
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/pem"
@@ -115,14 +116,83 @@ func EnsureKnownHosts(cfg *config.Config, paths *config.ResolvedPaths) (string, 
 	if isUnsafeLink(kh, false) {
 		return "", fmt.Errorf("refusing to overwrite symlink/reparse known_hosts: %s", kh)
 	}
-	expected := cfg.SSH.KnownHostsEntry() + "\n"
-	if cur, err := os.ReadFile(kh); err == nil && string(cur) == expected {
+	expected := cfg.SSH.KnownHostsEntry()
+	expectedLine := expected + "\n"
+	curBytes, readErr := os.ReadFile(kh)
+	if readErr == nil && string(curBytes) == expectedLine {
 		return kh, nil
 	}
-	if err := atomicWriteFile(kh, []byte(expected), 0o644); err != nil {
+	if paths.SSHKnownHostsExplicit && readErr == nil && len(bytes.TrimSpace(curBytes)) > 0 {
+		merged := mergeKnownHostsEntry(string(curBytes), cfg.SSH.KnownHostsTarget(), expected)
+		if merged == string(curBytes) {
+			return kh, nil
+		}
+		if err := atomicWriteFile(kh, []byte(merged), 0o644); err != nil {
+			return "", err
+		}
+		return kh, nil
+	}
+	if err := atomicWriteFile(kh, []byte(expectedLine), 0o644); err != nil {
 		return "", err
 	}
 	return kh, nil
+}
+
+// mergeKnownHostsEntry updates or appends the entry for targetHost in an explicit known_hosts file
+// without clobbering unrelated host entries (including comma-separated multi-host lines).
+func mergeKnownHostsEntry(existing, targetHost, expectedLine string) string {
+	lines := strings.Split(strings.ReplaceAll(existing, "\r\n", "\n"), "\n")
+	// Drop trailing empty element produced by final newline.
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	inserted := false
+	out := make([]string, 0, len(lines)+1)
+	for _, ln := range lines {
+		trimmed := strings.TrimSpace(ln)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			out = append(out, ln)
+			continue
+		}
+		fields := strings.Fields(trimmed)
+		if len(fields) < 3 {
+			out = append(out, ln)
+			continue
+		}
+		// Marker lines (e.g. @cert-authority / @revoked) carry hosts in fields[1]; leave them untouched.
+		if strings.HasPrefix(fields[0], "@") {
+			out = append(out, ln)
+			continue
+		}
+		hostTokens := strings.Split(fields[0], ",")
+		kept := make([]string, 0, len(hostTokens))
+		matched := false
+		for _, tok := range hostTokens {
+			if strings.EqualFold(strings.TrimSpace(tok), targetHost) {
+				matched = true
+				continue
+			}
+			if tok != "" {
+				kept = append(kept, tok)
+			}
+		}
+		if !matched {
+			out = append(out, ln)
+			continue
+		}
+		// Keep unrelated hosts from a comma-separated line intact, stripping only targetHost.
+		if len(kept) > 0 {
+			out = append(out, strings.Join(kept, ",")+" "+strings.Join(fields[1:], " "))
+		}
+		if !inserted {
+			out = append(out, expectedLine)
+			inserted = true
+		}
+	}
+	if !inserted {
+		out = append(out, expectedLine)
+	}
+	return strings.Join(out, "\n") + "\n"
 }
 
 func generateED25519Pair(keyPath, pubPath string) (string, error) {
@@ -224,7 +294,7 @@ func atomicWriteFile(path string, data []byte, mode os.FileMode) error {
 
 func fileExists(p string) bool {
 	info, err := os.Lstat(p)
-	return err == nil && !info.IsDir()
+	return err == nil && info.Mode().IsRegular()
 }
 
 // CheckPrivateKeySafe verifies that keyPath exists, is a regular file, and is not a symlink/reparse-point/hardlink.

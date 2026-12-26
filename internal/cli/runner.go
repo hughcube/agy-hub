@@ -410,7 +410,7 @@ waitLoop:
 			if st, err := os.Lstat(paths.StopFlag); err == nil && !service.IsUnsafeLink(paths.StopFlag) && st.Mode().IsRegular() {
 				return 0
 			}
-			res := service.StartDaemon(cfg, paths, handoffArgs, false, nil)
+			res := service.StartDaemonForHandoff(cfg, paths, handoffArgs, restartFlagBytes)
 			if res.OK {
 				return 0
 			}

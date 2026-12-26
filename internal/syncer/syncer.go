@@ -33,8 +33,8 @@ const (
 	maxLoadPerCycle          = 20
 	maxAttemptedEntries      = 500
 	maxKnownLoaded           = 2000
-	maxConvStepCache         = 500
-	maxSessionConvBaseline   = 500
+	maxConvStepCache         = 2000
+	maxSessionConvBaseline   = 2000
 	maxStaleCIDsSnapshot     = 100
 	triggerDebounce          = 500 * time.Millisecond
 	homeRecentWindowSecs     = 24 * 3600.0
@@ -261,7 +261,7 @@ func sqliteURIWithTimeout(path string, immutable bool, busyTimeoutMs int) string
 		busyTimeoutMs = 1000
 	}
 	u := url.URL{Scheme: "file", Path: slashed}
-	q := fmt.Sprintf("mode=ro&_pragma=busy_timeout(%d)", busyTimeoutMs)
+	q := fmt.Sprintf("mode=ro&_pragma=query_only(ON)&_pragma=busy_timeout(%d)", busyTimeoutMs)
 	if immutable {
 		q += "&immutable=1"
 	}
@@ -1028,10 +1028,13 @@ func (s *Supervisor) rpcPostDiscard(ctx context.Context, method string, payload 
 	return resp.StatusCode, nil
 }
 
-func (s *Supervisor) queryCandidates() ([]candidateRow, bool, error) {
-	s.lastQueryImmutable = false
-	s.lastDBSteps = map[string]dbStepInfo{}
+func (s *Supervisor) queryCandidates(parentCtx context.Context) ([]candidateRow, bool, error) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 	if st, err := os.Stat(s.dbPath); err != nil || st.IsDir() {
+		s.lastQueryImmutable = false
+		s.lastDBSteps = map[string]dbStepInfo{}
 		return nil, false, nil
 	}
 
@@ -1056,7 +1059,7 @@ func (s *Supervisor) queryCandidates() ([]candidateRow, bool, error) {
 		}
 		defer db.Close()
 		db.SetMaxOpenConns(1)
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		ctx, cancel := context.WithTimeout(parentCtx, 3*time.Second)
 		defer cancel()
 
 		hasSteps := true
@@ -1095,18 +1098,20 @@ func (s *Supervisor) queryCandidates() ([]candidateRow, bool, error) {
 		return out, rows.Err()
 	}
 
+	usedImmutable := false
 	rawRows, err := fetch(false)
 	if err != nil {
 		low := strings.ToLower(err.Error())
-		if strings.Contains(low, "locked") || strings.Contains(low, "busy") || errors.Is(err, context.DeadlineExceeded) {
+		if strings.Contains(low, "locked") || strings.Contains(low, "busy") || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			return nil, false, err
 		}
-		s.lastQueryImmutable = true
+		usedImmutable = true
 		rawRows, err = fetch(true)
 		if err != nil {
 			return nil, false, err
 		}
 	}
+	s.lastQueryImmutable = usedImmutable
 
 	var cutoff time.Time
 	hasCutoff := s.cfg.Sync.LookbackDays > 0
@@ -1151,11 +1156,13 @@ func (s *Supervisor) queryCandidates() ([]candidateRow, bool, error) {
 		list = list[:200]
 	}
 
+	newDBSteps := make(map[string]dbStepInfo, len(list))
 	cands := make([]candidateRow, 0, len(list))
 	for _, x := range list {
-		s.lastDBSteps[x.cid] = dbStepInfo{steps: x.steps, sortTS: x.sortTS}
+		newDBSteps[x.cid] = dbStepInfo{steps: x.steps, sortTS: x.sortTS}
 		cands = append(cands, candidateRow{cid: x.cid, pid: x.pid, rawTS: x.rawTS})
 	}
+	s.lastDBSteps = newDBSteps
 	s.publishTrackedCIDsSnapshot()
 	return cands, hasPendingEmpty, nil
 }
@@ -1287,7 +1294,7 @@ func (s *Supervisor) syncOnceLocked(ctx context.Context, force bool) int {
 		return 0
 	}
 
-	candidates, hasPendingEmpty, err := s.queryCandidates()
+	candidates, hasPendingEmpty, err := s.queryCandidates(ctx)
 	if err != nil {
 		slog.Debug("read-only summary db query failed", "error", err)
 		s.setError("sqlite: " + err.Error())
@@ -1468,7 +1475,7 @@ func (s *Supervisor) RefreshAndInspect(ctx context.Context) map[string]any {
 	usedImmutable := false
 	dbQueryFailed := false
 	s.syncMu.Lock()
-	_, _, err := s.queryCandidates()
+	_, _, err := s.queryCandidates(ctx)
 	if err != nil {
 		dbQueryFailed = true
 	} else {
