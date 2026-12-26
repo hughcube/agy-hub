@@ -39,7 +39,11 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 	}
 
 	if err := os.MkdirAll(paths.RunDir, 0o700); err != nil {
-		fmt.Fprintf(os.Stderr, "failed to create run_dir %s: %v\n", paths.RunDir, err)
+		msg := fmt.Sprintf("failed to create run_dir %s: %v", paths.RunDir, err)
+		fmt.Fprintf(os.Stderr, "%s\n", msg)
+		if daemonMode && autostart {
+			service.AppendErrLogLine(paths.ErrLogFile, fmt.Sprintf("[%s] autostart error: %s", time.Now().Format(time.RFC3339), msg))
+		}
 		return 1
 	}
 
@@ -54,10 +58,15 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 		time.Sleep(50 * time.Millisecond)
 	}
 	if lock == nil {
+		var msg string
 		if rpid, _ := service.GetRunningPID(paths); rpid > 0 {
-			fmt.Fprintf(os.Stderr, "another agy-hub instance is already running for profile %s (PID %d)\n", paths.ProfileID, rpid)
+			msg = fmt.Sprintf("another agy-hub instance is already running for profile %s (PID %d)", paths.ProfileID, rpid)
 		} else {
-			fmt.Fprintf(os.Stderr, "another agy-hub instance is already running for profile %s\n", paths.ProfileID)
+			msg = fmt.Sprintf("another agy-hub instance is already running for profile %s", paths.ProfileID)
+		}
+		fmt.Fprintf(os.Stderr, "%s\n", msg)
+		if daemonMode && autostart {
+			service.AppendErrLogLine(paths.ErrLogFile, fmt.Sprintf("[%s] autostart skipped: %s", time.Now().Format(time.RFC3339), msg))
 		}
 		return 1
 	}

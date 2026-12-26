@@ -17,10 +17,48 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spf13/cobra"
+
 	"github.com/hughcube/agy-hub/internal/config"
 	"github.com/hughcube/agy-hub/internal/probe"
 	"github.com/hughcube/agy-hub/internal/service"
 )
+
+func TestCobraMousetrapDisabled(t *testing.T) {
+	if cobra.MousetrapHelpText != "" {
+		t.Fatalf("expected cobra.MousetrapHelpText to be empty so Windows autostart is never blocked, got %q", cobra.MousetrapHelpText)
+	}
+}
+
+func TestCLIRunAutostartConfigErrorLogsToErrLog(t *testing.T) {
+	dir := t.TempDir()
+	missingCfg := filepath.Join(dir, "missing.json")
+	errLog := filepath.Join(dir, "logs", "agy-hub.err.log")
+	logFile := filepath.Join(dir, "logs", "agy-hub.log")
+
+	cmd := NewRootCmd(BuildInfo{Version: "test"})
+	cmd.SetArgs([]string{
+		"--home", dir,
+		"--log-file", logFile,
+		"--config", missingCfg,
+		"run", "--daemon", "--autostart",
+	})
+	err := cmd.Execute()
+	if err == nil {
+		t.Fatal("expected error for missing explicit --config in autostart run")
+	}
+	var valErr *config.ValidationError
+	if !errors.As(err, &valErr) {
+		t.Fatalf("expected ValidationError, got %T: %v", err, err)
+	}
+	b, readErr := os.ReadFile(errLog)
+	if readErr != nil {
+		t.Fatalf("expected autostart config error to be persisted in err log %s: %v", errLog, readErr)
+	}
+	if !strings.Contains(string(b), "autostart config error") {
+		t.Fatalf("unexpected err log contents: %q", string(b))
+	}
+}
 
 func TestBuildHandoffRunArgsPreservesOverrides(t *testing.T) {
 	paths := &config.ResolvedPaths{ConfigFile: "/tmp/custom/config.json"}
