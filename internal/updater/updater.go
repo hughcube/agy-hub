@@ -210,18 +210,20 @@ func parseSemver(raw string) (semver, bool) {
 // ParseChecksumForAsset extracts the 64-char hex SHA-256 digest for assetName from SHA256SUMS.txt.
 func ParseChecksumForAsset(sums []byte, assetName string) (string, error) {
 	sc := bufio.NewScanner(strings.NewReader(string(sums)))
+	sc.Buffer(make([]byte, 0, 64*1024), MaxChecksumsBytes)
+	var matchedDigest string
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 		fields := strings.Fields(line)
-		if len(fields) < 2 {
+		if len(fields) != 2 {
 			continue
 		}
 		digest := strings.ToLower(strings.TrimSpace(fields[0]))
 		fname := strings.TrimPrefix(strings.TrimSpace(fields[1]), "*")
-		fname = filepath.Base(fname)
+		fname = strings.TrimPrefix(fname, "./")
 		if fname == assetName {
 			if len(digest) != 64 {
 				return "", fmt.Errorf("invalid sha256 length for %s", assetName)
@@ -229,13 +231,19 @@ func ParseChecksumForAsset(sums []byte, assetName string) (string, error) {
 			if _, err := hex.DecodeString(digest); err != nil {
 				return "", fmt.Errorf("invalid sha256 hex for %s: %w", assetName, err)
 			}
-			return digest, nil
+			if matchedDigest != "" {
+				return "", fmt.Errorf("duplicate checksum entry for %s in SHA256SUMS.txt", assetName)
+			}
+			matchedDigest = digest
 		}
 	}
 	if err := sc.Err(); err != nil {
 		return "", fmt.Errorf("scan SHA256SUMS.txt: %w", err)
 	}
-	return "", fmt.Errorf("checksum for %s not found in SHA256SUMS.txt", assetName)
+	if matchedDigest == "" {
+		return "", fmt.Errorf("checksum for %s not found in SHA256SUMS.txt", assetName)
+	}
+	return matchedDigest, nil
 }
 
 // CleanupOldBinary best-effort removes any leftover .old binary from a prior Windows self-upgrade.
@@ -412,10 +420,11 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	}
 
 	assetName := AssetNameFor(runtime.GOOS, runtime.GOARCH)
-	rel, err := resolveRelease(ctx, repo, targetTag, assetName, opts.CurrentVersion, opts.CheckOnly, useWebFirst, webBase, apiBase, testAPIBase, testWebBase, env)
+	rel, effEnv, err := resolveRelease(ctx, repo, targetTag, assetName, opts.CurrentVersion, opts.CheckOnly, useWebFirst, webBase, apiBase, testAPIBase, testWebBase, env)
 	if err != nil {
 		return nil, err
 	}
+	env = effEnv
 
 	updateAvail := CompareSemver(opts.CurrentVersion, rel.TagName) < 0
 
@@ -471,29 +480,33 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 
 	sumsBytes, err := downloadAssetBytes(ctx, sumsAsset, opts.CurrentVersion, apiBase, testAPIBase, testWebBase, env, MaxChecksumsBytes)
 	if err != nil {
-		// If web deterministic download 404ed on a private repo and a GitHub token is available,
-		// re-resolve via the authenticated GitHub API so private release assets still work.
+		// If web deterministic download 404ed on a private repo, attempt authenticated GitHub API
+		// (using env token or `gh auth token` fallback) so private release assets still work.
 		var se *httpStatusError
-		if useWebFirst && sumsAsset.URL == "" && resolveGitHubToken(env) != "" && errors.As(err, &se) && se.StatusCode == http.StatusNotFound {
-			apiRelURL := fmt.Sprintf("%s/repos/%s/releases/tags/%s", apiBase, repo, url.PathEscape(rel.TagName))
-			if apiRel, apiErr := fetchReleaseViaAPI(ctx, apiRelURL, opts.CurrentVersion, apiBase, testAPIBase, testWebBase, env); apiErr == nil {
-				var apiBin, apiSums ghAsset
-				for _, a := range apiRel.Assets {
-					switch a.Name {
-					case assetName:
-						apiBin = a
-					case "SHA256SUMS.txt":
-						apiSums = a
+		if useWebFirst && sumsAsset.URL == "" && errors.As(err, &se) && se.StatusCode == http.StatusNotFound {
+			apiEnv := envWithCLITokenFallback(ctx, env, testAPIBase, testWebBase)
+			if resolveGitHubToken(apiEnv) != "" {
+				apiRelURL := fmt.Sprintf("%s/repos/%s/releases/tags/%s", apiBase, repo, url.PathEscape(rel.TagName))
+				if apiRel, apiErr := fetchReleaseViaAPI(ctx, apiRelURL, opts.CurrentVersion, apiBase, testAPIBase, testWebBase, apiEnv); apiErr == nil {
+					var apiBin, apiSums ghAsset
+					for _, a := range apiRel.Assets {
+						switch a.Name {
+						case assetName:
+							apiBin = a
+						case "SHA256SUMS.txt":
+							apiSums = a
+						}
 					}
-				}
-				if apiBin.BrowserDownloadURL != "" && apiSums.BrowserDownloadURL != "" &&
-					validateDownloadURL(apiSums.BrowserDownloadURL, testAPIBase, testWebBase) == nil &&
-					validateDownloadURL(apiBin.BrowserDownloadURL, testAPIBase, testWebBase) == nil {
-					if b2, err2 := downloadAssetBytes(ctx, apiSums, opts.CurrentVersion, apiBase, testAPIBase, testWebBase, env, MaxChecksumsBytes); err2 == nil {
-						binAsset = apiBin
-						sumsAsset = apiSums
-						sumsBytes = b2
-						err = nil
+					if apiBin.BrowserDownloadURL != "" && apiSums.BrowserDownloadURL != "" &&
+						validateDownloadURL(apiSums.BrowserDownloadURL, testAPIBase, testWebBase) == nil &&
+						validateDownloadURL(apiBin.BrowserDownloadURL, testAPIBase, testWebBase) == nil {
+						if b2, err2 := downloadAssetBytes(ctx, apiSums, opts.CurrentVersion, apiBase, testAPIBase, testWebBase, apiEnv, MaxChecksumsBytes); err2 == nil {
+							env = apiEnv
+							binAsset = apiBin
+							sumsAsset = apiSums
+							sumsBytes = b2
+							err = nil
+						}
 					}
 				}
 			}
@@ -513,6 +526,14 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		if err != nil {
 			return nil, fmt.Errorf("resolve current executable: %w", err)
 		}
+		if runtime.GOOS == "linux" && strings.HasSuffix(exe, " (deleted)") {
+			stripped := strings.TrimSuffix(exe, " (deleted)")
+			if _, serr := os.Stat(exe); serr != nil {
+				if _, serr2 := os.Stat(stripped); serr2 == nil {
+					exe = stripped
+				}
+			}
+		}
 		if realExe, err := filepath.EvalSymlinks(exe); err == nil {
 			exe = realExe
 		}
@@ -521,7 +542,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	targetDir := filepath.Dir(targetExe)
 	targetMode := os.FileMode(0o755)
 	if st, err := os.Stat(targetExe); err == nil {
-		if m := st.Mode().Perm(); m != 0 {
+		if m := st.Mode().Perm() &^ 0o022; m != 0 {
 			targetMode = m
 		}
 	}
@@ -539,6 +560,14 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	}()
 
 	actualSHA, err := downloadAssetToFileAndHash(ctx, binAsset, opts.CurrentVersion, apiBase, testAPIBase, testWebBase, env, tmpFile, MaxBinaryBytes)
+	if err == nil && runtime.GOOS != "windows" {
+		// Apply permissions on the open handle before closing to avoid path-based TOCTOU.
+		err = tmpFile.Chmod(targetMode)
+	}
+	if err == nil {
+		// Flush binary data to stable storage before atomic rename.
+		err = tmpFile.Sync()
+	}
 	closeErr := tmpFile.Close()
 	if err != nil {
 		return nil, fmt.Errorf("download %s: %w", assetName, err)
@@ -548,12 +577,6 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	}
 	if actualSHA != expectedSHA {
 		return nil, fmt.Errorf("SHA-256 mismatch for %s: expected %s, got %s", assetName, expectedSHA, actualSHA)
-	}
-
-	if runtime.GOOS != "windows" {
-		if err := os.Chmod(tmpPath, targetMode); err != nil {
-			return nil, fmt.Errorf("chmod upgraded binary: %w", err)
-		}
 	}
 
 	if err := replaceBinaryAtomically(targetExe, tmpPath); err != nil {
@@ -602,7 +625,23 @@ func replaceBinaryAtomically(targetExe, tmpPath string) error {
 	return nil
 }
 
-// resolveRelease resolves the target release metadata.
+func envWithCLITokenFallback(ctx context.Context, env map[string]string, testAPIBase, testWebBase string) map[string]string {
+	if resolveGitHubToken(env) != "" || testAPIBase != "" || testWebBase != "" {
+		return env
+	}
+	if cliTok := resolveGitHubTokenWithFallback(ctx, env, true); cliTok != "" {
+		cloned := make(map[string]string, len(env)+1)
+		for k, v := range env {
+			cloned[k] = v
+		}
+		cloned["AGY_HUB_GITHUB_TOKEN"] = cliTok
+		return cloned
+	}
+	return env
+}
+
+// resolveRelease resolves the target release metadata and returns the effective env (which may
+// include a token resolved via `gh auth token` for subsequent private asset downloads).
 // For public GitHub repositories, it queries github.com web release redirects first (and
 // falls back to releases.atom on transient redirect failure) so anonymous callers never
 // consume api.github.com's 60 req/hr per-IP rate limit, falling back to api.github.com
@@ -613,31 +652,31 @@ func resolveRelease(
 	checkOnly, useWebFirst bool,
 	webBase, apiBase, testAPIBase, testWebBase string,
 	env map[string]string,
-) (*ghRelease, error) {
+) (*ghRelease, map[string]string, error) {
+	apiEnv := env
+	resolvedFallback := false
+	resolveAPIEnv := func() map[string]string {
+		if !resolvedFallback {
+			resolvedFallback = true
+			apiEnv = envWithCLITokenFallback(ctx, env, testAPIBase, testWebBase)
+		}
+		return apiEnv
+	}
+
 	var webErr error
 	if useWebFirst {
 		rel, definiteNotFound, err := resolveReleaseViaWeb(ctx, repo, targetTag, assetName, curVer, checkOnly, webBase, testAPIBase, testWebBase, env)
 		if err == nil {
-			return rel, nil
+			return rel, env, nil
 		}
-		if definiteNotFound && resolveGitHubToken(env) == "" {
-			return nil, err
+		// Only fail fast on a web 404 when no auth token (env or `gh auth token`) is available to query private repos.
+		if definiteNotFound && resolveGitHubToken(resolveAPIEnv()) == "" {
+			return nil, env, err
 		}
 		webErr = err
 	}
 
-	// Only attempt `gh auth token` when hitting real api.github.com (never in unit tests with custom APIBase).
-	apiEnv := env
-	if resolveGitHubToken(env) == "" && testAPIBase == "" {
-		if cliTok := resolveGitHubTokenWithFallback(ctx, env, true); cliTok != "" {
-			cloned := make(map[string]string, len(env)+1)
-			for k, v := range env {
-				cloned[k] = v
-			}
-			cloned["AGY_HUB_GITHUB_TOKEN"] = cliTok
-			apiEnv = cloned
-		}
-	}
+	apiEnv = resolveAPIEnv()
 
 	relURL := fmt.Sprintf("%s/repos/%s/releases/latest", apiBase, repo)
 	if targetTag != "" {
@@ -646,11 +685,11 @@ func resolveRelease(
 	rel, apiErr := fetchReleaseViaAPI(ctx, relURL, curVer, apiBase, testAPIBase, testWebBase, apiEnv)
 	if apiErr != nil {
 		if webErr != nil {
-			return nil, fmt.Errorf("%w (web lookup also failed: %v)", apiErr, webErr)
+			return nil, apiEnv, fmt.Errorf("%w (web lookup also failed: %v)", apiErr, webErr)
 		}
-		return nil, apiErr
+		return nil, apiEnv, apiErr
 	}
-	return rel, nil
+	return rel, apiEnv, nil
 }
 
 func resolveReleaseViaWeb(
@@ -983,7 +1022,14 @@ func doExternalGet(ctx context.Context, rawURL, curVer, accept, apiBase, testAPI
 		resp, err := client.Do(req)
 		if err != nil {
 			client.CloseIdleConnections()
-			return nil, nil, err
+			redacted := config.RedactSecrets(err.Error())
+			if errors.Is(err, context.Canceled) {
+				return nil, nil, fmt.Errorf("%s: %w", redacted, context.Canceled)
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				return nil, nil, fmt.Errorf("%s: %w", redacted, context.DeadlineExceeded)
+			}
+			return nil, nil, errors.New(redacted)
 		}
 		if resp.StatusCode == http.StatusOK {
 			return resp, client.CloseIdleConnections, nil
@@ -1020,8 +1066,12 @@ func downloadAssetBytes(ctx context.Context, asset ghAsset, curVer, apiBase, tes
 	}
 	var se *httpStatusError
 	if errors.As(err, &se) && se.StatusCode == http.StatusNotFound && asset.URL != "" && resolveGitHubToken(env) != "" {
-		if b2, err2 := downloadBytes(ctx, asset.URL, curVer, "application/octet-stream", apiBase, testAPIBase, testWebBase, env, maxBytes); err2 == nil {
+		b2, err2 := downloadBytes(ctx, asset.URL, curVer, "application/octet-stream", apiBase, testAPIBase, testWebBase, env, maxBytes)
+		if err2 == nil {
 			return b2, nil
+		}
+		if errors.Is(err2, context.Canceled) || errors.Is(err2, context.DeadlineExceeded) {
+			return nil, err2
 		}
 	}
 	return nil, err
@@ -1036,8 +1086,12 @@ func downloadAssetToFileAndHash(ctx context.Context, asset ghAsset, curVer, apiB
 	if errors.As(err, &se) && se.StatusCode == http.StatusNotFound && asset.URL != "" && resolveGitHubToken(env) != "" {
 		if _, seekErr := dst.Seek(0, io.SeekStart); seekErr == nil {
 			if truncErr := dst.Truncate(0); truncErr == nil {
-				if sha2, err2 := downloadToFileAndHash(ctx, asset.URL, curVer, "application/octet-stream", apiBase, testAPIBase, testWebBase, env, dst, maxBytes); err2 == nil {
+				sha2, err2 := downloadToFileAndHash(ctx, asset.URL, curVer, "application/octet-stream", apiBase, testAPIBase, testWebBase, env, dst, maxBytes)
+				if err2 == nil {
 					return sha2, nil
+				}
+				if errors.Is(err2, context.Canceled) || errors.Is(err2, context.DeadlineExceeded) {
+					return "", err2
 				}
 			}
 		}

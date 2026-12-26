@@ -22,7 +22,7 @@
     if (!/^https?:\/\//i.test(s)) return v;
     try {
       var u = new URL(s);
-      var h = u.hostname.toLowerCase();
+      var h = u.hostname.toLowerCase().replace(/\.+$/, '');
       if (h === 'fonts.googleapis.com') return '/__agy_assets/empty.css';
       if (H.indexOf(h) !== -1) return '/__agy_ext_raw/' + h + u.pathname + u.search;
       if (isNoopUrl(s) || isBlk(s)) {
@@ -57,7 +57,14 @@
 
   function isNoopUrl(v) {
     if (typeof v !== 'string' || !v) return false;
-    return v.indexOf('/__agy_assets/noop/') !== -1 || v.indexOf('127.0.0.1:0/') !== -1;
+    try {
+      var u = new URL(v, location.href);
+      if (u.pathname === '/__agy_assets/noop' || u.pathname.indexOf('/__agy_assets/noop/') === 0) return true;
+      if (u.hostname === '127.0.0.1' && u.port === '0') return true;
+      return false;
+    } catch (e) {
+      return v.indexOf('/__agy_assets/noop/') !== -1 || v.indexOf('127.0.0.1:0/') !== -1;
+    }
   }
 
   var BLK_DOMAINS = [
@@ -76,7 +83,7 @@
     try {
       var u = new URL(v, location.href);
       if (u.origin === location.origin) return false;
-      var h = u.hostname.toLowerCase();
+      var h = u.hostname.toLowerCase().replace(/\.+$/, '');
       if (B.indexOf(h) !== -1) return true;
       for (var i = 0; i < BLK_DOMAINS.length; i++) {
         var d = BLK_DOMAINS[i];
@@ -225,6 +232,20 @@
         return true;
       }
       return sb(u, d);
+    };
+  }
+
+  if (typeof window !== 'undefined' && typeof window.open === 'function') {
+    var rawWinOpen = window.open.bind(window);
+    window.open = function (u) {
+      if (u !== undefined && u !== null) {
+        var s = String(u);
+        if (s.trim() && isBlk(s)) {
+          return null;
+        }
+        arguments[0] = s;
+      }
+      return rawWinOpen.apply(window, arguments);
     };
   }
 
@@ -731,6 +752,7 @@
       '<svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg><span class="fdot"></span>';
 
     var lastLayoutW = window.innerWidth || 375;
+    var lastLayoutH = window.innerHeight || 667;
     function clampFab(left, top) {
       var w = window.innerWidth || 375;
       var h = window.innerHeight || 667;
@@ -744,9 +766,16 @@
     function placeFabFromSaved(isResize) {
       var w = window.innerWidth || 375;
       var h = window.innerHeight || 667;
-      // Skip full-viewport repositioning when only height shrinks (virtual keyboard opening) to avoid covering the input bar
-      if (isResize && Math.abs(w - lastLayoutW) < 2 && h < 500) return;
+      // Skip repositioning when only viewport height shrinks significantly (virtual keyboard opening on any screen size)
+      var vvShrink =
+        typeof window.visualViewport !== 'undefined' &&
+        window.visualViewport &&
+        window.visualViewport.height > 0 &&
+        lastLayoutH - window.visualViewport.height > 150;
+      var widthChanged = Math.abs(w - lastLayoutW) >= 2;
+      if (isResize && !widthChanged && (h < 500 || lastLayoutH - h > 150 || vvShrink)) return;
       lastLayoutW = w;
+      if (h > lastLayoutH || widthChanged) lastLayoutH = h;
       var m = 12;
       var sz = 38;
       var side = 'right';
@@ -2403,8 +2432,17 @@
           }
         }
       }
-      if (isNoopUrl(u) || isBlk(u)) return Promise.resolve(new Response('', { status: 204 }));
-      var same = isSameOrigin(u) && u.indexOf('/__agy_health') === -1;
+      if (isNoopUrl(u) || isBlk(u)) return Promise.resolve(new Response(null, { status: 204 }));
+      var fetchPath = '';
+      try {
+        fetchPath = new URL(String(u), location.href).pathname || '';
+      } catch (e) {}
+      var same =
+        isSameOrigin(u) &&
+        fetchPath !== '/__agy_health' &&
+        fetchPath.indexOf('/__agy_health/') !== 0 &&
+        fetchPath.indexOf('/__agy_ext_raw/') !== 0 &&
+        fetchPath.indexOf('/__agy_assets/') !== 0;
       if (same && isNoiseRpc(u)) {
         return Promise.resolve(mkNoiseResp(i, init));
       }
@@ -2676,13 +2714,23 @@
       try {
         delete this.readyState;
         delete this.status;
+        delete this.statusText;
+        delete this.response;
+        delete this.responseText;
+        delete this.getAllResponseHeaders;
+        delete this.getResponseHeader;
       } catch (e) {}
-      var fixedU = rw(String(u));
-      if (fixedU !== String(u)) {
+      var origU = String(u);
+      var wasNoop = isNoopUrl(origU);
+      var fixedU = rw(origU);
+      if (fixedU !== origU) {
         arguments[1] = fixedU;
       }
-      this.__agyNoop = isNoopUrl(fixedU);
-      this.__agyBlk = this.__agyNoop || isBlk(fixedU);
+      // Allowlisted hosts (e.g. www.gstatic.com) rewrite to /__agy_ext_raw/... and must NOT be blocked;
+      // blocked Google hosts rewrite to /__agy_assets/noop/blocked and should trigger the blocked error branch.
+      var rewrittenToBlocked = !wasNoop && fixedU === '/__agy_assets/noop/blocked';
+      this.__agyNoop = !rewrittenToBlocked && (wasNoop || isNoopUrl(fixedU));
+      this.__agyBlk = rewrittenToBlocked || this.__agyNoop || isBlk(fixedU);
       if (!this.__agyBlk) return xo.apply(this, arguments);
     };
     XMLHttpRequest.prototype.setRequestHeader = function () {
@@ -2708,6 +2756,11 @@
           try {
             Object.defineProperty(self, 'readyState', { value: 4, configurable: true });
             Object.defineProperty(self, 'status', { value: isNoop ? 204 : 0, configurable: true });
+            Object.defineProperty(self, 'statusText', { value: isNoop ? 'No Content' : '', configurable: true });
+            Object.defineProperty(self, 'response', { value: '', configurable: true });
+            Object.defineProperty(self, 'responseText', { value: '', configurable: true });
+            Object.defineProperty(self, 'getAllResponseHeaders', { value: function () { return ''; }, configurable: true });
+            Object.defineProperty(self, 'getResponseHeader', { value: function () { return null; }, configurable: true });
           } catch (e) {}
           try {
             self.dispatchEvent(new Event('readystatechange'));

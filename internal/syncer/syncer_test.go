@@ -489,3 +489,126 @@ func TestPrewarmCIDTargetsSpecificConversation(t *testing.T) {
 		t.Fatal("expected PrewarmCID to reject traversal CID")
 	}
 }
+
+func TestStaleOffsetNoFalsePositiveOnWebAdvanceAndDetectsExternalCLI(t *testing.T) {
+	tmp := t.TempDir()
+	convsDir := filepath.Join(tmp, "conversations")
+	if err := os.MkdirAll(convsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cid := "11111111-1111-1111-1111-111111111111"
+	convDBPath := filepath.Join(convsDir, cid+".db")
+	writeSteps := func(n int) {
+		db, err := sql.Open("sqlite", convDBPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS steps (id INTEGER PRIMARY KEY); DELETE FROM steps;`); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < n; i++ {
+			if _, err := db.Exec(`INSERT INTO steps DEFAULT VALUES`); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// Disk has 12 rows while Hub summary stepCount is 10 (static offset K = 2).
+	writeSteps(12)
+	past := time.Now().Add(-10 * time.Second)
+	_ = os.Chtimes(convDBPath, past, past)
+
+	cfg := config.Default()
+	sup := NewSupervisor(cfg, &config.ResolvedPaths{ConversationsDir: convsDir}, &stubAuth{sess: "s1"}, nil, nil)
+	sup.sessionStartedAt = float64(time.Now().UnixNano()) / 1e9
+
+	// 1. Initial baseline capture (disk=12, hub=10 -> offset=2, stale=0).
+	sums1 := map[string]any{cid: map[string]any{"stepCount": 10, "status": "CASCADE_RUN_STATUS_IDLE"}}
+	stale1, _ := sup.computeStaleWithConvDBs(sums1, map[string]dbStepInfo{})
+	if len(stale1) != 0 {
+		t.Fatalf("expected 0 stale on initial baseline capture, got %+v", stale1)
+	}
+
+	// 2. Web advances 1 step (hub=11, disk=13, mtime changes) -> must NOT report false-positive stale!
+	writeSteps(13)
+	now1 := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(convDBPath, now1, now1)
+	sums2 := map[string]any{cid: map[string]any{"stepCount": 11, "status": "CASCADE_RUN_STATUS_IDLE"}}
+	stale2, _ := sup.computeStaleWithConvDBs(sums2, map[string]dbStepInfo{})
+	if len(stale2) != 0 {
+		t.Fatalf("expected 0 stale after Web-side advance with constant offset K=2, got %+v", stale2)
+	}
+
+	// 3. External CLI advances 1 step (hub stays 11, disk=14, mtime changes) -> must report diff=1!
+	writeSteps(14)
+	now2 := time.Now().Add(4 * time.Second)
+	_ = os.Chtimes(convDBPath, now2, now2)
+	stale3, _ := sup.computeStaleWithConvDBs(sums2, map[string]dbStepInfo{})
+	if hit, ok := stale3[cid]; !ok || hit.diff != 1 {
+		t.Fatalf("expected exact stale diff=1 after external CLI advance, got %+v", stale3)
+	}
+
+	// 4. Subsequent Web-side advance (hub=13, disk=15) must NOT silently clear previously observed external divergence.
+	writeSteps(15)
+	now3 := time.Now().Add(6 * time.Second)
+	_ = os.Chtimes(convDBPath, now3, now3)
+	sums4 := map[string]any{cid: map[string]any{"stepCount": 13, "status": "CASCADE_RUN_STATUS_IDLE"}}
+	stale4, _ := sup.computeStaleWithConvDBs(sums4, map[string]dbStepInfo{})
+	if hit, ok := stale4[cid]; !ok || hit.diff < 1 {
+		t.Fatalf("expected external divergence to remain reported after Web advance, got %+v", stale4)
+	}
+}
+
+func TestStartStopConcurrentSafety(t *testing.T) {
+	cfg := config.Default()
+	cfg.Sync.Enabled = true
+	cfg.Sync.IntervalSecs = 1
+	tmp := t.TempDir()
+	paths := &config.ResolvedPaths{
+		SummaryDBFile:    filepath.Join(tmp, "missing.db"),
+		ConversationsDir: filepath.Join(tmp, "conversations"),
+	}
+	sup := NewSupervisor(cfg, paths, &stubAuth{sess: ""}, nil, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sup.Start(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sup.Stop()
+	}()
+	sup.Stop()
+	<-done
+}
+
+func TestSyncOnceCallbackRunsOutsideSyncMu(t *testing.T) {
+	cfg := config.Default()
+	tmp := t.TempDir()
+	dbFile := filepath.Join(tmp, "corrupt.db")
+	if err := os.WriteFile(dbFile, []byte("not-a-sqlite-db"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	paths := &config.ResolvedPaths{
+		SummaryDBFile:    dbFile,
+		ConversationsDir: filepath.Join(tmp, "conversations"),
+	}
+	var sup *Supervisor
+	callbackRan := false
+	lockWasHeld := false
+	sup = NewSupervisor(cfg, paths, &stubAuth{sess: "sess-1"}, func() {
+		callbackRan = true
+		if !sup.syncMu.TryLock() {
+			lockWasHeld = true
+			return
+		}
+		sup.syncMu.Unlock()
+	}, nil)
+
+	sup.SyncOnce(context.Background(), true)
+	if !callbackRan {
+		t.Fatal("expected onStateChange callback to fire on sqlite query error")
+	}
+	if lockWasHeld {
+		t.Fatal("onStateChange callback was invoked while syncMu was still held")
+	}
+}

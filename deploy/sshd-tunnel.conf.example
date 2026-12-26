@@ -9,9 +9,12 @@
 
 Match User tunnel
     AllowTcpForwarding remote
+    AllowStreamLocalForwarding no
     GatewayPorts no
     PermitOpen none
     PermitListen 127.0.0.1:50205
+    PermitTunnel no
+    PermitUserRC no
     PermitTTY no
     X11Forwarding no
     AllowAgentForwarding no

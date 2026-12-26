@@ -25,7 +25,10 @@ import (
 	"github.com/hughcube/agy-hub/internal/keys"
 )
 
-const permanentFailureBackoff = 30 * time.Second
+const (
+	permanentFailureBackoff = 30 * time.Second
+	maxTunnelConns          = 256
+)
 
 // Supervisor maintains a resilient single-port pure-Go SSH reverse tunnel isolated from `agy --hub`.
 type Supervisor struct {
@@ -209,9 +212,9 @@ func knownHostsAlgorithms(knownHostsPath, dialHost string, port int) []string {
 		}
 		kt := pubKey.Type()
 		if kt == ssh.KeyAlgoRSA {
+			// Enforce SHA-2 RSA signatures only; never negotiate deprecated SHA-1 ssh-rsa.
 			addAlgo(ssh.KeyAlgoRSASHA512)
 			addAlgo(ssh.KeyAlgoRSASHA256)
-			addAlgo(ssh.KeyAlgoRSA)
 		} else {
 			addAlgo(kt)
 		}
@@ -280,11 +283,15 @@ func (s *Supervisor) runGoSSHOnce(ctx context.Context) (int, time.Duration, bool
 		return -1, time.Since(started), true
 	}
 
+	connectTimeout := time.Duration(sc.ConnectTimeout) * time.Second
+	if connectTimeout <= 0 {
+		connectTimeout = 10 * time.Second
+	}
 	sshCfg := &ssh.ClientConfig{
 		User:            sc.User,
 		Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer)},
 		HostKeyCallback: hostKeyCb,
-		Timeout:         time.Duration(sc.ConnectTimeout) * time.Second,
+		Timeout:         connectTimeout,
 	}
 	if algos := knownHostsAlgorithms(s.paths.SSHKnownHostsPath, sc.Host, sc.Port); len(algos) > 0 {
 		sshCfg.HostKeyAlgorithms = algos
@@ -294,7 +301,7 @@ func (s *Supervisor) runGoSSHOnce(ctx context.Context) (int, time.Duration, bool
 	}
 
 	dialer := &net.Dialer{
-		Timeout:   time.Duration(sc.ConnectTimeout) * time.Second,
+		Timeout:   connectTimeout,
 		KeepAlive: 30 * time.Second,
 	}
 	addr := config.FormatHostPort(sc.Host, sc.Port)
@@ -357,6 +364,23 @@ func (s *Supervisor) runGoSSHOnce(ctx context.Context) (int, time.Duration, bool
 		slog.Warn("gossh remote port forward failed", "remote_port", sc.RemotePort, "error", config.RedactSecrets(err.Error()))
 		return -1, 0, false
 	}
+	connCtx, connCancel := context.WithCancel(ctx)
+	var fwdWG sync.WaitGroup
+	fwdSem := make(chan struct{}, maxTunnelConns)
+	// Register fwdWG drain BEFORE closing client/ln so LIFO defer order closes the SSH client first
+	// (immediately unblocking active tunnel streams) and then waits for forwarding goroutines to exit.
+	defer func() {
+		connCancel()
+		fwdDone := make(chan struct{})
+		go func() {
+			fwdWG.Wait()
+			close(fwdDone)
+		}()
+		select {
+		case <-fwdDone:
+		case <-time.After(3 * time.Second):
+		}
+	}()
 	defer func() {
 		// Close client before ln so ln.Close never blocks waiting for a cancel-tcpip-forward reply on a dead peer.
 		_ = client.Close()
@@ -367,9 +391,6 @@ func (s *Supervisor) runGoSSHOnce(ctx context.Context) (int, time.Duration, bool
 	s.setLastError("")
 	s.setState("connected")
 	localTarget := config.FormatHostPort(config.DialHost(s.cfg.ProxyHost), s.cfg.ProxyPort)
-
-	connCtx, connCancel := context.WithCancel(ctx)
-	defer connCancel()
 
 	// Keepalive loop mirroring OpenSSH ServerAliveInterval * ServerAliveCountMax:
 	// - Recent inbound SSH/data traffic resets misses and skips redundant probes.
@@ -468,7 +489,17 @@ func (s *Supervisor) runGoSSHOnce(ctx context.Context) (int, time.Duration, bool
 			slog.Warn("gossh listener closed", "error", config.RedactSecrets(err.Error()))
 			return 1, time.Since(connectedAt), false
 		}
+		select {
+		case fwdSem <- struct{}{}:
+		default:
+			slog.Warn("gossh tunnel max concurrent connections reached; rejecting connection", "limit", maxTunnelConns)
+			_ = remConn.Close()
+			continue
+		}
+		fwdWG.Add(1)
 		go func(rc net.Conn) {
+			defer fwdWG.Done()
+			defer func() { <-fwdSem }()
 			defer rc.Close()
 			lc, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(connCtx, "tcp", localTarget)
 			if err != nil {
@@ -521,7 +552,11 @@ func (s *Supervisor) runLoop(ctx context.Context, doneCh chan struct{}) {
 
 	for ctx.Err() == nil {
 		if _, err := keys.EnsureKnownHosts(s.cfg, s.paths); err != nil {
-			slog.Warn("refresh known_hosts failed", "error", err)
+			slog.Error("refresh known_hosts failed; refusing to connect", "path", s.paths.SSHKnownHostsPath, "error", config.RedactSecrets(err.Error()))
+			s.setLastError("known_hosts error: " + err.Error())
+			s.setState("error_known_hosts")
+			sleep(ctx, permanentFailureBackoff)
+			continue
 		}
 		if err := keys.CheckPrivateKeySafe(s.paths.SSHKeyPath); err != nil {
 			if !keyMissingLogged {

@@ -114,7 +114,7 @@ func TestKnownHostsAlgorithms(t *testing.T) {
 	}
 
 	got := knownHostsAlgorithms(khPath, "tunnel.example.com", 50101)
-	want := []string{"ssh-ed25519", "rsa-sha2-512", "rsa-sha2-256", "ssh-rsa"}
+	want := []string{"ssh-ed25519", "rsa-sha2-512", "rsa-sha2-256"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("knownHostsAlgorithms mismatch: got %v, want %v", got, want)
 	}

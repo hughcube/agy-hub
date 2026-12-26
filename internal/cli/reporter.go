@@ -65,14 +65,21 @@ func (r *Reporter) OnProgress(ev service.ProgressEvent) {
 		if hp, ok := d["hub_pid"].(int); ok && hp > 0 {
 			extra += fmt.Sprintf(", hub=%d", hp)
 		}
-		fmt.Fprintf(r.out, "%s %s stopping agy-hub (PID %v%s)...\n", ts, r.c("36", "→"), d["pid"], extra)
+		if pid, ok := d["pid"].(int); ok && pid > 0 {
+			fmt.Fprintf(r.out, "%s %s stopping agy-hub (PID %d%s)...\n", ts, r.c("36", "→"), pid, extra)
+		} else {
+			fmt.Fprintf(r.out, "%s %s stopping agy-hub via stop.flag...\n", ts, r.c("36", "→"))
+		}
 	case "stop_force_kill":
 		fmt.Fprintf(r.out, "%s %s graceful stop timed out; force-killing PID %v...\n", ts, r.c("33", "!"), d["pid"])
 	case "stop_done":
+		pid, hasPID := d["pid"].(int)
 		if fk, _ := d["force_killed"].(bool); fk {
 			fmt.Fprintf(r.out, "%s %s stopped PID %v (forced)\n", ts, r.c("33", "✓"), d["pid"])
+		} else if hasPID && pid > 0 {
+			fmt.Fprintf(r.out, "%s %s stopped PID %d cleanly\n", ts, r.c("32", "✓"), pid)
 		} else {
-			fmt.Fprintf(r.out, "%s %s stopped PID %v cleanly\n", ts, r.c("32", "✓"), d["pid"])
+			fmt.Fprintf(r.out, "%s %s stopped cleanly\n", ts, r.c("32", "✓"))
 		}
 	case "self_restart_queued":
 		logPath, _ := d["log_file"].(string)
@@ -282,9 +289,17 @@ func (r *Reporter) RenderStopSummary(res *service.StopResult) {
 		mode = "forced"
 	}
 	if r.quiet {
-		fmt.Fprintf(r.out, "agy-hub stopped %s (PID: %d)\n", mode, res.PID)
+		if res.PID > 0 {
+			fmt.Fprintf(r.out, "agy-hub stopped %s (PID: %d)\n", mode, res.PID)
+		} else {
+			fmt.Fprintf(r.out, "agy-hub stopped %s\n", mode)
+		}
 	} else {
-		fmt.Fprintf(r.out, "\n%s agy-hub stopped %s (PID %d, %.1fs)\n", r.c("1;32", "●"), mode, res.PID, res.Elapsed)
+		if res.PID > 0 {
+			fmt.Fprintf(r.out, "\n%s agy-hub stopped %s (PID %d, %.1fs)\n", r.c("1;32", "●"), mode, res.PID, res.Elapsed)
+		} else {
+			fmt.Fprintf(r.out, "\n%s agy-hub stopped %s (%.1fs)\n", r.c("1;32", "●"), mode, res.Elapsed)
+		}
 	}
 }
 

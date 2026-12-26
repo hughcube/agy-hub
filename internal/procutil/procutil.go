@@ -25,6 +25,7 @@ type ProcessIdentity struct {
 	ExePath    string
 	ExeName    string
 	Cmdline    string
+	Args       []string
 	CreateTime string
 }
 

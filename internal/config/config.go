@@ -18,6 +18,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+
+	"github.com/hughcube/agy-hub/internal/fsguard"
 )
 
 const (
@@ -45,7 +47,7 @@ var (
 	sshKeyTypeRe      = regexp.MustCompile(`^[A-Za-z0-9@._\-]+$`)
 	sshKeyB64Re       = regexp.MustCompile(`^[A-Za-z0-9+/=]{16,}$`)
 	sensitiveEnvKeyRe = regexp.MustCompile(`(?i)(KEY|TOKEN|SECRET|PASS|PWD|AUTH|COOKIE|CREDENTIAL|SIGNATURE)`)
-	sensitiveCLIFlag  = regexp.MustCompile(`(?i)^--?(?:token|access[-_]token|refresh[-_]token|session[-_]token|api[-_]key|apikey|x[-_]goog[-_]api[-_]key|secret|password|passwd|private[-_]key|client[-_]secret|csrf[-_]token|cookie|auth|bearer)$`)
+	sensitiveCLIFlag  = regexp.MustCompile(`(?i)^--?(?:[a-z0-9_-]*[-_])?(?:token|api[-_]?key|secret|password|passwd|private[-_]?key|csrf[-_]?token|cookie|auth|bearer)$`)
 )
 
 type scrubRule struct {
@@ -54,14 +56,15 @@ type scrubRule struct {
 }
 
 var scrubRules = []scrubRule{
-	{regexp.MustCompile(`(?i)(#t=|%23t%3[dD])([a-zA-Z0-9_.\-=]+)`), `${1}[REDACTED]`},
-	{regexp.MustCompile(`(?i)(["']?(?:sessionToken|csrfToken|bootstrapToken|accessToken|refreshToken|idToken|apiKey|api_key|access_token|refresh_token|client_secret|private_key|csrf_token|session_token|auth_token|x-goog-api-key|password|passwd|privateKey|clientSecret|token|secret)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')`), `${1}"[REDACTED]"`},
-	{regexp.MustCompile(`(?i)(\b(?:sessionToken|csrfToken|bootstrapToken|accessToken|refreshToken|idToken|apiKey|api_key|access_token|refresh_token|client_secret|private_key|csrf_token|session_token|auth_token|x-goog-api-key|password|passwd|privateKey|clientSecret|token|secret)\s*[:=]\s*)([^\s"',;}\]&)]+)`), `${1}[REDACTED]`},
+	{regexp.MustCompile(`(?i)((?:#|%23)t(?:=|%3[dD]))([a-zA-Z0-9_.\-=]+)`), `${1}[REDACTED]`},
+	{regexp.MustCompile(`(?i)(["']?(?:[A-Za-z0-9_]*_)?(?:sessionToken|csrfToken|bootstrapToken|accessToken|refreshToken|idToken|apiKey|api_key|access_token|refresh_token|client_secret|private_key|csrf_token|session_token|auth_token|x-goog-api-key|password|passwd|privateKey|clientSecret|token|secret)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')`), `${1}"[REDACTED]"`},
+	{regexp.MustCompile(`(?i)(\b(?:[A-Za-z0-9_]*_)?(?:sessionToken|csrfToken|bootstrapToken|accessToken|refreshToken|idToken|apiKey|api_key|access_token|refresh_token|client_secret|private_key|csrf_token|session_token|auth_token|x-goog-api-key|password|passwd|privateKey|clientSecret|token|secret)\s*[:=]\s*)([^\s"',;}\]&)]+)`), `${1}[REDACTED]`},
 	{regexp.MustCompile(`(?i)([?&](?:token|access_token|refresh_token|id_token|api_key|apikey|secret|password|passwd|key|auth|sig|signature)=)[^&\s"'<>)]+`), `${1}[REDACTED]`},
 	{regexp.MustCompile(`(?i)(["']?(?:x-codeium-csrf-token|x-api-key|x-goog-api-key|cookie|set-cookie)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\r\n,}]+)`), `${1}[REDACTED]`},
 	{regexp.MustCompile(`(?i)(["']?(?:proxy-)?authorization["']?\s*[:=]\s*["']?(?:bearer|basic|token|digest)\s+)[^\s"']+`), `${1}[REDACTED]`},
 	{regexp.MustCompile(`(?i)(\bbearer\s+)[A-Za-z0-9._\-+/=]{8,}`), `${1}[REDACTED]`},
-	{regexp.MustCompile(`(?i)(--?(?:token|access[-_]token|refresh[-_]token|session[-_]token|api[-_]key|apikey|x[-_]goog[-_]api[-_]key|secret|password|passwd|private[-_]key|client[-_]secret|csrf[-_]token|cookie|auth|bearer)(?:=|\s+))\S+`), `${1}[REDACTED]`},
+	{regexp.MustCompile(`\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b`), `[REDACTED]`},
+	{regexp.MustCompile(`(?i)(--?(?:[a-z0-9_-]*[-_])?(?:token|api[-_]?key|secret|password|passwd|private[-_]?key|csrf[-_]?token|cookie|auth|bearer)(?:=|\s+))\S+`), `${1}[REDACTED]`},
 	{regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]*:)([^/\s@]+)(@)`), `${1}[REDACTED]${3}`},
 	{regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+)(@)`), `${1}[REDACTED]${3}`},
 	{regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`), `[REDACTED PRIVATE KEY]`},
@@ -98,6 +101,10 @@ func RedactCLIArgs(args []string) []string {
 
 // IsSensitiveEnvKey reports whether an environment variable name holds secrets.
 func IsSensitiveEnvKey(name string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(name))
+	if upper == "PWD" || upper == "OLDPWD" {
+		return false
+	}
 	return sensitiveEnvKeyRe.MatchString(name)
 }
 
@@ -842,8 +849,11 @@ func loadRawConfig(configPath string, explicitConfig bool, ov Overrides) (*Confi
 		homeDir = ExpandPath(ov.HomeDir, "")
 	}
 	cfgFile := filepath.Join(homeDir, "config.json")
-	if v := strings.TrimSpace(os.Getenv("AGY_HUB_CONFIG")); v != "" {
-		cfgFile = ExpandPath(v, "")
+	// CLI --home takes precedence over AGY_HUB_CONFIG env var unless explicit --config is also given.
+	if ov.HomeDir == "" {
+		if v := strings.TrimSpace(os.Getenv("AGY_HUB_CONFIG")); v != "" {
+			cfgFile = ExpandPath(v, "")
+		}
 	}
 	if ov.ConfigFile != "" {
 		cfgFile = ExpandPath(ov.ConfigFile, "")
@@ -1004,7 +1014,9 @@ func loadRawConfig(configPath string, explicitConfig bool, ov Overrides) (*Confi
 	if err := applyEnvOverrides(cfg, &ov); err != nil {
 		return nil, "", "", false, false, err
 	}
-	applyCLIOverrides(cfg, ov)
+	if err := applyCLIOverrides(cfg, ov); err != nil {
+		return nil, "", "", false, false, err
+	}
 	return cfg, homeDir, cfgFile, explicitSSHEnabled, launchModeOverridden, nil
 }
 
@@ -1091,7 +1103,7 @@ func applyEnvOverrides(cfg *Config, ov *Overrides) error {
 	return nil
 }
 
-func applyCLIOverrides(cfg *Config, ov Overrides) {
+func applyCLIOverrides(cfg *Config, ov Overrides) error {
 	if v := strings.TrimSpace(ov.LaunchMode); v != "" {
 		cfg.LaunchMode = v
 	}
@@ -1110,8 +1122,14 @@ func applyCLIOverrides(cfg *Config, ov Overrides) {
 	if ov.CacheDir != "" {
 		cfg.Paths.CacheDir = expandPathAbsFromCWD(ov.CacheDir)
 	}
+	if ov.HubPort < 0 || ov.HubPort > 65535 {
+		return asValidationErr(fmt.Errorf("--hub-port must be an integer between 1 and 65535: %d", ov.HubPort))
+	}
 	if ov.HubPort > 0 {
 		cfg.HubPort = ov.HubPort
+	}
+	if ov.ProxyPort < 0 || ov.ProxyPort > 65535 {
+		return asValidationErr(fmt.Errorf("--proxy-port must be an integer between 1 and 65535: %d", ov.ProxyPort))
 	}
 	if ov.ProxyPort > 0 {
 		cfg.ProxyPort = ov.ProxyPort
@@ -1122,6 +1140,7 @@ func applyCLIOverrides(cfg *Config, ov Overrides) {
 	if ov.NoProbe {
 		cfg.NetworkProbe.Enabled = false
 	}
+	return nil
 }
 
 func normalizeConfig(cfg *Config) {
@@ -1728,43 +1747,12 @@ func (c *Config) RedactedClone() *Config {
 }
 
 func writeJSONAtomic(path string, v any) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	if runtime.GOOS != "windows" {
-		_ = os.Chmod(dir, 0o700)
-	}
 	data, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
 	}
 	data = append(data, '\n')
-	tmp, err := os.CreateTemp(dir, ".config.*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-	}
-	if runtime.GOOS != "windows" {
-		_ = tmp.Chmod(0o600)
-	}
-	if _, err := tmp.Write(data); err != nil {
-		cleanup()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	return nil
+	return fsguard.AtomicWriteFile(path, data, 0o600)
 }
 
 // Save atomically writes config JSON to path with restricted permissions.

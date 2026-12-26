@@ -1627,4 +1627,127 @@ func TestIsBenignExtraOwnerTrustedWindowsSystemScanner(t *testing.T) {
 	if isBenignExtraOwner(agyEmpty, nil) {
 		t.Fatalf("agy.exe must never be treated as benign extra owner")
 	}
+	thirdPartyIDE := &procutil.ProcessIdentity{
+		PID:     1002,
+		ExeName: "custom-ide.exe",
+		ExePath: `C:\Apps\custom-ide.exe`,
+		Cmdline: `"C:\Apps\custom-ide.exe" --open-folder C:\repo`,
+	}
+	if isBenignExtraOwner(thirdPartyIDE, nil) {
+		t.Fatalf("unknown third-party IDE must fail closed")
+	}
+}
+
+func TestClassifyProcessBloodlineSpaceInPathArgs(t *testing.T) {
+	ident := &procutil.ProcessIdentity{
+		PID:        5555,
+		ExeName:    "agy",
+		Cmdline:    "/Users/John Doe/.local/bin/agy server --port 1234",
+		Args:       []string{"/Users/John Doe/.local/bin/agy", "server", "--port", "1234"},
+		CreateTime: "linux:123",
+	}
+	dinfo := &daemonFileInfo{PID: 5555, SubclientType: "cli"}
+	kind, _ := ClassifyProcessBloodline(ident, dinfo, 100, 1, nil)
+	if kind != "cli_shared_server" {
+		t.Fatalf("expected cli_shared_server when Args contains server subcommand with spaces in argv[0], got %q", kind)
+	}
+}
+
+func TestInspectFailClosedWhenOSLockUnsupported(t *testing.T) {
+	tmp := t.TempDir()
+	paths := &config.ResolvedPaths{
+		ConversationsDir:  filepath.Join(tmp, "conversations"),
+		PresenceDir:       filepath.Join(tmp, "presence"),
+		TakeoverEventsDir: filepath.Join(tmp, "events"),
+	}
+	_ = os.MkdirAll(paths.ConversationsDir, 0o700)
+	_ = os.MkdirAll(paths.PresenceDir, 0o700)
+	cid := "11111111-2222-3333-4444-555555555555"
+	_ = os.WriteFile(filepath.Join(paths.PresenceDir, cid+".lock"), []byte("1"), 0o600)
+
+	coord := NewCoordinator(paths, Callbacks{GetHubPID: func() int { return 99999 }})
+	coord.isPresenceLockedFn = func(string) bool { return true }
+	coord.findLockOwnersFn = func(string, []int) (bool, []int) { return false, nil }
+
+	code, body := coord.Inspect(context.Background(), cid)
+	if code != 200 {
+		t.Fatalf("expected 200, got %d (%+v)", code, body)
+	}
+	if can, _ := body["can_takeover"].(bool); can {
+		t.Fatalf("expected can_takeover=false when OS lock inspection is unsupported, got %+v", body)
+	}
+	if kind, _ := body["owner_kind"].(string); kind != "os_lock_unsupported" {
+		t.Fatalf("expected owner_kind=os_lock_unsupported, got %q", kind)
+	}
+}
+
+func TestExecutePreKillFailClosedWhenOSLockUnsupported(t *testing.T) {
+	tmp := t.TempDir()
+	paths := &config.ResolvedPaths{
+		ConversationsDir:  filepath.Join(tmp, "conversations"),
+		PresenceDir:       filepath.Join(tmp, "presence"),
+		TakeoverEventsDir: filepath.Join(tmp, "events"),
+	}
+	_ = os.MkdirAll(paths.ConversationsDir, 0o700)
+	_ = os.MkdirAll(paths.PresenceDir, 0o700)
+	cid := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	_ = os.WriteFile(filepath.Join(paths.PresenceDir, cid+".lock"), []byte("1"), 0o600)
+
+	coord := NewCoordinator(paths, Callbacks{
+		GetHubPID: func() int { return 99999 },
+		HubState:  func() string { return "running" },
+	})
+	coord.isPresenceLockedFn = func(string) bool { return true }
+	coord.findLockOwnersFn = func(string, []int) (bool, []int) { return false, nil }
+	coord.pidMatchesCTimeFn = func(int, string) bool { return true }
+	killed := false
+	coord.terminatePIDFn = func(pid int, ctime string, preKill func() (bool, string, map[string]any)) (bool, string, map[string]any) {
+		ok, reason, extra := preKill()
+		if !ok {
+			return false, reason, extra
+		}
+		killed = true
+		return true, "", nil
+	}
+
+	tok := "test-token-fail-closed"
+	coord.tokenMu.Lock()
+	coord.tokens[tok] = &confirmEntry{
+		CID:        cid,
+		PID:        12345,
+		CreateTime: "linux:12345",
+		ExpiresAt:  time.Now().Add(20 * time.Second),
+	}
+	coord.tokenMu.Unlock()
+
+	code, body := coord.Execute(context.Background(), cid, tok, false, false)
+	if killed {
+		t.Fatal("process must NOT be terminated when OS lock inspection is unsupported in preKill")
+	}
+	if code != 409 {
+		t.Fatalf("expected 409 state_drifted, got %d (%+v)", code, body)
+	}
+	if reason, _ := body["reason"].(string); reason != "state_drifted" {
+		t.Fatalf("expected reason=state_drifted, got %q", reason)
+	}
+}
+
+func TestDesktopNotifyConcurrentSafety(t *testing.T) {
+	tmp := t.TempDir()
+	coord := NewCoordinator(&config.ResolvedPaths{
+		ConversationsDir:  filepath.Join(tmp, "conversations"),
+		PresenceDir:       filepath.Join(tmp, "presence"),
+		TakeoverEventsDir: filepath.Join(tmp, "events"),
+	}, Callbacks{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 100; i++ {
+			coord.SetDesktopNotify(i%2 == 0)
+		}
+	}()
+	for i := 0; i < 100; i++ {
+		_ = coord.desktopNotify.Load()
+	}
+	<-done
 }

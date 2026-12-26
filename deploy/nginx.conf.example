@@ -31,7 +31,7 @@ server {
 
     # Edge-cache versioned immutable assets & SWR-revalidated static assets
     # (never caches HTML entrypoints, RPCs, or private /static/artifacts/ uploads)
-    location ~* ^/(?:__agy_assets/|__agy_ext_raw/|main\.js$|prism_bundle\.js$|audio_processor\.js$|diff_worker\.js$|workers/|prism/|jetbox\.css$|compiled_tailwind\.css$|i18n/|symbols-icons/|voices/|antigravity[^/]*\.mp3$|favicon\.(?:ico|svg)$|apple-touch-icon(?:-precomposed)?\.png$) {
+    location ~ ^/(?:__agy_assets/|__agy_ext_raw/|main\.js$|prism_bundle\.js$|audio_processor\.js$|diff_worker\.js$|workers/shiki_worker\.js$|prism/|jetbox\.css$|compiled_tailwind\.css$|i18n/|symbols-icons/|voices/|antigravity[^/]*\.mp3$|favicon\.(?:ico|svg)$|apple-touch-icon(?:-precomposed)?\.png$) {
         proxy_pass http://agy_hub_tunnel;
         proxy_http_version 1.1;
         proxy_set_header Connection "";

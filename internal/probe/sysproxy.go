@@ -110,7 +110,7 @@ func isBypassedByWindowsProxyOverride(u *url.URL, proxyOverride string) bool {
 			continue
 		}
 		if tok == "<local>" {
-			if !strings.Contains(host, ".") || (hostIP != nil && hostIP.IsLoopback()) {
+			if (hostIP == nil && !strings.Contains(host, ".")) || (hostIP != nil && hostIP.IsLoopback()) {
 				return true
 			}
 			continue

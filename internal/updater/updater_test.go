@@ -568,3 +568,21 @@ func TestResolveLatestTagViaAtomSkipsPrerelease(t *testing.T) {
 		t.Fatalf("expected atom resolver to skip prerelease v2.0.0-rc.1 and accept build-metadata tag v1.9.0+build-1, got %q", tag)
 	}
 }
+
+func TestParseChecksumForAssetStrictMatchingAndDuplicates(t *testing.T) {
+	h1 := strings.Repeat("a", 64)
+	h2 := strings.Repeat("b", 64)
+	// Reject subdirectory path ambiguity (must not match via filepath.Base).
+	if _, err := ParseChecksumForAsset([]byte(h1+"  subdir/agy-hub-linux-amd64\n"), "agy-hub-linux-amd64"); err == nil {
+		t.Fatal("expected ParseChecksumForAsset to reject subdir/agy-hub-linux-amd64")
+	}
+	// Accept leading ./ prefix.
+	if got, err := ParseChecksumForAsset([]byte(h1+"  ./agy-hub-linux-amd64\n"), "agy-hub-linux-amd64"); err != nil || got != h1 {
+		t.Fatalf("expected ./ prefix to match, got %q err=%v", got, err)
+	}
+	// Reject duplicate entries for the same asset.
+	dup := h1 + "  agy-hub-linux-amd64\n" + h2 + "  agy-hub-linux-amd64\n"
+	if _, err := ParseChecksumForAsset([]byte(dup), "agy-hub-linux-amd64"); err == nil {
+		t.Fatal("expected ParseChecksumForAsset to reject duplicate checksum entries")
+	}
+}

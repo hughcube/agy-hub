@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -212,7 +213,8 @@ func InjectCSRFTokenHTML(body []byte, sess string) ([]byte, bool) {
 		}
 	}
 
-	return replaceFirstLiteral(body)
+	// Never inject sessionToken into arbitrary HTML documents lacking window.__APP_CONFIG__.
+	return body, false
 }
 
 func findBalancedBraceEnd(data []byte, start int) int {
@@ -371,6 +373,25 @@ func CanonicalVersionedPath(reqPath, vVal string) string {
 	return reqPath + "?" + url.Values{"v": {vVal}}.Encode()
 }
 
+// IsArtifactPath reports whether rawPath (or its cleaned/iteratively URL-decoded form) targets /static/artifacts/.
+func IsArtifactPath(rawPath string) bool {
+	matchesArtifact := func(p string) bool {
+		if p == "" {
+			return false
+		}
+		if !strings.HasPrefix(p, "/") {
+			p = "/" + p
+		}
+		cleaned := strings.ToLower(path.Clean(p))
+		return cleaned == "/static/artifacts" || strings.HasPrefix(cleaned, "/static/artifacts/")
+	}
+	if matchesArtifact(rawPath) {
+		return true
+	}
+	decoded, unsafe := hasUnsafeEncodedPath(rawPath)
+	return unsafe || matchesArtifact(decoded)
+}
+
 // PassthroughStaticCacheControl returns a safe Cache-Control policy for read-only static assets
 // served through the passthrough branch (never touching HTML, RPCs, or /static/artifacts/).
 // Worker scripts receive immutable caching only when ?v= matches the live hubVer (anti-cache-poisoning).
@@ -378,11 +399,7 @@ func PassthroughStaticCacheControl(reqPath, rawQuery string, status int, hubVer 
 	if status != 200 || reqPath == "" {
 		return ""
 	}
-	if strings.HasPrefix(reqPath, "/static/artifacts/") {
-		return ""
-	}
-	decoded, unsafe := hasUnsafeEncodedPath(reqPath)
-	if unsafe || strings.HasPrefix(decoded, "/static/artifacts/") {
+	if IsArtifactPath(reqPath) {
 		return ""
 	}
 

@@ -119,8 +119,11 @@ type convStepCacheEntry struct {
 }
 
 type baselineEntry struct {
-	sig   convSig
-	steps int
+	sig           convSig
+	steps         int
+	baseHubStep   int
+	hasHubBase    bool
+	externalDelta int
 }
 
 type lruItem[V any] struct {
@@ -456,12 +459,14 @@ type Supervisor struct {
 
 	mu                 sync.Mutex
 	syncMu             sync.Mutex
+	syncRunMu          sync.Mutex
 	wakeCh             chan struct{}
 	cancel             context.CancelFunc
 	doneCh             chan struct{}
 
 	lastSession        string
 	sessionStartedAt   float64
+	stateEpoch         uint64
 	lastDBSig          *dbFullSig
 	knownLoaded        *lruCache[struct{}]
 	attempted          map[string]attemptRecord
@@ -470,6 +475,7 @@ type Supervisor struct {
 	sessionBaseline    *lruCache[baselineEntry]
 	deferTrackedCB     bool
 	deferredTracked    []string
+	deferredStateCB    bool
 
 	loadedTotal        int
 	lastSyncAt         *float64
@@ -821,6 +827,19 @@ func (s *Supervisor) setSessionBaseline(cid string, sig convSig, steps int) {
 	s.sessionBaseline.Put(cid, baselineEntry{sig: sig, steps: steps})
 }
 
+func (s *Supervisor) setSessionBaselineAnchored(cid string, sig convSig, diskSteps, hubStep, externalDelta int) {
+	if externalDelta < 0 {
+		externalDelta = 0
+	}
+	s.sessionBaseline.Put(cid, baselineEntry{
+		sig:           sig,
+		steps:         diskSteps,
+		baseHubStep:   hubStep,
+		hasHubBase:    true,
+		externalDelta: externalDelta,
+	})
+}
+
 func (s *Supervisor) getCachedConvSteps(cid string, sig convSig) *int {
 	if hit, ok := s.convStepCache.Get(cid); ok && hit.sig == sig {
 		v := hit.steps
@@ -878,57 +897,121 @@ func (s *Supervisor) computeStaleWithConvDBs(summaries map[string]any, dbSteps m
 					modifiedAfter := s.sessionStartedAt > 0 && convMtime > s.sessionStartedAt+0.5 && (hubModTS == 0 || convMtime > hubModTS+0.5)
 					if modifiedAfter {
 						if csSteps := s.getCachedConvSteps(cidS, cs); csSteps != nil {
-							s.setSessionBaseline(cidS, convSig{}, hubStep)
-							if *csSteps > hubStep {
-								bestDiff = *csSteps - hubStep
+							ext := max(0, *csSteps-hubStep)
+							s.setSessionBaselineAnchored(cidS, convSig{}, hubStep, hubStep, ext)
+							if ext > 0 {
+								bestDiff = ext
 								if convMtime > bestTS {
 									bestTS = convMtime
 								}
 							}
 						}
 					} else {
-						baseSteps := hubStep
+						baseDiskSteps := hubStep
 						baselineOK := true
 						if s.sessionStartedAt > 0 && convMtime <= s.sessionStartedAt && hubModTS > 0 && convMtime > hubModTS+1.0 {
 							csSteps := s.getCachedConvSteps(cidS, cs)
 							if csSteps == nil {
 								baselineOK = false
-							} else if *csSteps > baseSteps {
-								baseSteps = *csSteps
+							} else if *csSteps > baseDiskSteps {
+								baseDiskSteps = *csSteps
 							}
 						} else if s.sessionStartedAt > 0 && convMtime > s.sessionStartedAt && (hubModTS == 0 || convMtime > hubModTS+0.5) {
 							baselineOK = false
 							if csSteps := s.getCachedConvSteps(cidS, cs); csSteps != nil {
-								s.setSessionBaseline(cidS, convSig{}, hubStep)
-								if *csSteps > hubStep {
-									bestDiff = *csSteps - hubStep
+								ext := max(0, *csSteps-hubStep)
+								s.setSessionBaselineAnchored(cidS, convSig{}, hubStep, hubStep, ext)
+								if ext > 0 {
+									bestDiff = ext
 									if convMtime > bestTS {
 										bestTS = convMtime
 									}
 								}
 							}
+						} else {
+							// Pre-session conversation whose disk file was not modified after Hub loaded it:
+							// anchor both baseDiskSteps and hubStep so later WAL checkpoints or Web-side turns
+							// cancel out any static row-count offset cleanly.
+							if csSteps := s.getCachedConvSteps(cidS, cs); csSteps != nil && *csSteps > baseDiskSteps {
+								baseDiskSteps = *csSteps
+							}
 						}
 						if baselineOK {
-							s.setSessionBaseline(cidS, cs, baseSteps)
+							s.setSessionBaselineAnchored(cidS, cs, baseDiskSteps, hubStep, 0)
 						}
-						if baseSteps > effHubStep {
-							effHubStep = baseSteps
+						if baseDiskSteps > effHubStep {
+							effHubStep = baseDiskSteps
 						}
 					}
 				} else {
-					if base.steps > effHubStep {
-						effHubStep = base.steps
-					}
-					if cs != base.sig {
-						if csSteps := s.getCachedConvSteps(cidS, cs); csSteps != nil {
-							if *csSteps > effHubStep {
-								bestDiff = *csSteps - effHubStep
-								if convMtime > bestTS {
-									bestTS = convMtime
+					if !base.hasHubBase {
+						// Pre-warmed session observed in GetAllCascadeTrajectories for the first time:
+						// anchor baseHubStep against the pre-warm disk snapshot, subtracting any steps
+						// already reflected in hubStep so concurrent writes are neither double-counted
+						// nor cause inflation on subsequent external writes.
+						ext := base.externalDelta
+						curDisk := base.steps
+						baseDisk := base.steps
+						if cs != base.sig {
+							if csSteps := s.getCachedConvSteps(cidS, cs); csSteps != nil {
+								curDisk = *csSteps
+								diskDelta := max(0, *csSteps-base.steps)
+								hubDelta := max(0, hubStep-base.steps)
+								if d := diskDelta - hubDelta; d > ext {
+									ext = d
 								}
-							} else if hubStep >= *csSteps {
-								s.setSessionBaseline(cidS, cs, hubStep)
-								effHubStep = hubStep
+								// Align baseDisk with the Hub-reflected baseline (base.steps + hubDelta)
+								// so subsequent hasHubBase deltaDisk = curDisk - baseDisk never double-counts hubDelta.
+								if aligned := base.steps + hubDelta; aligned > baseDisk {
+									if aligned > *csSteps {
+										aligned = *csSteps
+									}
+									baseDisk = aligned
+								}
+							}
+						}
+						s.setSessionBaselineAnchored(cidS, cs, baseDisk, hubStep, ext)
+						if curDisk > effHubStep {
+							effHubStep = curDisk
+						}
+						if ext > bestDiff {
+							bestDiff = ext
+							if convMtime > bestTS {
+								bestTS = convMtime
+							}
+						}
+					} else {
+						deltaHub := max(0, hubStep-base.baseHubStep)
+						expectedDiskSteps := base.steps + deltaHub
+						if expectedDiskSteps > effHubStep {
+							effHubStep = expectedDiskSteps
+						}
+						ext := base.externalDelta
+						if cs != base.sig {
+							if csSteps := s.getCachedConvSteps(cidS, cs); csSteps != nil {
+								deltaDisk := max(0, *csSteps-base.steps)
+								if deltaDisk > deltaHub {
+									if d := deltaDisk - deltaHub; d > ext {
+										ext = d
+									}
+									s.setSessionBaselineAnchored(cidS, cs, base.steps, base.baseHubStep, ext)
+								} else if ext == 0 {
+									// Pure Web-side advance or WAL checkpoint with zero external CLI divergence:
+									// re-anchor signature & step pair cleanly.
+									s.setSessionBaselineAnchored(cidS, cs, *csSteps, hubStep, 0)
+									if *csSteps > effHubStep {
+										effHubStep = *csSteps
+									}
+								} else {
+									// Never silently clear a previously observed external CLI divergence on Web advance.
+									s.setSessionBaselineAnchored(cidS, cs, base.steps, base.baseHubStep, ext)
+								}
+							}
+						}
+						if ext > bestDiff {
+							bestDiff = ext
+							if convMtime > bestTS {
+								bestTS = convMtime
 							}
 						}
 					}
@@ -1050,6 +1133,7 @@ func (s *Supervisor) queryCandidates(parentCtx context.Context) ([]candidateRow,
 	}
 	sqlWithSteps := "SELECT conversation_id, project_id, last_modified_time, step_count " + where + " ORDER BY last_modified_time DESC"
 	sqlLegacy := "SELECT conversation_id, project_id, last_modified_time " + where + " ORDER BY last_modified_time DESC"
+	const maxScanRawRows = 10000
 
 	type rawRow struct {
 		cid   string
@@ -1081,6 +1165,9 @@ func (s *Supervisor) queryCandidates(parentCtx context.Context) ([]candidateRow,
 
 		var out []rawRow
 		for rows.Next() {
+			if len(out) >= maxScanRawRows {
+				break
+			}
 			var cid, pid, rawTS sql.NullString
 			var rawSteps any
 			if hasSteps {
@@ -1189,6 +1276,35 @@ func (s *Supervisor) markLoaded(cid string) {
 	s.publishTrackedCIDsSnapshot()
 }
 
+func (s *Supervisor) triggerStateChange() {
+	if s.onStateChange == nil {
+		return
+	}
+	if s.deferTrackedCB {
+		s.deferredStateCB = true
+		return
+	}
+	s.onStateChange()
+}
+
+func (s *Supervisor) takeDeferredCallbacksLocked() ([]string, bool) {
+	tracked := s.deferredTracked
+	stateChanged := s.deferredStateCB
+	s.deferTrackedCB = false
+	s.deferredTracked = nil
+	s.deferredStateCB = false
+	return tracked, stateChanged
+}
+
+func (s *Supervisor) flushDeferredCallbacks(tracked []string, stateChanged bool) {
+	if len(tracked) > 0 {
+		s.fireTrackedCIDsCallback(tracked)
+	}
+	if stateChanged && s.onStateChange != nil {
+		s.onStateChange()
+	}
+}
+
 func (s *Supervisor) resetCacheForNewSession(session string) {
 	s.lastSession = session
 	s.sessionStartedAt = float64(time.Now().UnixNano()) / 1e9
@@ -1205,8 +1321,8 @@ func (s *Supervisor) resetCacheForNewSession(session string) {
 	s.loadedCIDsCache = map[string]bool{}
 	s.hubStepsCache = map[string]int{}
 	s.mu.Unlock()
-	if changed && s.onStateChange != nil {
-		s.onStateChange()
+	if changed {
+		s.triggerStateChange()
 	}
 }
 
@@ -1220,13 +1336,25 @@ func (s *Supervisor) updateStaleIfSameSession(expectedSession string, staleMap m
 	s.hubBusyCount = busyCount
 	s.mu.Unlock()
 	s.publishTrackedCIDsSnapshot()
-	if changed && s.onStateChange != nil {
-		s.onStateChange()
+	if changed {
+		s.triggerStateChange()
 	}
 	return true
 }
 
 func (s *Supervisor) setError(msg string) {
+	s.mu.Lock()
+	changed := s.lastError != msg
+	s.lastError = msg
+	s.mu.Unlock()
+	if changed {
+		s.triggerStateChange()
+	}
+}
+
+// setErrorUnlocked updates lastError from unlocked contexts (e.g. SyncOnce Phase B) without
+// touching syncMu-guarded deferTrackedCB/deferredStateCB flags.
+func (s *Supervisor) setErrorUnlocked(msg string) {
 	s.mu.Lock()
 	changed := s.lastError != msg
 	s.lastError = msg
@@ -1263,24 +1391,22 @@ func (s *Supervisor) pruneAttempted() {
 }
 
 // SyncOnce executes a single incremental sync cycle and returns the number of newly pre-warmed sessions.
+// Network RPCs run outside syncMu so concurrent PrewarmCID and RefreshAndInspect calls (e.g. during
+// takeover Execute) are never blocked by a 25s+ cold-start pre-warm batch.
 func (s *Supervisor) SyncOnce(ctx context.Context, force bool) int {
+	s.syncRunMu.Lock()
+	defer s.syncRunMu.Unlock()
+
+	// Phase A (locked): inspect DB signature, query candidates, and collect pending rows.
 	s.syncMu.Lock()
 	s.deferTrackedCB = true
 	s.deferredTracked = nil
-	loaded := s.syncOnceLocked(ctx, force)
-	pending := s.deferredTracked
-	s.deferTrackedCB = false
-	s.deferredTracked = nil
-	s.syncMu.Unlock()
-	if len(pending) > 0 {
-		s.fireTrackedCIDsCallback(pending)
-	}
-	return loaded
-}
-
-func (s *Supervisor) syncOnceLocked(ctx context.Context, force bool) int {
+	s.deferredStateCB = false
 	session := s.auth.GetSession()
 	if session == "" {
+		tracked, stateChanged := s.takeDeferredCallbacksLocked()
+		s.syncMu.Unlock()
+		s.flushDeferredCallbacks(tracked, stateChanged)
 		return 0
 	}
 	if session != s.lastSession {
@@ -1289,6 +1415,9 @@ func (s *Supervisor) syncOnceLocked(ctx context.Context, force bool) int {
 	}
 	sig := s.currentDBSig()
 	if sig.db == (fileSig{}) && sig.wal == (fileSig{}) {
+		tracked, stateChanged := s.takeDeferredCallbacksLocked()
+		s.syncMu.Unlock()
+		s.flushDeferredCallbacks(tracked, stateChanged)
 		return 0
 	}
 
@@ -1304,6 +1433,9 @@ func (s *Supervisor) syncOnceLocked(ctx context.Context, force bool) int {
 	hubWasBusy := s.hubBusyCount > 0
 	s.mu.Unlock()
 	if !force && s.lastDBSig != nil && *s.lastDBSig == sig && !hasDueRetry && !hubWasBusy {
+		tracked, stateChanged := s.takeDeferredCallbacksLocked()
+		s.syncMu.Unlock()
+		s.flushDeferredCallbacks(tracked, stateChanged)
 		return 0
 	}
 
@@ -1311,6 +1443,9 @@ func (s *Supervisor) syncOnceLocked(ctx context.Context, force bool) int {
 	if err != nil {
 		slog.Debug("read-only summary db query failed", "error", err)
 		s.setError("sqlite: " + err.Error())
+		tracked, stateChanged := s.takeDeferredCallbacksLocked()
+		s.syncMu.Unlock()
+		s.flushDeferredCallbacks(tracked, stateChanged)
 		return 0
 	}
 
@@ -1354,30 +1489,54 @@ func (s *Supervisor) syncOnceLocked(ctx context.Context, force bool) int {
 		if s.auth.GetSession() == session {
 			s.setError("")
 		}
+		tracked, stateChanged := s.takeDeferredCallbacksLocked()
+		s.syncMu.Unlock()
+		s.flushDeferredCallbacks(tracked, stateChanged)
 		return 0
 	}
+	phaseAEpoch := s.stateEpoch
+	phaseACB, phaseAState := s.takeDeferredCallbacksLocked()
+	s.syncMu.Unlock()
+	s.flushDeferredCallbacks(phaseACB, phaseAState)
 
+	// Phase B (unlocked): fetch live trajectory summaries from Hub.
 	resp, code, err := s.rpcPost(ctx, "GetAllCascadeTrajectories", map[string]any{}, session, 10*time.Second)
 	if err != nil {
 		if code == 401 || code == 403 {
 			s.auth.EnsureSessionToken(true)
+			s.syncMu.Lock()
+			if s.auth.GetSession() == session {
+				s.lastDBSig = nil
+			}
+			s.syncMu.Unlock()
 		}
 		if s.auth.GetSession() == session {
-			s.setError(classifyRPCErr(code, err))
+			s.setErrorUnlocked(classifyRPCErr(code, err))
 		}
 		return 0
 	}
 
+	// Phase C (locked): merge summaries, update stale map, and determine unloaded batch.
+	s.syncMu.Lock()
+	s.deferTrackedCB = true
+	s.deferredTracked = nil
+	s.deferredStateCB = false
 	if summaries, ok := resp["trajectorySummaries"].(map[string]any); ok {
 		if s.auth.GetSession() == session && session == s.lastSession {
-			s.updateHubStepsCache(summaries)
 			for k := range summaries {
 				s.markLoadedNoPublish(k)
 			}
-			s.publishTrackedCIDsSnapshot()
-			if !usedImmutable {
-				staleMap, busyCount := s.computeStaleWithConvDBs(summaries, dbSteps)
-				s.updateStaleIfSameSession(session, staleMap, busyCount)
+			// Guard against overwriting fresher hubStepsCache/staleByCID committed by a concurrent
+			// RefreshAndInspect or PrewarmCID while Phase B was in flight.
+			if s.stateEpoch == phaseAEpoch {
+				s.updateHubStepsCache(summaries)
+				s.publishTrackedCIDsSnapshot()
+				if !usedImmutable {
+					staleMap, busyCount := s.computeStaleWithConvDBs(summaries, dbSteps)
+					s.updateStaleIfSameSession(session, staleMap, busyCount)
+				}
+			} else {
+				s.publishTrackedCIDsSnapshot()
 			}
 		}
 	}
@@ -1389,25 +1548,33 @@ func (s *Supervisor) syncOnceLocked(ctx context.Context, force bool) int {
 		}
 	}
 	if len(toLoad) == 0 {
-		if !hasPendingEmpty && !usedImmutable && s.auth.GetSession() == session {
+		if !hasPendingEmpty && !usedImmutable && s.stateEpoch == phaseAEpoch && s.auth.GetSession() == session {
 			sigCopy := sig
 			s.lastDBSig = &sigCopy
 		}
 		if s.auth.GetSession() == session {
 			s.setError("")
 		}
+		tracked, stateChanged := s.takeDeferredCallbacksLocked()
+		s.syncMu.Unlock()
+		s.flushDeferredCallbacks(tracked, stateChanged)
 		return 0
 	}
+	phaseCCB, phaseCState := s.takeDeferredCallbacksLocked()
+	s.syncMu.Unlock()
+	s.flushDeferredCallbacks(phaseCCB, phaseCState)
 
+	// Phase D (unlocked): pre-warm up to maxLoadPerCycle unloaded candidates using a bounded worker pool.
 	var loadedIDs []string
 	lastBatchErr := ""
 	interrupted := false
 	deadline := time.Now().Add(25 * time.Second)
 	limit := min(len(toLoad), maxLoadPerCycle)
 
-	// Pre-warm up to maxLoadPerCycle unloaded candidates using a bounded worker pool.
 	type prewarmResult struct {
 		cand      candidateRow
+		preSig    convSig
+		preSteps  *int
 		attempted bool
 		code      int
 		err       error
@@ -1443,8 +1610,15 @@ func (s *Supervisor) syncOnceLocked(ctx context.Context, force bool) int {
 					results[idx] = prewarmResult{cand: batch[idx], attempted: false, err: context.Canceled}
 					continue
 				}
+				// Snapshot on-disk sig & step count BEFORE pre-warming so external CLI writes during
+				// GetCascadeTrajectory are never silently absorbed into the baseline as static offset.
+				preSig := getConvDBSig(s.convsDir, batch[idx].cid)
+				var preSteps *int
+				if !preSig.isZero() {
+					preSteps = ReadConvDBStepCount(filepath.Join(s.convsDir, batch[idx].cid+".db"))
+				}
 				code, err := s.rpcPostDiscard(batchCtx, "GetCascadeTrajectory", map[string]any{"cascadeId": batch[idx].cid}, liveSess, 8*time.Second)
-				results[idx] = prewarmResult{cand: batch[idx], attempted: true, code: code, err: err}
+				results[idx] = prewarmResult{cand: batch[idx], preSig: preSig, preSteps: preSteps, attempted: true, code: code, err: err}
 				if code == 401 || code == 403 {
 					authFailed.Store(true)
 					batchCancel()
@@ -1455,12 +1629,15 @@ func (s *Supervisor) syncOnceLocked(ctx context.Context, force bool) int {
 	wg.Wait()
 	batchCancel()
 
+	// Phase E (locked): commit batch outcomes, baselines, and DB signature.
+	s.syncMu.Lock()
+	s.deferTrackedCB = true
+	s.deferredTracked = nil
+	s.deferredStateCB = false
 	authRefreshTriggered := false
 	attemptNow := time.Now()
+	sameSess := s.auth.GetSession() == session && session == s.lastSession
 	for _, res := range results {
-		if res.attempted {
-			s.attempted[res.cand.cid] = attemptRecord{rawTS: res.cand.rawTS, at: attemptNow}
-		}
 		if res.err != nil {
 			if errors.Is(res.err, context.Canceled) || errors.Is(res.err, context.DeadlineExceeded) {
 				interrupted = true
@@ -1473,14 +1650,24 @@ func (s *Supervisor) syncOnceLocked(ctx context.Context, force bool) int {
 					s.auth.EnsureSessionToken(true)
 				}
 				interrupted = true
+				continue
+			}
+			if res.attempted && sameSess {
+				s.attempted[res.cand.cid] = attemptRecord{rawTS: res.cand.rawTS, at: attemptNow}
 			}
 			continue
 		}
-		s.markLoadedNoPublish(res.cand.cid)
-		cs := getConvDBSig(s.convsDir, res.cand.cid)
-		if !cs.isZero() {
-			if csteps := s.getCachedConvSteps(res.cand.cid, cs); csteps != nil {
-				s.setSessionBaseline(res.cand.cid, cs, *csteps)
+		if res.attempted && sameSess {
+			s.attempted[res.cand.cid] = attemptRecord{rawTS: res.cand.rawTS, at: attemptNow}
+		}
+		if sameSess {
+			s.markLoadedNoPublish(res.cand.cid)
+			if s.stateEpoch == phaseAEpoch && !res.preSig.isZero() && res.preSteps != nil {
+				// Never overwrite a newer anchored baseline or observed external divergence written
+				// by a concurrent RefreshAndInspect or PrewarmCID while Phase D was running unlocked.
+				if cur, ok := s.sessionBaseline.Get(res.cand.cid); !ok || (!cur.hasHubBase && cur.externalDelta == 0) {
+					s.setSessionBaseline(res.cand.cid, res.preSig, *res.preSteps)
+				}
 			}
 		}
 		short := res.cand.cid
@@ -1490,7 +1677,7 @@ func (s *Supervisor) syncOnceLocked(ctx context.Context, force bool) int {
 		loadedIDs = append(loadedIDs, short)
 	}
 
-	if len(loadedIDs) > 0 {
+	if len(loadedIDs) > 0 && sameSess {
 		s.publishTrackedCIDsSnapshot()
 	}
 
@@ -1505,9 +1692,7 @@ func (s *Supervisor) syncOnceLocked(ctx context.Context, force bool) int {
 			s.lastSyncAt = &nowF
 			s.lastError = lastBatchErr
 			s.mu.Unlock()
-			if s.onStateChange != nil {
-				s.onStateChange()
-			}
+			s.triggerStateChange()
 		}
 	} else if s.auth.GetSession() == session {
 		s.setError(lastBatchErr)
@@ -1518,12 +1703,15 @@ func (s *Supervisor) syncOnceLocked(ctx context.Context, force bool) int {
 	s.hasMoreToLoad = morePending
 	s.mu.Unlock()
 
-	if !interrupted && len(toLoad) <= maxLoadPerCycle && !hasPendingEmpty && !usedImmutable && s.auth.GetSession() == session {
+	if !interrupted && len(toLoad) <= maxLoadPerCycle && !hasPendingEmpty && !usedImmutable && s.stateEpoch == phaseAEpoch && sameSess {
 		sigCopy := sig
 		s.lastDBSig = &sigCopy
-	} else if s.auth.GetSession() == session {
+	} else if sameSess {
 		s.lastDBSig = nil
 	}
+	phaseECB, phaseEState := s.takeDeferredCallbacksLocked()
+	s.syncMu.Unlock()
+	s.flushDeferredCallbacks(phaseECB, phaseEState)
 	return loadedCount
 }
 
@@ -1556,21 +1744,29 @@ func (s *Supervisor) PrewarmCID(ctx context.Context, cid string) bool {
 		}
 	}
 	var tracked []string
+	var stateChanged bool
 	var ok bool
 	s.syncMu.Lock()
+	s.deferTrackedCB = true
+	s.deferredTracked = nil
+	s.deferredStateCB = false
 	if s.auth.GetSession() == session {
 		if s.lastSession != session {
 			s.resetCacheForNewSession(session)
 		}
+		s.stateEpoch++
 		s.markLoadedNoPublish(cidS)
 		tracked = s.computeTrackedCIDsSnapshotLocked()
 		s.lastDBSig = nil
 		ok = true
 	}
+	deferredTracked, deferredState := s.takeDeferredCallbacksLocked()
 	s.syncMu.Unlock()
-	if len(tracked) > 0 {
-		s.fireTrackedCIDsCallback(tracked)
+	if len(tracked) == 0 {
+		tracked = deferredTracked
 	}
+	stateChanged = deferredState
+	s.flushDeferredCallbacks(tracked, stateChanged)
 	return ok
 }
 
@@ -1590,6 +1786,9 @@ func (s *Supervisor) RefreshAndInspect(ctx context.Context) map[string]any {
 	usedImmutable := false
 	dbQueryFailed := false
 	s.syncMu.Lock()
+	s.deferTrackedCB = true
+	s.deferredTracked = nil
+	s.deferredStateCB = false
 	if s.lastSession != session {
 		s.resetCacheForNewSession(session)
 	}
@@ -1604,7 +1803,9 @@ func (s *Supervisor) RefreshAndInspect(ctx context.Context) map[string]any {
 		}
 		usedImmutable = s.lastQueryImmutable
 	}
+	refreshTracked, refreshState := s.takeDeferredCallbacksLocked()
 	s.syncMu.Unlock()
+	s.flushDeferredCallbacks(refreshTracked, refreshState)
 
 	liveSess := s.auth.GetSession()
 	if liveSess == "" {
@@ -1629,6 +1830,12 @@ func (s *Supervisor) RefreshAndInspect(ctx context.Context) map[string]any {
 
 	// Pre-warm a small bounded batch of unloaded recent sessions (up to 4s) so manual refresh still picks up new CLI sessions promptly.
 	synced := 0
+	type prewarmedBase struct {
+		cid   string
+		sig   convSig
+		steps int
+	}
+	var prewarmedBases []prewarmedBase
 	if !dbQueryFailed && len(cands) > 0 {
 		var toLoad []candidateRow
 		for _, c := range cands {
@@ -1645,16 +1852,19 @@ func (s *Supervisor) RefreshAndInspect(ctx context.Context) map[string]any {
 				if pwCtx.Err() != nil {
 					break
 				}
+				preSig := getConvDBSig(s.convsDir, c.cid)
+				var preSteps *int
+				if !preSig.isZero() {
+					preSteps = ReadConvDBStepCount(filepath.Join(s.convsDir, c.cid+".db"))
+				}
 				if _, perr := s.rpcPostDiscard(pwCtx, "GetCascadeTrajectory", map[string]any{"cascadeId": c.cid}, liveSess, 3*time.Second); perr == nil {
 					synced++
 					s.syncMu.Lock()
 					if s.auth.GetSession() == liveSess {
 						s.markLoadedNoPublish(c.cid)
-						cs := getConvDBSig(s.convsDir, c.cid)
-						if !cs.isZero() {
-							if csteps := s.getCachedConvSteps(c.cid, cs); csteps != nil {
-								s.setSessionBaseline(c.cid, cs, *csteps)
-							}
+						if !preSig.isZero() && preSteps != nil {
+							s.setSessionBaseline(c.cid, preSig, *preSteps)
+							prewarmedBases = append(prewarmedBases, prewarmedBase{cid: c.cid, sig: preSig, steps: *preSteps})
 						}
 					}
 					s.syncMu.Unlock()
@@ -1677,12 +1887,21 @@ func (s *Supervisor) RefreshAndInspect(ctx context.Context) map[string]any {
 	var stateChanged bool
 
 	s.syncMu.Lock()
+	s.deferTrackedCB = true
+	s.deferredTracked = nil
+	s.deferredStateCB = false
 	if s.lastSession != liveSess && s.auth.GetSession() == liveSess {
 		s.resetCacheForNewSession(liveSess)
+		for _, pb := range prewarmedBases {
+			s.markLoadedNoPublish(pb.cid)
+			s.setSessionBaseline(pb.cid, pb.sig, pb.steps)
+		}
 	}
 	sameEpoch := s.auth.GetSession() == liveSess && liveSess == s.lastSession
 	if !sameEpoch {
+		defTracked, defState := s.takeDeferredCallbacksLocked()
 		s.syncMu.Unlock()
+		s.flushDeferredCallbacks(defTracked, defState)
 		reason := "hub_not_ready"
 		if s.auth.GetSession() != "" {
 			reason = "hub_session_changed"
@@ -1690,6 +1909,7 @@ func (s *Supervisor) RefreshAndInspect(ctx context.Context) map[string]any {
 		return map[string]any{"ok": false, "reason": reason}
 	}
 
+	s.stateEpoch++
 	for cid := range summaries {
 		s.markLoadedNoPublish(cid)
 	}
@@ -1708,7 +1928,9 @@ func (s *Supervisor) RefreshAndInspect(ctx context.Context) map[string]any {
 			s.hubBusyCount = busyCount
 			s.mu.Unlock()
 		}
+		defTracked, defState := s.takeDeferredCallbacksLocked()
 		s.syncMu.Unlock()
+		s.flushDeferredCallbacks(defTracked, defState)
 		return map[string]any{"ok": false, "reason": "db_unavailable", "hub_busy_count": busyCount}
 	}
 
@@ -1730,15 +1952,20 @@ func (s *Supervisor) RefreshAndInspect(ctx context.Context) map[string]any {
 				staleMap[k] = v
 			}
 			s.mu.Unlock()
+			trackedToNotify = s.computeTrackedCIDsSnapshotLocked()
 		}
 	}
+	defTracked, defState := s.takeDeferredCallbacksLocked()
 	s.syncMu.Unlock()
 
 	// Invoke external callbacks after releasing syncMu to prevent blocking concurrent syncs or deadlocks.
+	if len(trackedToNotify) == 0 {
+		trackedToNotify = defTracked
+	}
 	if len(trackedToNotify) > 0 {
 		s.fireTrackedCIDsCallback(trackedToNotify)
 	}
-	if stateChanged && s.onStateChange != nil {
+	if (stateChanged || defState) && s.onStateChange != nil {
 		s.onStateChange()
 	}
 
@@ -1756,14 +1983,17 @@ func (s *Supervisor) Start(parent context.Context) {
 		return
 	}
 	ctx, cancel := context.WithCancel(parent)
+	doneCh := make(chan struct{})
+	s.mu.Lock()
 	s.cancel = cancel
-	s.doneCh = make(chan struct{})
+	s.doneCh = doneCh
+	s.mu.Unlock()
 	interval := time.Duration(s.cfg.Sync.IntervalSecs * float64(time.Second))
 	if interval < time.Second {
 		interval = time.Second
 	}
 	go func() {
-		defer close(s.doneCh)
+		defer close(doneCh)
 		slog.Info("summary sync started", "interval", interval.String(), "lookback_days", s.cfg.Sync.LookbackDays, "db", s.dbPath)
 		forceNext := false
 		// Honor any TriggerNow queued before Start began the loop.
@@ -1802,12 +2032,16 @@ func (s *Supervisor) Start(parent context.Context) {
 }
 
 func (s *Supervisor) Stop() {
-	if s.cancel != nil {
-		s.cancel()
+	s.mu.Lock()
+	cancel := s.cancel
+	doneCh := s.doneCh
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
-	if s.doneCh != nil {
+	if doneCh != nil {
 		select {
-		case <-s.doneCh:
+		case <-doneCh:
 		case <-time.After(3 * time.Second):
 		}
 	}

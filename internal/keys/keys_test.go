@@ -6,7 +6,6 @@ import (
 	"crypto/sha1"
 	"encoding/base64"
 	"fmt"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -159,12 +158,7 @@ func TestLockKeyACLAndDirPermissions(t *testing.T) {
 		return
 	}
 
-	// Windows: verify icacls failure logs slog.Warn before falling back to PowerShell.
-	var logBuf bytes.Buffer
-	prev := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})))
-	defer slog.SetDefault(prev)
-
+	// Windows: verify native Win32 SetSecurityInfo succeeds even when icacls/powershell are absent from PATH.
 	emptyDir := filepath.Join(tmp, "empty-win")
 	if err := os.MkdirAll(emptyDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -173,9 +167,8 @@ func TestLockKeyACLAndDirPermissions(t *testing.T) {
 	t.Setenv("WINDIR", emptyDir)
 	t.Setenv("PATH", emptyDir)
 
-	_ = LockKeyACL(keyPath, true)
-	if !strings.Contains(logBuf.String(), "icacls") {
-		t.Fatalf("expected slog warning about icacls fallback, got: %q", logBuf.String())
+	if err := LockKeyACL(keyPath, true); err != nil {
+		t.Fatalf("expected native Win32 LockKeyACL to succeed without icacls/powershell, got: %v", err)
 	}
 }
 
@@ -336,5 +329,31 @@ func TestMergeKnownHostsReplacesHashedEntry(t *testing.T) {
 	}
 	if !strings.Contains(merged, expected) || !strings.Contains(merged, "other.example.com") {
 		t.Fatalf("merged known_hosts missing expected or unrelated entry:\n%s", merged)
+	}
+}
+
+func TestEnsureKnownHostsFailsClosedOnOversizedFile(t *testing.T) {
+	tmp := t.TempDir()
+	kh := filepath.Join(tmp, "known_hosts")
+	oversized := bytes.Repeat([]byte("other.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOTHER\n"), 10000) // > 512KB
+	if err := os.WriteFile(kh, oversized, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.SSH.Host = "tunnel.example.com"
+	cfg.SSH.HostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINEWKEY"
+	paths := &config.ResolvedPaths{
+		SSHKnownHostsPath:     kh,
+		SSHKnownHostsExplicit: true,
+	}
+	if _, err := EnsureKnownHosts(cfg, paths); err == nil {
+		t.Fatal("expected EnsureKnownHosts to fail closed on >512KB known_hosts")
+	}
+	after, err := os.ReadFile(kh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != len(oversized) {
+		t.Fatalf("oversized known_hosts was modified/truncated: got %d bytes, want %d", len(after), len(oversized))
 	}
 }
