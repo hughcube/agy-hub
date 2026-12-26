@@ -33,12 +33,12 @@ server {
         proxy_pass http://agy_hub_tunnel;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
 
         gunzip on;
         proxy_set_header Accept-Encoding "gzip";
         proxy_cache agy_static;
-        proxy_cache_key "$scheme$host$request_uri";
+        proxy_cache_key "$scheme$http_host$request_uri";
         proxy_cache_valid 200 30d;
         proxy_ignore_headers Vary;
         proxy_cache_lock on;
@@ -55,7 +55,7 @@ server {
         proxy_pass http://agy_hub_tunnel;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
         proxy_buffering off;
         proxy_read_timeout 15s;
     }
@@ -66,7 +66,7 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $connection_upgrade;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
         proxy_buffering off;
         proxy_request_buffering off;
         proxy_read_timeout 3600s;

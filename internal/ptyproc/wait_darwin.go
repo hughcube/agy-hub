@@ -29,11 +29,12 @@ func waitBeforeReap(pid int) bool {
 			continue
 		}
 		if err != nil {
-			return false
+			// ESRCH means pid already exited into zombie state before EV_ADD; cmd.Wait() has not reaped it yet.
+			return err == unix.ESRCH
 		}
 		if n > 0 {
 			if ev[0].Flags&unix.EV_ERROR != 0 {
-				return false
+				return ev[0].Data == int64(unix.ESRCH)
 			}
 			return true
 		}

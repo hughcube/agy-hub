@@ -6,7 +6,9 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"sort"
 	"strconv"
@@ -390,7 +392,14 @@ func (p *PTYProcess) TerminateTree(grace time.Duration) {
 	}
 	if hProc != 0 && p.isAliveRaw() {
 		tkCtx, tkCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		cmd := exec.CommandContext(tkCtx, "taskkill", "/F", "/T", "/PID", strconv.Itoa(pid))
+		taskkillExe := "taskkill.exe"
+		if sr := strings.TrimSpace(os.Getenv("SystemRoot")); sr != "" {
+			cand := filepath.Join(sr, "System32", "taskkill.exe")
+			if _, serr := os.Stat(cand); serr == nil {
+				taskkillExe = cand
+			}
+		}
+		cmd := exec.CommandContext(tkCtx, taskkillExe, "/F", "/T", "/PID", strconv.Itoa(pid))
 		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
 		_ = cmd.Run()
 		tkCancel()

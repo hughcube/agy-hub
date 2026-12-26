@@ -759,7 +759,7 @@ func Load(ov Overrides, validate bool) (*Config, *ResolvedPaths, error) {
 
 // LoadStrict reads config from disk with explicit missing-file handling, applies env & CLI overrides, resolves all paths, and validates.
 func LoadStrict(configPath string, explicitConfig bool, ov Overrides, validate bool) (*Config, *ResolvedPaths, error) {
-	cfg, homeDir, cfgFile, explicitSSHEnabled, err := loadRawConfig(configPath, explicitConfig, ov)
+	cfg, homeDir, cfgFile, explicitSSHEnabled, launchModeOverridden, err := loadRawConfig(configPath, explicitConfig, ov)
 	if err != nil {
 		return nil, nil, asValidationErr(err)
 	}
@@ -769,9 +769,10 @@ func LoadStrict(configPath string, explicitConfig bool, ov Overrides, validate b
 		}
 	}
 	normalizeConfig(cfg)
-	// When ssh.enabled is omitted from config.json, derive it cleanly from launch_mode so
-	// setting launch_mode="tunnel" does not silently fail due to a redundant boolean toggle.
-	if !explicitSSHEnabled {
+	// When ssh.enabled is omitted from config.json (or CLI/env explicitly overrides launch_mode),
+	// derive it cleanly from launch_mode so enabling tunnel mode via CLI or AGY_HUB_LAUNCH_MODE
+	// does not silently stall on a stale false toggle in config.json.
+	if !explicitSSHEnabled || launchModeOverridden {
 		cfg.SSH.Enabled = cfg.LaunchMode == "tunnel"
 	}
 
@@ -788,14 +789,14 @@ func LoadStrict(configPath string, explicitConfig bool, ov Overrides, validate b
 // LoadForValidate loads config from disk, validates raw control characters before normalization,
 // resolves paths, and collects every validation error across all sections.
 func LoadForValidate(cfgFile string, explicitConfig bool, ov Overrides) (*Config, *ResolvedPaths, []error) {
-	cfg, homeDir, resolvedCfgFile, explicitSSHEnabled, err := loadRawConfig(cfgFile, explicitConfig, ov)
+	cfg, homeDir, resolvedCfgFile, explicitSSHEnabled, launchModeOverridden, err := loadRawConfig(cfgFile, explicitConfig, ov)
 	if err != nil {
 		return nil, nil, []error{asValidationErr(err)}
 	}
 	var errs []error
 	errs = append(errs, checkRawControlCharsAll(cfg)...)
 	normalizeConfig(cfg)
-	if !explicitSSHEnabled {
+	if !explicitSSHEnabled || launchModeOverridden {
 		cfg.SSH.Enabled = cfg.LaunchMode == "tunnel"
 	}
 
@@ -810,7 +811,7 @@ func LoadForValidate(cfgFile string, explicitConfig bool, ov Overrides) (*Config
 	return cfg, paths, errs
 }
 
-func loadRawConfig(configPath string, explicitConfig bool, ov Overrides) (*Config, string, string, bool, error) {
+func loadRawConfig(configPath string, explicitConfig bool, ov Overrides) (*Config, string, string, bool, bool, error) {
 	homeDir := DefaultHomeDir()
 	if ov.HomeDir != "" {
 		homeDir = ExpandPath(ov.HomeDir, "")
@@ -832,7 +833,7 @@ func loadRawConfig(configPath string, explicitConfig bool, ov Overrides) (*Confi
 		// Strip optional UTF-8 BOM (common when edited with Windows Notepad or PowerShell 5.1).
 		data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
 		if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
-			return nil, "", "", false, asValidationErr(fmt.Errorf("config root in %s must be a JSON object", cfgFile))
+			return nil, "", "", false, false, asValidationErr(fmt.Errorf("config root in %s must be a JSON object", cfgFile))
 		}
 		decCfg := configDecode{
 			LaunchMode: cfg.LaunchMode,
@@ -876,20 +877,20 @@ func loadRawConfig(configPath string, explicitConfig bool, ov Overrides) (*Confi
 		dec := json.NewDecoder(bytes.NewReader(data))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&decCfg); err != nil {
-			return nil, "", "", false, asValidationErr(fmt.Errorf("failed to parse config %s: %w", cfgFile, err))
+			return nil, "", "", false, false, asValidationErr(fmt.Errorf("failed to parse config %s: %w", cfgFile, err))
 		}
 		var trailing any
 		if err := dec.Decode(&trailing); err != io.EOF {
-			return nil, "", "", false, asValidationErr(fmt.Errorf("unexpected trailing JSON content in %s", cfgFile))
+			return nil, "", "", false, false, asValidationErr(fmt.Errorf("unexpected trailing JSON content in %s", cfgFile))
 		}
 		var rawAny any
 		rawDec := json.NewDecoder(bytes.NewReader(data))
 		rawDec.UseNumber()
 		if err := rawDec.Decode(&rawAny); err != nil {
-			return nil, "", "", false, asValidationErr(fmt.Errorf("failed to inspect config %s: %w", cfgFile, err))
+			return nil, "", "", false, false, asValidationErr(fmt.Errorf("failed to inspect config %s: %w", cfgFile, err))
 		}
 		if err := rejectUnexpectedNulls(rawAny, "", false); err != nil {
-			return nil, "", "", false, asValidationErr(err)
+			return nil, "", "", false, false, asValidationErr(err)
 		}
 
 		cfg.LaunchMode = decCfg.LaunchMode
@@ -969,16 +970,17 @@ func loadRawConfig(configPath string, explicitConfig bool, ov Overrides) (*Confi
 			cfg.Sync.Enabled = false
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, "", "", false, asValidationErr(fmt.Errorf("failed to read config %s: %w", cfgFile, err))
+		return nil, "", "", false, false, asValidationErr(fmt.Errorf("failed to read config %s: %w", cfgFile, err))
 	} else if explicitConfig {
-		return nil, "", "", false, asValidationErr(fmt.Errorf("config file not found: %s", cfgFile))
+		return nil, "", "", false, false, asValidationErr(fmt.Errorf("config file not found: %s", cfgFile))
 	}
 
+	launchModeOverridden := strings.TrimSpace(os.Getenv("AGY_HUB_LAUNCH_MODE")) != "" || strings.TrimSpace(ov.LaunchMode) != ""
 	if err := applyEnvOverrides(cfg, &ov); err != nil {
-		return nil, "", "", false, err
+		return nil, "", "", false, false, err
 	}
 	applyCLIOverrides(cfg, ov)
-	return cfg, homeDir, cfgFile, explicitSSHEnabled, nil
+	return cfg, homeDir, cfgFile, explicitSSHEnabled, launchModeOverridden, nil
 }
 
 func rejectUnexpectedNulls(v any, path string, inHubEnv bool) error {
@@ -1026,7 +1028,7 @@ func expandPathAbsFromCWD(raw string) string {
 }
 
 func applyEnvOverrides(cfg *Config, ov *Overrides) error {
-	if v := strings.TrimSpace(os.Getenv("AGY_HUB_LAUNCH_MODE")); v != "" && ov.LaunchMode == "" {
+	if v := strings.TrimSpace(os.Getenv("AGY_HUB_LAUNCH_MODE")); v != "" && strings.TrimSpace(ov.LaunchMode) == "" {
 		cfg.LaunchMode = v
 	}
 	if v := strings.TrimSpace(os.Getenv("AGY_HUB_BIN")); v != "" && ov.AgyBin == "" {
@@ -1065,8 +1067,8 @@ func applyEnvOverrides(cfg *Config, ov *Overrides) error {
 }
 
 func applyCLIOverrides(cfg *Config, ov Overrides) {
-	if ov.LaunchMode != "" {
-		cfg.LaunchMode = ov.LaunchMode
+	if v := strings.TrimSpace(ov.LaunchMode); v != "" {
+		cfg.LaunchMode = v
 	}
 	if ov.AgyBin != "" {
 		cfg.AgyBin = expandPathAbsFromCWD(ov.AgyBin)
@@ -1557,7 +1559,7 @@ func (c *Config) validateSSH(paths *ResolvedPaths) []error {
 			{"ssh.key_path", paths.SSHKeyPath},
 			{"ssh.known_hosts_path", paths.SSHKnownHostsPath},
 		} {
-			if strings.ContainsAny(item.pval, "\r\n\x00\"") || strings.HasPrefix(strings.TrimSpace(item.pval), "-") || strings.Contains(item.pval, "%") {
+			if strings.ContainsAny(item.pval, "\r\n\x00\"") || strings.HasPrefix(strings.TrimSpace(item.pval), "-") {
 				errs = append(errs, fmt.Errorf("%s contains unsafe characters: %q", item.name, item.pval))
 			}
 		}

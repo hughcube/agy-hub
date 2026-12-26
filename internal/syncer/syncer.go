@@ -2,11 +2,13 @@ package syncer
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"log/slog"
 	"math"
@@ -109,13 +111,99 @@ type attemptRecord struct {
 type convStepCacheEntry struct {
 	sig   convSig
 	steps int
-	order uint64
 }
 
 type baselineEntry struct {
 	sig   convSig
 	steps int
-	order uint64
+}
+
+type lruItem[V any] struct {
+	key string
+	val V
+}
+
+// lruCache is an O(1) bounded LRU map mirroring Python OrderedDict semantics.
+type lruCache[V any] struct {
+	cap   int
+	order *list.List
+	items map[string]*list.Element
+}
+
+func newLRUCache[V any](capacity int) *lruCache[V] {
+	return &lruCache[V]{
+		cap:   capacity,
+		order: list.New(),
+		items: make(map[string]*list.Element, min(capacity, 64)),
+	}
+}
+
+func (c *lruCache[V]) Len() int {
+	if c == nil {
+		return 0
+	}
+	return len(c.items)
+}
+
+func (c *lruCache[V]) Has(k string) bool {
+	if c == nil {
+		return false
+	}
+	_, ok := c.items[k]
+	return ok
+}
+
+func (c *lruCache[V]) Get(k string) (V, bool) {
+	var zero V
+	if c == nil {
+		return zero, false
+	}
+	el, ok := c.items[k]
+	if !ok {
+		return zero, false
+	}
+	c.order.MoveToBack(el)
+	return el.Value.(*lruItem[V]).val, true
+}
+
+func (c *lruCache[V]) Put(k string, v V) {
+	if c == nil {
+		return
+	}
+	if el, ok := c.items[k]; ok {
+		el.Value.(*lruItem[V]).val = v
+		c.order.MoveToBack(el)
+		return
+	}
+	el := c.order.PushBack(&lruItem[V]{key: k, val: v})
+	c.items[k] = el
+	for c.cap > 0 && len(c.items) > c.cap {
+		front := c.order.Front()
+		if front == nil {
+			break
+		}
+		c.order.Remove(front)
+		delete(c.items, front.Value.(*lruItem[V]).key)
+	}
+}
+
+func (c *lruCache[V]) Clear() {
+	if c == nil {
+		return
+	}
+	c.order.Init()
+	clear(c.items)
+}
+
+func (c *lruCache[V]) ReverseKeys() []string {
+	if c == nil || len(c.items) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(c.items))
+	for el := c.order.Back(); el != nil; el = el.Prev() {
+		out = append(out, el.Value.(*lruItem[V]).key)
+	}
+	return out
 }
 
 type candidateRow struct {
@@ -157,6 +245,10 @@ func getConvDBSig(convsDir, cid string) convSig {
 }
 
 func sqliteURI(path string, immutable bool) string {
+	return sqliteURIWithTimeout(path, immutable, 1000)
+}
+
+func sqliteURIWithTimeout(path string, immutable bool, busyTimeoutMs int) string {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		abs = path
@@ -165,8 +257,11 @@ func sqliteURI(path string, immutable bool) string {
 	if !strings.HasPrefix(slashed, "/") {
 		slashed = "/" + slashed
 	}
+	if busyTimeoutMs <= 0 {
+		busyTimeoutMs = 1000
+	}
 	u := url.URL{Scheme: "file", Path: slashed}
-	q := "mode=ro&_pragma=busy_timeout(1000)"
+	q := fmt.Sprintf("mode=ro&_pragma=busy_timeout(%d)", busyTimeoutMs)
 	if immutable {
 		q += "&immutable=1"
 	}
@@ -204,7 +299,7 @@ func ReadConvDBStepCountEx(dbPath string) (steps *int, usedImmutable bool) {
 		return n, false
 	}
 	low := strings.ToLower(err.Error())
-	if strings.Contains(low, "locked") || strings.Contains(low, "busy") {
+	if errors.Is(err, context.DeadlineExceeded) || strings.Contains(low, "locked") || strings.Contains(low, "busy") {
 		return nil, false
 	}
 	n, err = query(true)
@@ -363,12 +458,13 @@ type Supervisor struct {
 	lastSession        string
 	sessionStartedAt   float64
 	lastDBSig          *dbFullSig
-	knownLoaded        map[string]uint64
-	lruClock           uint64
+	knownLoaded        *lruCache[struct{}]
 	attempted          map[string]attemptRecord
 	lastTriggerAt      time.Time
-	convStepCache      map[string]convStepCacheEntry
-	sessionBaseline    map[string]baselineEntry
+	convStepCache      *lruCache[convStepCacheEntry]
+	sessionBaseline    *lruCache[baselineEntry]
+	deferTrackedCB     bool
+	deferredTracked    []string
 
 	loadedTotal        int
 	lastSyncAt         *float64
@@ -404,10 +500,10 @@ func NewSupervisor(
 			Timeout: 10 * time.Second,
 		},
 		wakeCh:          make(chan struct{}, 1),
-		knownLoaded:     map[string]uint64{},
+		knownLoaded:     newLRUCache[struct{}](maxKnownLoaded),
 		attempted:       map[string]attemptRecord{},
-		convStepCache:   map[string]convStepCacheEntry{},
-		sessionBaseline: map[string]baselineEntry{},
+		convStepCache:   newLRUCache[convStepCacheEntry](maxConvStepCache),
+		sessionBaseline: newLRUCache[baselineEntry](maxSessionConvBaseline),
 		lastDBSteps:     map[string]dbStepInfo{},
 		staleByCID:      map[string]staleEntry{},
 		loadedCIDsCache: map[string]bool{},
@@ -572,7 +668,19 @@ func (s *Supervisor) updateHubStepsCache(summaries map[string]any) {
 	s.mu.Unlock()
 }
 
-func (s *Supervisor) publishTrackedCIDsSnapshot() {
+func (s *Supervisor) fireTrackedCIDsCallback(cids []string) {
+	if len(cids) == 0 || s.onTrackedCIDsReady == nil {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Warn("onTrackedCIDsReady callback panicked", "panic", r)
+		}
+	}()
+	s.onTrackedCIDsReady(cids)
+}
+
+func (s *Supervisor) computeTrackedCIDsSnapshotLocked() []string {
 	s.mu.Lock()
 	staleCopy := make(map[string]staleEntry, len(s.staleByCID))
 	for k, v := range s.staleByCID {
@@ -610,17 +718,11 @@ func (s *Supervisor) publishTrackedCIDsSnapshot() {
 		return recentDB[i].cid < recentDB[j].cid
 	})
 
-	type lk struct {
-		cid string
-		ord uint64
-	}
-	loadedList := make([]lk, 0, len(s.knownLoaded))
-	loadedSet := make(map[string]bool, len(s.knownLoaded))
-	for k, ord := range s.knownLoaded {
-		loadedList = append(loadedList, lk{k, ord})
+	loadedKeys := s.knownLoaded.ReverseKeys()
+	loadedSet := make(map[string]bool, len(loadedKeys))
+	for _, k := range loadedKeys {
 		loadedSet[k] = true
 	}
-	sort.Slice(loadedList, func(i, j int) bool { return loadedList[i].ord > loadedList[j].ord })
 
 	out := make([]string, 0, 256)
 	seen := map[string]bool{}
@@ -637,8 +739,8 @@ func (s *Supervisor) publishTrackedCIDsSnapshot() {
 	for _, x := range recentDB {
 		add(x.cid)
 	}
-	for _, x := range loadedList {
-		add(x.cid)
+	for _, cid := range loadedKeys {
+		add(cid)
 	}
 
 	s.mu.Lock()
@@ -655,19 +757,32 @@ func (s *Supervisor) publishTrackedCIDsSnapshot() {
 	s.loadedCIDsCache = loadedSet
 	s.mu.Unlock()
 
-	if changed && len(out) > 0 && s.onTrackedCIDsReady != nil {
+	if changed && len(out) > 0 {
 		cp := make([]string, len(out))
 		copy(cp, out)
-		s.onTrackedCIDsReady(cp)
+		return cp
 	}
+	return nil
+}
+
+func (s *Supervisor) publishTrackedCIDsSnapshot() {
+	cp := s.computeTrackedCIDsSnapshotLocked()
+	if len(cp) == 0 {
+		return
+	}
+	if s.deferTrackedCB {
+		s.deferredTracked = cp
+		return
+	}
+	s.fireTrackedCIDsCallback(cp)
 }
 
 func (s *Supervisor) currentDBSig() dbFullSig {
 	dirSig := statFileSig(s.convsDir)
 	var tc trackedConvsSig
 	tc.dirSig = dirSig
-	if dirSig != (fileSig{}) && len(s.knownLoaded) > 0 {
-		for cid := range s.knownLoaded {
+	if dirSig != (fileSig{}) && s.knownLoaded.Len() > 0 {
+		for cid := range s.knownLoaded.items {
 			if strings.Contains(cid, "..") || !safeCIDRe.MatchString(cid) {
 				continue
 			}
@@ -683,7 +798,10 @@ func (s *Supervisor) currentDBSig() dbFullSig {
 			if mt > tc.maxMT {
 				tc.maxMT = mt
 			}
-			tc.acc ^= uint64(cs.db.mtimeNS)*1099511628211 ^ uint64(cs.db.size)*1469598103934665603 ^ uint64(cs.wal.mtimeNS) ^ uint64(cs.wal.size)
+			h := fnv.New64a()
+			_, _ = h.Write([]byte(cid))
+			cidHash := h.Sum64()
+			tc.acc ^= cidHash ^ (uint64(cs.db.mtimeNS) * 1099511628211) ^ (uint64(cs.db.size) * 1469598103934665603) ^ uint64(cs.wal.mtimeNS) ^ uint64(cs.wal.size)
 		}
 	}
 	return dbFullSig{
@@ -694,26 +812,11 @@ func (s *Supervisor) currentDBSig() dbFullSig {
 }
 
 func (s *Supervisor) setSessionBaseline(cid string, sig convSig, steps int) {
-	s.lruClock++
-	s.sessionBaseline[cid] = baselineEntry{sig: sig, steps: steps, order: s.lruClock}
-	if len(s.sessionBaseline) > maxSessionConvBaseline {
-		var oldestKey string
-		var oldestOrd uint64 = ^uint64(0)
-		for k, v := range s.sessionBaseline {
-			if v.order < oldestOrd {
-				oldestOrd = v.order
-				oldestKey = k
-			}
-		}
-		delete(s.sessionBaseline, oldestKey)
-	}
+	s.sessionBaseline.Put(cid, baselineEntry{sig: sig, steps: steps})
 }
 
 func (s *Supervisor) getCachedConvSteps(cid string, sig convSig) *int {
-	if hit, ok := s.convStepCache[cid]; ok && hit.sig == sig {
-		s.lruClock++
-		hit.order = s.lruClock
-		s.convStepCache[cid] = hit
+	if hit, ok := s.convStepCache.Get(cid); ok && hit.sig == sig {
 		v := hit.steps
 		return &v
 	}
@@ -721,19 +824,7 @@ func (s *Supervisor) getCachedConvSteps(cid string, sig convSig) *int {
 	if imm || steps == nil {
 		return nil
 	}
-	s.lruClock++
-	s.convStepCache[cid] = convStepCacheEntry{sig: sig, steps: *steps, order: s.lruClock}
-	if len(s.convStepCache) > maxConvStepCache {
-		var oldestKey string
-		var oldestOrd uint64 = ^uint64(0)
-		for k, v := range s.convStepCache {
-			if v.order < oldestOrd {
-				oldestOrd = v.order
-				oldestKey = k
-			}
-		}
-		delete(s.convStepCache, oldestKey)
-	}
+	s.convStepCache.Put(cid, convStepCacheEntry{sig: sig, steps: *steps})
 	return steps
 }
 
@@ -776,7 +867,7 @@ func (s *Supervisor) computeStaleWithConvDBs(summaries map[string]any, dbSteps m
 						hubModTS = float64(dt.UnixNano()) / 1e9
 					}
 				}
-				base, hasBase := s.sessionBaseline[cidS]
+				base, hasBase := s.sessionBaseline.Get(cidS)
 				if !hasBase {
 					modifiedAfter := s.sessionStartedAt > 0 && convMtime > s.sessionStartedAt+0.5 && (hubModTS == 0 || convMtime > hubModTS+0.5)
 					if modifiedAfter {
@@ -819,9 +910,6 @@ func (s *Supervisor) computeStaleWithConvDBs(summaries map[string]any, dbSteps m
 						}
 					}
 				} else {
-					s.lruClock++
-					base.order = s.lruClock
-					s.sessionBaseline[cidS] = base
 					if base.steps > effHubStep {
 						effHubStep = base.steps
 					}
@@ -962,7 +1050,7 @@ func (s *Supervisor) queryCandidates() ([]candidateRow, bool, error) {
 	}
 
 	fetch := func(immutable bool) ([]rawRow, error) {
-		db, err := sql.Open("sqlite", sqliteURI(s.dbPath, immutable))
+		db, err := sql.Open("sqlite", sqliteURIWithTimeout(s.dbPath, immutable, 2000))
 		if err != nil {
 			return nil, err
 		}
@@ -1072,20 +1160,12 @@ func (s *Supervisor) queryCandidates() ([]candidateRow, bool, error) {
 	return cands, hasPendingEmpty, nil
 }
 
+func (s *Supervisor) markLoadedNoPublish(cid string) {
+	s.knownLoaded.Put(cid, struct{}{})
+}
+
 func (s *Supervisor) markLoaded(cid string) {
-	s.lruClock++
-	s.knownLoaded[cid] = s.lruClock
-	if len(s.knownLoaded) > maxKnownLoaded {
-		var oldestKey string
-		var oldestOrd uint64 = ^uint64(0)
-		for k, v := range s.knownLoaded {
-			if v < oldestOrd {
-				oldestOrd = v
-				oldestKey = k
-			}
-		}
-		delete(s.knownLoaded, oldestKey)
-	}
+	s.markLoadedNoPublish(cid)
 	s.publishTrackedCIDsSnapshot()
 }
 
@@ -1093,9 +1173,9 @@ func (s *Supervisor) resetCacheForNewSession(session string) {
 	s.lastSession = session
 	s.sessionStartedAt = float64(time.Now().UnixNano()) / 1e9
 	s.lastDBSig = nil
-	s.knownLoaded = map[string]uint64{}
+	s.knownLoaded.Clear()
 	s.attempted = map[string]attemptRecord{}
-	s.sessionBaseline = map[string]baselineEntry{}
+	s.sessionBaseline.Clear()
 
 	s.mu.Lock()
 	changed := len(s.staleByCID) > 0
@@ -1141,7 +1221,7 @@ func (s *Supervisor) pruneAttempted() {
 		return
 	}
 	for cid := range s.attempted {
-		if _, loaded := s.knownLoaded[cid]; loaded {
+		if s.knownLoaded.Has(cid) {
 			delete(s.attempted, cid)
 		}
 	}
@@ -1165,8 +1245,17 @@ func (s *Supervisor) pruneAttempted() {
 // SyncOnce executes a single incremental sync cycle and returns the number of newly pre-warmed sessions.
 func (s *Supervisor) SyncOnce(ctx context.Context, force bool) int {
 	s.syncMu.Lock()
-	defer s.syncMu.Unlock()
-	return s.syncOnceLocked(ctx, force)
+	s.deferTrackedCB = true
+	s.deferredTracked = nil
+	loaded := s.syncOnceLocked(ctx, force)
+	pending := s.deferredTracked
+	s.deferTrackedCB = false
+	s.deferredTracked = nil
+	s.syncMu.Unlock()
+	if len(pending) > 0 {
+		s.fireTrackedCIDsCallback(pending)
+	}
+	return loaded
 }
 
 func (s *Supervisor) syncOnceLocked(ctx context.Context, force bool) int {
@@ -1186,7 +1275,7 @@ func (s *Supervisor) syncOnceLocked(ctx context.Context, force bool) int {
 	now := time.Now()
 	hasDueRetry := false
 	for cid, rec := range s.attempted {
-		if _, loaded := s.knownLoaded[cid]; !loaded && now.Sub(rec.at).Seconds() >= retryCooldownSecs {
+		if !s.knownLoaded.Has(cid) && now.Sub(rec.at).Seconds() >= retryCooldownSecs {
 			hasDueRetry = true
 			break
 		}
@@ -1217,7 +1306,7 @@ func (s *Supervisor) syncOnceLocked(ctx context.Context, force bool) int {
 
 	var pending []candidateRow
 	for _, c := range candidates {
-		if _, loaded := s.knownLoaded[c.cid]; loaded {
+		if s.knownLoaded.Has(c.cid) {
 			continue
 		}
 		if prev, ok := s.attempted[c.cid]; ok && prev.rawTS == c.rawTS && now.Sub(prev.at).Seconds() < retryCooldownSecs {
@@ -1235,7 +1324,7 @@ func (s *Supervisor) syncOnceLocked(ctx context.Context, force bool) int {
 			hasAnyStep = true
 		}
 	}
-	needStaleCheck := (hasAnyStep || len(s.knownLoaded) > 0 || hubWasBusy) && !usedImmutable && (len(candidates) > 0 || len(s.knownLoaded) > 0 || hubWasBusy)
+	needStaleCheck := (hasAnyStep || s.knownLoaded.Len() > 0 || hubWasBusy) && !usedImmutable && (len(candidates) > 0 || s.knownLoaded.Len() > 0 || hubWasBusy)
 
 	if len(pending) == 0 && !needStaleCheck {
 		if !hasPendingEmpty && !usedImmutable && s.auth.GetSession() == session {
@@ -1253,7 +1342,9 @@ func (s *Supervisor) syncOnceLocked(ctx context.Context, force bool) int {
 		if code == 401 || code == 403 {
 			s.auth.EnsureSessionToken(true)
 		}
-		s.setError(classifyRPCErr(code, err))
+		if s.auth.GetSession() == session {
+			s.setError(classifyRPCErr(code, err))
+		}
 		return 0
 	}
 
@@ -1261,8 +1352,9 @@ func (s *Supervisor) syncOnceLocked(ctx context.Context, force bool) int {
 		if s.auth.GetSession() == session && session == s.lastSession {
 			s.updateHubStepsCache(summaries)
 			for k := range summaries {
-				s.markLoaded(k)
+				s.markLoadedNoPublish(k)
 			}
+			s.publishTrackedCIDsSnapshot()
 			if !usedImmutable {
 				staleMap, busyCount := s.computeStaleWithConvDBs(summaries, dbSteps)
 				s.updateStaleIfSameSession(session, staleMap, busyCount)
@@ -1272,7 +1364,7 @@ func (s *Supervisor) syncOnceLocked(ctx context.Context, force bool) int {
 
 	var toLoad []candidateRow
 	for _, c := range pending {
-		if _, loaded := s.knownLoaded[c.cid]; !loaded {
+		if !s.knownLoaded.Has(c.cid) {
 			toLoad = append(toLoad, c)
 		}
 	}
@@ -1314,7 +1406,7 @@ func (s *Supervisor) syncOnceLocked(ctx context.Context, force bool) int {
 			}
 			continue
 		}
-		s.markLoaded(c.cid)
+		s.markLoadedNoPublish(c.cid)
 		cs := getConvDBSig(s.convsDir, c.cid)
 		if !cs.isZero() {
 			if csteps := s.getCachedConvSteps(c.cid, cs); csteps != nil {
@@ -1326,6 +1418,10 @@ func (s *Supervisor) syncOnceLocked(ctx context.Context, force bool) int {
 			short = short[:8]
 		}
 		loadedIDs = append(loadedIDs, short)
+	}
+
+	if len(loadedIDs) > 0 {
+		s.publishTrackedCIDsSnapshot()
 	}
 
 	s.pruneAttempted()
@@ -1395,11 +1491,13 @@ func (s *Supervisor) RefreshAndInspect(ctx context.Context) map[string]any {
 
 	var staleMap map[string]staleEntry
 	busyCount := 0
-	s.syncMu.Lock()
-	defer s.syncMu.Unlock()
+	var trackedToNotify []string
+	var stateChanged bool
 
+	s.syncMu.Lock()
 	sameEpoch := s.auth.GetSession() == liveSess && liveSess == s.lastSession
 	if !sameEpoch {
+		s.syncMu.Unlock()
 		reason := "hub_not_ready"
 		if s.auth.GetSession() != "" {
 			reason = "hub_session_changed"
@@ -1422,11 +1520,19 @@ func (s *Supervisor) RefreshAndInspect(ctx context.Context) map[string]any {
 			s.hubBusyCount = busyCount
 			s.mu.Unlock()
 		}
+		s.syncMu.Unlock()
 		return map[string]any{"ok": false, "reason": "db_unavailable", "hub_busy_count": busyCount}
 	}
 
 	if !usedImmutable {
-		s.updateStaleIfSameSession(liveSess, staleMap, busyCount)
+		if s.auth.GetSession() == liveSess {
+			s.mu.Lock()
+			stateChanged = len(s.staleByCID) != len(staleMap)
+			s.staleByCID = staleMap
+			s.hubBusyCount = busyCount
+			s.mu.Unlock()
+			trackedToNotify = s.computeTrackedCIDsSnapshotLocked()
+		}
 	} else {
 		if s.auth.GetSession() == liveSess {
 			s.mu.Lock()
@@ -1437,6 +1543,15 @@ func (s *Supervisor) RefreshAndInspect(ctx context.Context) map[string]any {
 			}
 			s.mu.Unlock()
 		}
+	}
+	s.syncMu.Unlock()
+
+	// Invoke external callbacks after releasing syncMu to prevent blocking concurrent syncs or deadlocks.
+	if len(trackedToNotify) > 0 {
+		s.fireTrackedCIDsCallback(trackedToNotify)
+	}
+	if stateChanged && s.onStateChange != nil {
+		s.onStateChange()
 	}
 
 	return map[string]any{
@@ -1463,6 +1578,12 @@ func (s *Supervisor) Start(parent context.Context) {
 		defer close(s.doneCh)
 		slog.Info("summary sync started", "interval", interval.String(), "lookback_days", s.cfg.Sync.LookbackDays, "db", s.dbPath)
 		forceNext := false
+		// Honor any TriggerNow queued before Start began the loop.
+		select {
+		case <-s.wakeCh:
+			forceNext = true
+		default:
+		}
 		for ctx.Err() == nil {
 			s.SyncOnce(ctx, forceNext)
 			forceNext = false
@@ -1475,6 +1596,12 @@ func (s *Supervisor) Start(parent context.Context) {
 				t.Stop()
 				forceNext = true
 			case <-t.C:
+				// If wakeCh fired concurrently with timer expiry, still honor forced refresh.
+				select {
+				case <-s.wakeCh:
+					forceNext = true
+				default:
+				}
 			}
 		}
 	}()

@@ -325,30 +325,64 @@ func NormalizeContentType(ct string) string {
 	return ct
 }
 
+// hasUnsafeEncodedPath iteratively URL-decodes up to 8 rounds (failing closed if still not converged)
+// and checks every round including the final decoded result for backslashes, control chars, or dot-dot segments.
+func hasUnsafeEncodedPath(rawPath string) (string, bool) {
+	check := func(s string) bool {
+		if strings.Contains(s, `\`) {
+			return true
+		}
+		for i := 0; i < len(s); i++ {
+			if s[i] < 0x20 || s[i] == 0x7F {
+				return true
+			}
+		}
+		for _, seg := range strings.Split(s, "/") {
+			if seg == ".." {
+				return true
+			}
+		}
+		return false
+	}
+	decoded := rawPath
+	converged := false
+	for round := 0; round < 8; round++ {
+		if check(decoded) {
+			return decoded, true
+		}
+		next, err := url.PathUnescape(decoded)
+		if err != nil {
+			return decoded, true
+		}
+		if next == decoded {
+			converged = true
+			break
+		}
+		decoded = next
+	}
+	if !converged || check(decoded) {
+		return decoded, true
+	}
+	return decoded, false
+}
+
+// CanonicalVersionedPath constructs a canonical cache key and upstream request path with properly escaped ?v=.
+func CanonicalVersionedPath(reqPath, vVal string) string {
+	return reqPath + "?" + url.Values{"v": {vVal}}.Encode()
+}
+
 // PassthroughStaticCacheControl returns a safe Cache-Control policy for read-only static assets
 // served through the passthrough branch (never touching HTML, RPCs, or /static/artifacts/).
 // Worker scripts receive immutable caching only when ?v= matches the live hubVer (anti-cache-poisoning).
 func PassthroughStaticCacheControl(reqPath, rawQuery string, status int, hubVer string) string {
-	if status != 200 || reqPath == "" || strings.Contains(reqPath, `\`) {
+	if status != 200 || reqPath == "" {
 		return ""
 	}
 	if strings.HasPrefix(reqPath, "/static/artifacts/") {
 		return ""
 	}
-	decoded := reqPath
-	for round := 0; round < 3; round++ {
-		for _, seg := range strings.Split(decoded, "/") {
-			if seg == ".." {
-				return ""
-			}
-		}
-		next, err := url.PathUnescape(decoded)
-		if err != nil || next == decoded {
-			break
-		}
-		decoded = next
-	}
-	if strings.HasPrefix(decoded, "/static/artifacts/") {
+	decoded, unsafe := hasUnsafeEncodedPath(reqPath)
+	if unsafe || strings.HasPrefix(decoded, "/static/artifacts/") {
 		return ""
 	}
 
@@ -545,26 +579,9 @@ func IsCacheableUpstreamStaticPath(rawPath, rawQuery string) (isCSS bool, isI18n
 	if err != nil || strings.TrimSpace(qs.Get("v")) == "" {
 		return false, false, false
 	}
-	if strings.Contains(rawPath, "\\") {
+	decoded, unsafe := hasUnsafeEncodedPath(rawPath)
+	if unsafe || strings.ContainsAny(decoded, "?#") || strings.ContainsAny(rawPath, "?#") {
 		return false, false, false
-	}
-	decoded := rawPath
-	for round := 0; round < 3; round++ {
-		for i := 0; i < len(decoded); i++ {
-			if decoded[i] < 0x20 || decoded[i] == 0x7F {
-				return false, false, false
-			}
-		}
-		for _, seg := range strings.Split(decoded, "/") {
-			if seg == ".." {
-				return false, false, false
-			}
-		}
-		next, err := url.PathUnescape(decoded)
-		if err != nil || next == decoded {
-			break
-		}
-		decoded = next
 	}
 	if cachedUpstreamStaticCSS[rawPath] {
 		return true, false, true
@@ -577,14 +594,15 @@ func IsCacheableUpstreamStaticPath(rawPath, rawQuery string) (isCSS bool, isI18n
 
 // UpstreamStaticCache stores pre-compressed static files (patched main.js/prism_bundle.js + CSS/i18n).
 type UpstreamStaticCache struct {
-	mu          sync.Mutex
-	diskMu      sync.Mutex
-	maxEntries  int
-	maxBytes    int64
-	curBytes    int64
-	lruList     *list.List
-	lruMap      map[string]*list.Element
-	diskBaseDir string
+	mu            sync.Mutex
+	diskMu        sync.Mutex
+	maxEntries    int
+	maxBytes      int64
+	maxEntryBytes int64
+	curBytes      int64
+	lruList       *list.List
+	lruMap        map[string]*list.Element
+	diskBaseDir   string
 }
 
 type staticCacheEntry struct {
@@ -615,10 +633,21 @@ func (c *UpstreamStaticCache) Get(key string) *staticCacheEntry {
 	return nil
 }
 
+// SetMaxEntryBytes caps the maximum combined raw+gz size of a single entry admitted to the memory LRU
+// so one oversized asset cannot evict all other cached static files.
+func (c *UpstreamStaticCache) SetMaxEntryBytes(limit int64) {
+	c.mu.Lock()
+	c.maxEntryBytes = limit
+	c.mu.Unlock()
+}
+
 func (c *UpstreamStaticCache) Put(key, ct string, raw, gz []byte) *staticCacheEntry {
 	ent := &staticCacheEntry{key: key, ct: ct, raw: raw, gz: gz, size: int64(len(raw) + len(gz))}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.maxEntryBytes > 0 && ent.size > c.maxEntryBytes {
+		return ent
+	}
 	if el, ok := c.lruMap[key]; ok {
 		old := el.Value.(*staticCacheEntry)
 		c.curBytes -= old.size
@@ -665,6 +694,10 @@ func (c *UpstreamStaticCache) DiskPath(ver, key string) string {
 		return ""
 	}
 	safeVer := sanitizeCacheVerToken(ver)
+	if safeVer != "" && strings.HasPrefix(safeVer, "v_") {
+		// Prevent collision with query-derived fallback buckets (v_*) pruned by SaveDiskGZ.
+		safeVer = "ver_" + safeVer
+	}
 	if safeVer == "" {
 		if idx := strings.IndexByte(key, '?'); idx >= 0 {
 			if qs, err := url.ParseQuery(key[idx+1:]); err == nil {
@@ -747,11 +780,18 @@ func (c *UpstreamStaticCache) SaveDiskGZ(ver, key string, gz []byte) {
 		}
 	}
 
-	// Remove obsolete version subdirectories when a concrete version is active.
+	// Remove obsolete version subdirectories:
+	// - When an authoritative server version is active, prune all other version directories.
+	// - When using a query-derived fallback bucket (v_*), prune only other v_* fallback directories
+	//   so disk usage stays bounded without erasing authoritative server-version caches.
+	authoritativeVer := sanitizeCacheVerToken(ver) != ""
 	if verName != "default" && verName != "unknown" {
 		if dirs, err := os.ReadDir(upRoot); err == nil {
 			for _, d := range dirs {
-				if d.IsDir() && d.Name() != verName {
+				if !d.IsDir() || d.Name() == verName {
+					continue
+				}
+				if authoritativeVer || strings.HasPrefix(d.Name(), "v_") {
 					_ = os.RemoveAll(filepath.Join(upRoot, d.Name()))
 				}
 			}

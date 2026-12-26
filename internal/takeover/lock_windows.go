@@ -51,8 +51,63 @@ type rmProcessInfo struct {
 	Restartable      int32
 }
 
+const (
+	ioReparseTagMountPoint = 0xA0000003
+	ioReparseTagSymlink    = 0xA000000C
+)
+
+func isWinReparsePoint(path string, leaf bool) bool {
+	p16, err := windows.UTF16PtrFromString(path)
+	if err == nil {
+		attrs, aerr := windows.GetFileAttributes(p16)
+		if aerr == nil && attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+			if leaf {
+				return true
+			}
+			var fd windows.Win32finddata
+			h, ferr := windows.FindFirstFile(p16, &fd)
+			if ferr != nil {
+				return true
+			}
+			_ = windows.FindClose(h)
+			return fd.Reserved0 == ioReparseTagSymlink || fd.Reserved0 == ioReparseTagMountPoint
+		}
+	}
+	if leaf {
+		fi, err := os.Lstat(path)
+		return err == nil && fi.Mode()&os.ModeSymlink != 0
+	}
+	return false
+}
+
+// isUnsafeLinkPath detects Windows symlinks and NTFS junctions/reparse points on path or any ancestor directory.
+func isUnsafeLinkPath(path string) bool {
+	clean := filepath.Clean(path)
+	if clean == "" || clean == "." {
+		return false
+	}
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = abs
+	}
+	cur := clean
+	for depth := 0; depth < 64; depth++ {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+		if isWinReparsePoint(cur, depth == 0) {
+			return true
+		}
+		cur = parent
+	}
+	return true // fail closed if path exceeds max traversal depth
+}
+
 // IsPresenceLockHeld probes a presence lock file with a non-blocking shared LockFileEx.
 func IsPresenceLockHeld(lockPath string) bool {
+	if isUnsafeLinkPath(lockPath) {
+		return false
+	}
 	p16, err := windows.UTF16PtrFromString(lockPath)
 	if err != nil {
 		return false
@@ -97,11 +152,14 @@ func IsPresenceLockHeld(lockPath string) bool {
 
 // FindOSLockOwners queries Windows Restart Manager for PIDs holding an open handle to lockPath.
 func FindOSLockOwners(lockPath string, _ []int) (bool, []int) {
-	st, lerr := os.Lstat(lockPath)
+	if isUnsafeLinkPath(lockPath) {
+		return false, nil
+	}
+	_, lerr := os.Lstat(lockPath)
 	if errors.Is(lerr, os.ErrNotExist) {
 		return true, nil
 	}
-	if lerr == nil && st.Mode()&os.ModeSymlink != 0 {
+	if lerr != nil {
 		return false, nil
 	}
 	p16Attr, err := windows.UTF16PtrFromString(lockPath)

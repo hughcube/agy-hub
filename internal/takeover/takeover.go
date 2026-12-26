@@ -115,6 +115,9 @@ type Coordinator struct {
 	l1Refreshing bool
 	l1Pending    []string
 
+	// Optional desktop notification toggle (enabled by default).
+	desktopNotify bool
+
 	// Optional test hooks (nil uses production behavior).
 	notifyFn           func(cid string, pid int)
 	l1ScanHookFn       func(cands []string) []string
@@ -144,11 +147,19 @@ func NewCoordinator(paths *config.ResolvedPaths, cb Callbacks) *Coordinator {
 			Transport: &http.Transport{Proxy: nil},
 			Timeout:   4 * time.Second,
 		},
-		inspectSem:  make(chan struct{}, 2),
-		tokens:      map[string]*confirmEntry{},
-		cidCooldown: map[string]time.Time{},
-		l1CurCache:  map[string]l1CurEntry{},
+		inspectSem:    make(chan struct{}, 2),
+		tokens:        map[string]*confirmEntry{},
+		cidCooldown:   map[string]time.Time{},
+		l1CurCache:    map[string]l1CurEntry{},
+		desktopNotify: true,
 	}
+}
+
+// SetDesktopNotify controls whether a desktop notification is displayed after a standalone CLI is taken over.
+func (c *Coordinator) SetDesktopNotify(enabled bool) {
+	c.execMu.Lock()
+	c.desktopNotify = enabled
+	c.execMu.Unlock()
 }
 
 func (c *Coordinator) lockPathForCID(cid string) string {
@@ -198,6 +209,9 @@ func (c *Coordinator) terminatePID(pid int, expectedCTime string, preKillHook fu
 }
 
 func (c *Coordinator) scanCLIDaemonFiles() []daemonFileInfo {
+	if isUnsafeLinkPath(c.daemonDir) {
+		return nil
+	}
 	entries, err := os.ReadDir(c.daemonDir)
 	if err != nil {
 		return nil
@@ -210,7 +224,7 @@ func (c *Coordinator) scanCLIDaemonFiles() []daemonFileInfo {
 		}
 		full := filepath.Join(c.daemonDir, name)
 		fi, err := os.Lstat(full)
-		if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() || fi.Size() > 64*1024 {
+		if err != nil || isUnsafeLinkPath(full) || !fi.Mode().IsRegular() || fi.Size() > 64*1024 {
 			continue
 		}
 		b, err := os.ReadFile(full)
@@ -294,7 +308,7 @@ func (c *Coordinator) isExternallyLocked(cid string, osCands []int) bool {
 	if hubPID <= 0 {
 		return true
 	}
-	if osCands == nil {
+	if osCands == nil && (runtime.GOOS != "windows" || c.findLockOwnersFn != nil) {
 		osCands = c.buildOSLockCandidates()
 	}
 	supported, owners := c.findLockOwners(lp, osCands)
@@ -318,7 +332,8 @@ func (c *Coordinator) scanLockedCIDs(candidateCIDs []string) []string {
 		return c.l1ScanHookFn(candidateCIDs)
 	}
 	limit := min(len(candidateCIDs), MaxL1LockScan)
-	osCands := c.buildOSLockCandidates()
+	var osCands []int
+	osCandsBuilt := false
 	var locked []string
 	seen := map[string]bool{}
 	for _, cid := range candidateCIDs[:limit] {
@@ -326,6 +341,14 @@ func (c *Coordinator) scanLockedCIDs(candidateCIDs []string) []string {
 			continue
 		}
 		seen[cid] = true
+		lp := c.lockPathForCID(cid)
+		if !c.isPresenceLocked(lp) {
+			continue
+		}
+		if (runtime.GOOS != "windows" || c.findLockOwnersFn != nil) && !osCandsBuilt {
+			osCands = c.buildOSLockCandidates()
+			osCandsBuilt = true
+		}
 		if c.isExternallyLocked(cid, osCands) {
 			locked = append(locked, cid)
 		}
@@ -347,6 +370,35 @@ func (c *Coordinator) InvalidateL1Cache() {
 // bypassing the DefaultL1CacheTTL freshness window.
 func (c *Coordinator) TriggerL1BackgroundRefresh(cids []string) {
 	c.triggerL1BackgroundRefresh(cids)
+}
+
+// pruneL1CurCacheLocked evicts expired entries first, then oldest entries if still over cap,
+// so fresh hot current_cid entries are never wiped by a full-map reset.
+func (c *Coordinator) pruneL1CurCacheLocked(now time.Time, maxSize int) {
+	if len(c.l1CurCache) <= maxSize {
+		return
+	}
+	for k, v := range c.l1CurCache {
+		if now.Sub(v.ts) >= DefaultL1CacheTTL {
+			delete(c.l1CurCache, k)
+		}
+	}
+	if len(c.l1CurCache) <= maxSize {
+		return
+	}
+	type kv struct {
+		k  string
+		ts time.Time
+	}
+	items := make([]kv, 0, len(c.l1CurCache))
+	for k, v := range c.l1CurCache {
+		items = append(items, kv{k: k, ts: v.ts})
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].ts.Before(items[j].ts) })
+	toDrop := len(c.l1CurCache) - maxSize
+	for i := 0; i < toDrop && i < len(items); i++ {
+		delete(c.l1CurCache, items[i].k)
+	}
 }
 
 func (c *Coordinator) triggerL1BackgroundRefresh(cands []string) {
@@ -376,7 +428,7 @@ func (c *Coordinator) triggerL1BackgroundRefresh(cands []string) {
 			pseen[p] = true
 		}
 		for _, cid := range clean {
-			if !pseen[cid] && len(c.l1Pending) < MaxL1LockScan {
+			if !pseen[cid] && len(c.l1Pending) < MaxL1LockScan*2 {
 				pseen[cid] = true
 				c.l1Pending = append(c.l1Pending, cid)
 			}
@@ -409,12 +461,10 @@ func (c *Coordinator) triggerL1BackgroundRefresh(cands []string) {
 			if c.l1Gen == gen {
 				c.l1TS = now
 				c.l1CIDs = locked
-				if len(c.l1CurCache) > 256 {
-					c.l1CurCache = map[string]l1CurEntry{}
-				}
 				for _, cid := range batch {
 					c.l1CurCache[cid] = l1CurEntry{ts: now, locked: lockedSet[cid]}
 				}
+				c.pruneL1CurCacheLocked(now, 256)
 			}
 			if len(c.l1Pending) > 0 {
 				batch = c.l1Pending
@@ -460,32 +510,30 @@ func (c *Coordinator) L1LockSnapshot(candidateCIDs []string, currentCID string, 
 		c.triggerL1BackgroundRefresh(staleCands)
 		staleTriggered = true
 	} else {
-		allCands := make([]string, 0, len(candidateCIDs)+1)
-		if curValid {
-			allCands = append(allCands, curS)
-		}
-		allCands = append(allCands, candidateCIDs...)
-		lockedList = c.scanLockedCIDs(allCands)
+		lockedList = c.scanLockedCIDs(candidateCIDs)
 		nowScan := time.Now()
 		lockedSet := make(map[string]bool, len(lockedList))
 		for _, id := range lockedList {
 			lockedSet[id] = true
+		}
+		scannedSet := make(map[string]bool, min(len(candidateCIDs), MaxL1LockScan))
+		for _, id := range candidateCIDs[:min(len(candidateCIDs), MaxL1LockScan)] {
+			if IsValidCID(id) {
+				scannedSet[id] = true
+			}
 		}
 		c.l1Mu.Lock()
 		if c.l1Gen == genBefore && c.l1TS.Equal(tsBefore) {
 			c.l1TS = nowScan
 			c.l1CIDs = make([]string, len(lockedList))
 			copy(c.l1CIDs, lockedList)
-			if len(c.l1CurCache) > 256 {
-				c.l1CurCache = map[string]l1CurEntry{}
+			for id := range scannedSet {
+				c.l1CurCache[id] = l1CurEntry{ts: nowScan, locked: lockedSet[id]}
 			}
-			for _, id := range allCands {
-				if IsValidCID(id) {
-					c.l1CurCache[id] = l1CurEntry{ts: nowScan, locked: lockedSet[id]}
-				}
-			}
-			if curValid {
-				curEntry, hasCurEntry = c.l1CurCache[curS]
+			c.pruneL1CurCacheLocked(nowScan, 256)
+			if curValid && scannedSet[curS] {
+				curEntry = c.l1CurCache[curS]
+				hasCurEntry = true
 			}
 			tsBefore = nowScan
 		}
@@ -493,16 +541,22 @@ func (c *Coordinator) L1LockSnapshot(candidateCIDs []string, currentCID string, 
 	}
 
 	if !curValid {
+		if len(lockedList) > MaxL1LockScan {
+			lockedList = lockedList[:MaxL1LockScan]
+		}
 		return lockedList, false
 	}
 
 	reconcileCurInList := func(list []string, cid string, isLocked bool) []string {
-		out := make([]string, 0, len(list)+1)
+		out := make([]string, 0, min(len(list)+1, MaxL1LockScan))
 		if isLocked {
 			out = append(out, cid)
 		}
 		for _, id := range list {
 			if id != cid {
+				if len(out) >= MaxL1LockScan {
+					break
+				}
 				out = append(out, id)
 			}
 		}
@@ -518,10 +572,9 @@ func (c *Coordinator) L1LockSnapshot(candidateCIDs []string, currentCID string, 
 			// O(1) proof that current CID is unlocked. Guarded by l1Gen against concurrent InvalidateL1Cache.
 			c.l1Mu.Lock()
 			if c.l1Gen == genBefore {
-				if len(c.l1CurCache) > 256 {
-					c.l1CurCache = map[string]l1CurEntry{}
-				}
-				c.l1CurCache[curS] = l1CurEntry{ts: time.Now(), locked: false}
+				nowCur := time.Now()
+				c.l1CurCache[curS] = l1CurEntry{ts: nowCur, locked: false}
+				c.pruneL1CurCacheLocked(nowCur, 256)
 				if c.l1TS.Equal(tsBefore) && !tsBefore.IsZero() {
 					c.l1CIDs = reconcileCurInList(c.l1CIDs, curS, false)
 				}
@@ -549,10 +602,9 @@ func (c *Coordinator) L1LockSnapshot(candidateCIDs []string, currentCID string, 
 	lockedList = reconcileCurInList(lockedList, curS, curLocked)
 	c.l1Mu.Lock()
 	if c.l1Gen == genBefore {
-		if len(c.l1CurCache) > 256 {
-			c.l1CurCache = map[string]l1CurEntry{}
-		}
-		c.l1CurCache[curS] = l1CurEntry{ts: time.Now(), locked: curLocked}
+		nowCur := time.Now()
+		c.l1CurCache[curS] = l1CurEntry{ts: nowCur, locked: curLocked}
+		c.pruneL1CurCacheLocked(nowCur, 256)
 		if c.l1TS.Equal(tsBefore) && !tsBefore.IsZero() {
 			c.l1CIDs = reconcileCurInList(c.l1CIDs, curS, curLocked)
 		}
@@ -564,10 +616,14 @@ func (c *Coordinator) L1LockSnapshot(candidateCIDs []string, currentCID string, 
 func (c *Coordinator) getCLIServerPIDs() map[int]bool {
 	out := map[int]bool{}
 	lockP := filepath.Join(c.daemonDir, "cli-server.lock")
-	if !IsPresenceLockHeld(lockP) {
+	fi, err := os.Lstat(lockP)
+	if err != nil || isUnsafeLinkPath(lockP) || !fi.Mode().IsRegular() {
 		return out
 	}
-	if sup, owners := FindOSLockOwners(lockP, nil); sup {
+	if !c.isPresenceLocked(lockP) {
+		return out
+	}
+	if sup, owners := c.findLockOwners(lockP, nil); sup {
 		for _, p := range owners {
 			out[p] = true
 		}
@@ -703,6 +759,7 @@ func cmdlineHasSubcommand(cmdline, sub string) bool {
 	if target == "" {
 		return false
 	}
+	prevWasUnknownFlag := false
 	for i := 1; i < len(fields); i++ {
 		f := strings.ToLower(fields[i])
 		if f == "--" {
@@ -711,10 +768,22 @@ func cmdlineHasSubcommand(cmdline, sub string) bool {
 		if strings.HasPrefix(f, "-") {
 			if !strings.Contains(f, "=") && knownValueFlags[f] {
 				i++
+				prevWasUnknownFlag = false
+			} else {
+				prevWasUnknownFlag = !strings.Contains(f, "=")
 			}
 			continue
 		}
-		return f == target
+		if f == target {
+			return true
+		}
+		if prevWasUnknownFlag {
+			// Token may be the value of an unknown flag (e.g. `--workspace-id foo server`);
+			// continue scanning instead of failing open on a following subcommand.
+			prevWasUnknownFlag = false
+			continue
+		}
+		return false
 	}
 	return false
 }
@@ -1038,7 +1107,7 @@ func (c *Coordinator) inspectInner(ctx context.Context, cid string, epochBefore 
 		var matchedCLIPIDs []int
 		var extraNonCLIPIDs []int
 		for _, p := range extOwners {
-			if byPID[p] != nil {
+			if d := byPID[p]; d != nil && strings.EqualFold(d.SubclientType, "cli") && d.HTTPPort > 0 && d.HTTPPort <= 65535 && d.CSRFToken != "" {
 				matchedCLIPIDs = append(matchedCLIPIDs, p)
 			} else {
 				extraNonCLIPIDs = append(extraNonCLIPIDs, p)
@@ -1110,7 +1179,7 @@ func (c *Coordinator) inspectInner(ctx context.Context, cid string, epochBefore 
 		var matches []*daemonFileInfo
 		for i := range daemons {
 			d := &daemons[i]
-			if d.PID == hubPID || d.PID == selfPID || d.HTTPPort <= 0 || d.CSRFToken == "" {
+			if d.PID == hubPID || d.PID == selfPID || !strings.EqualFold(d.SubclientType, "cli") || d.HTTPPort <= 0 || d.HTTPPort > 65535 || d.CSRFToken == "" {
 				continue
 			}
 			if resp, err := c.cliRPCPost(ctx, d.HTTPPort, d.CSRFToken, "GetAllCascadeTrajectories", map[string]any{}); err == nil {
@@ -1417,6 +1486,9 @@ func (c *Coordinator) Execute(ctx context.Context, cid, confirmToken string, all
 			for k, v := range extra {
 				out[k] = v
 			}
+			if d, ok := out["detail"].(string); !ok || strings.TrimSpace(d) == "" {
+				out["detail"] = "takeover aborted before stopping CLI (" + reason + ")"
+			}
 			status := 503
 			if reason == "stale_confirm_token" || reason == "state_drifted" || reason == "cli_running_requires_cancel" || reason == "cli_busy_timeout" {
 				status = 409
@@ -1459,7 +1531,7 @@ func (c *Coordinator) Execute(ctx context.Context, cid, confirmToken string, all
 	if cliStopped {
 		if c.notifyFn != nil {
 			c.notifyFn(cidS, entry.PID)
-		} else {
+		} else if c.desktopNotify {
 			notifyDesktopTakeover(cidS, entry.PID)
 		}
 	}
@@ -1518,7 +1590,6 @@ func (c *Coordinator) Execute(ctx context.Context, cid, confirmToken string, all
 	knownStale := (hubLoaded || entry.HubLoadedCID) && (entry.HubStaleSteps > 0 || curSnapStale > 0)
 	unverifiableFresh := hubLoaded && (dbSteps == nil || refreshFailed)
 	needRestart := forceHubRestart || stepsStale || knownStale || unverifiableFresh
-	_ = refreshStaleCount
 
 	if !needRestart || c.cb.RequestHubRestart == nil {
 		c.recordCIDCooldown(cidS)
@@ -1570,6 +1641,7 @@ func (c *Coordinator) Execute(ctx context.Context, cid, confirmToken string, all
 				"cli_stopped":   cliStopped,
 				"lock_released": true,
 				"db_step_count": dbSteps,
+				"stale_count":   refreshStaleCount,
 			}
 		}
 		if rsReason == "" {
@@ -1592,6 +1664,7 @@ func (c *Coordinator) Execute(ctx context.Context, cid, confirmToken string, all
 		"cli_stopped":   cliStopped,
 		"lock_released": true,
 		"db_step_count": dbSteps,
+		"stale_count":   refreshStaleCount,
 	}
 }
 
@@ -1708,8 +1781,15 @@ func (c *Coordinator) finalVerifyAndQuiesce(ctx context.Context, entry *confirmE
 		if a3.TargetStatus != "CASCADE_RUN_STATUS_IDLE" || len(a3.RunningSubagents) > 0 {
 			return false, "cli_busy_timeout", map[string]any{"detail": "CLI resumed activity during quiet window"}
 		}
-		st3Steps := a3.TargetSteps
-		if lastSteps != nil && (st3Steps == nil || *st3Steps != *lastSteps) {
+		baseIdleSteps := 0
+		if lastSteps != nil {
+			baseIdleSteps = *lastSteps
+		}
+		curQuietSteps := 0
+		if a3.TargetSteps != nil {
+			curQuietSteps = *a3.TargetSteps
+		}
+		if curQuietSteps != baseIdleSteps {
 			return false, "state_drifted", map[string]any{"detail": "step count changed during quiet window"}
 		}
 	}
@@ -1731,7 +1811,7 @@ func (c *Coordinator) cleanupStaleDaemonFile(entry *confirmEntry, preFI os.FileI
 		}
 	}
 	curFI, err := os.Lstat(entry.DaemonFile)
-	if err != nil || curFI.Mode()&os.ModeSymlink != 0 || !curFI.Mode().IsRegular() || curFI.Size() > 64*1024 {
+	if err != nil || isUnsafeLinkPath(entry.DaemonFile) || !curFI.Mode().IsRegular() || curFI.Size() > 64*1024 {
 		return
 	}
 	if !os.SameFile(preFI, curFI) || curFI.ModTime().UnixNano() != preFI.ModTime().UnixNano() || curFI.Size() != preFI.Size() {
@@ -1766,16 +1846,19 @@ func (c *Coordinator) writeTakeoverEvent(pid int, cid, createTime string) string
 	if c.eventsDir == "" || pid <= 0 {
 		return ""
 	}
+	if isUnsafeLinkPath(c.eventsDir) {
+		return ""
+	}
 	parentDir := filepath.Dir(c.eventsDir)
 	if pfi, err := os.Lstat(parentDir); err == nil {
-		if pfi.Mode()&os.ModeSymlink != 0 || !pfi.IsDir() {
+		if isUnsafeLinkPath(parentDir) || !pfi.IsDir() {
 			return ""
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return ""
 	}
 	if fi, err := os.Lstat(c.eventsDir); err == nil {
-		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		if isUnsafeLinkPath(c.eventsDir) || !fi.IsDir() {
 			return ""
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -1784,7 +1867,7 @@ func (c *Coordinator) writeTakeoverEvent(pid int, cid, createTime string) string
 	if err := os.MkdirAll(c.eventsDir, 0o700); err != nil {
 		return ""
 	}
-	if fi, err := os.Lstat(c.eventsDir); err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+	if fi, err := os.Lstat(c.eventsDir); err != nil || isUnsafeLinkPath(c.eventsDir) || !fi.IsDir() {
 		return ""
 	}
 	// Lazily prune stale receipts older than 300s.
@@ -1795,7 +1878,7 @@ func (c *Coordinator) writeTakeoverEvent(pid int, cid, createTime string) string
 				continue
 			}
 			p := filepath.Join(c.eventsDir, e.Name())
-			if fi, err := os.Lstat(p); err == nil && fi.Mode()&os.ModeSymlink == 0 {
+			if fi, err := os.Lstat(p); err == nil && !isUnsafeLinkPath(p) {
 				if now.Sub(fi.ModTime()).Seconds() > TakeoverEventMaxAgeSec {
 					_ = os.Remove(p)
 				}
@@ -1804,7 +1887,7 @@ func (c *Coordinator) writeTakeoverEvent(pid int, cid, createTime string) string
 	}
 
 	target := filepath.Join(c.eventsDir, fmt.Sprintf("%d.json", pid))
-	if fi, err := os.Lstat(target); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+	if _, err := os.Lstat(target); err == nil && isUnsafeLinkPath(target) {
 		return ""
 	}
 	payload := map[string]any{
@@ -1849,7 +1932,7 @@ func (c *Coordinator) removeTakeoverEvent(pid int, eventPath string) {
 	if c.eventsDir == "" || pid <= 0 || eventPath == "" {
 		return
 	}
-	if fi, err := os.Lstat(c.eventsDir); err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+	if fi, err := os.Lstat(c.eventsDir); err != nil || isUnsafeLinkPath(c.eventsDir) || !fi.IsDir() {
 		return
 	}
 	cleanTarget := filepath.Clean(eventPath)
@@ -1857,7 +1940,7 @@ func (c *Coordinator) removeTakeoverEvent(pid int, eventPath string) {
 	if cleanTarget != expectedTarget {
 		return
 	}
-	if fi, err := os.Lstat(cleanTarget); err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.Mode().IsRegular() {
+	if fi, err := os.Lstat(cleanTarget); err == nil && !isUnsafeLinkPath(cleanTarget) && fi.Mode().IsRegular() {
 		_ = os.Remove(cleanTarget)
 	}
 }
@@ -1878,11 +1961,21 @@ func notifyDesktopTakeover(cid string, pid int) {
 
 		switch runtime.GOOS {
 		case "windows":
-			psExe, err := exec.LookPath("powershell.exe")
-			if err != nil {
-				psExe, err = exec.LookPath("powershell")
+			psExe := ""
+			if sr := strings.TrimSpace(os.Getenv("SystemRoot")); sr != "" {
+				cand := filepath.Join(sr, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+				if _, serr := os.Stat(cand); serr == nil {
+					psExe = cand
+				}
+			}
+			if psExe == "" {
+				var err error
+				psExe, err = exec.LookPath("powershell.exe")
 				if err != nil {
-					return
+					psExe, err = exec.LookPath("powershell")
+					if err != nil {
+						return
+					}
 				}
 			}
 			// Pass notification text via env vars and SecurityElement::Escape to prevent injection.

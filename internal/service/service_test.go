@@ -835,3 +835,83 @@ func TestWaitHubReadyProbeAndTunnelEvents(t *testing.T) {
 		t.Fatalf("expected latency_ms omitted when LastLatencyMs is nil, got %v", pass2)
 	}
 }
+
+func TestReadTailLinesAndStartDaemonRejectAncestorLink(t *testing.T) {
+	tmp := t.TempDir()
+	realBase := filepath.Join(tmp, "real")
+	deepDir := filepath.Join(realBase, "a", "b")
+	if err := os.MkdirAll(deepDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	secretLog := filepath.Join(deepDir, "agy.log")
+	if err := os.WriteFile(secretLog, []byte("SECRET_LINE\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	linkDir := filepath.Join(tmp, "anc_link")
+	if runtime.GOOS == "windows" {
+		if err := exec.Command("cmd", "/c", "mklink", "/J", linkDir, realBase).Run(); err != nil {
+			t.Skipf("mklink /J unavailable: %v", err)
+		}
+	} else {
+		if err := os.Symlink(realBase, linkDir); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+	}
+
+	viaLinkLog := filepath.Join(linkDir, "a", "b", "agy.log")
+	if !IsUnsafeLink(viaLinkLog) {
+		t.Fatalf("expected IsUnsafeLink to detect ancestor link for %s", viaLinkLog)
+	}
+	if lines := ReadTailLines(viaLinkLog, 10, 4096); len(lines) != 0 {
+		t.Fatalf("ReadTailLines must refuse ancestor link, got %v", lines)
+	}
+	if f, err := OpenReadOnlyShareDelete(viaLinkLog); err == nil {
+		_ = f.Close()
+		t.Fatalf("OpenReadOnlyShareDelete must refuse ancestor link")
+	}
+
+	// StartDaemon must refuse creating a nonexistent RunDir through an ancestor link.
+	newRun := filepath.Join(linkDir, "new_sub", "run")
+	cfg := config.Default()
+	res := StartDaemon(cfg, &config.ResolvedPaths{RunDir: newRun, LockFile: filepath.Join(newRun, "agy-hub.lock")}, nil, false, nil)
+	if res.OK {
+		t.Fatalf("expected StartDaemon to fail on ancestor link RunDir")
+	}
+	if _, err := os.Stat(filepath.Join(realBase, "new_sub")); !os.IsNotExist(err) {
+		t.Fatalf("StartDaemon must not create directories inside ancestor link target")
+	}
+}
+
+func TestDaemonStateSSHLastErrorAndDiagnosticLogLines(t *testing.T) {
+	tmp := t.TempDir()
+	paths := &config.ResolvedPaths{
+		RunDir:     tmp,
+		StateFile:  filepath.Join(tmp, "state.json"),
+		LogFile:    filepath.Join(tmp, "agy-hub.log"),
+		ErrLogFile: filepath.Join(tmp, "agy-hub.err.log"),
+	}
+	WriteState(paths, &DaemonState{
+		DaemonPID:     1234,
+		SSHEnabled:    true,
+		SSHState:      "reconnecting",
+		SSHReconnects: 3,
+		SSHLastError:  "handshake failed: permission denied",
+	})
+	st := ReadState(paths)
+	if st == nil || st.SSHLastError != "handshake failed: permission denied" {
+		t.Fatalf("expected SSHLastError persisted in state.json, got %+v", st)
+	}
+
+	var lines []string
+	for i := 1; i <= 12; i++ {
+		lines = append(lines, "line-"+strconv.Itoa(i))
+	}
+	if err := os.WriteFile(paths.LogFile, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logs, _ := ReadDiagnosticLogs(paths)
+	if len(logs) != 8 || logs[0] != "line-5" || logs[7] != "line-12" {
+		t.Fatalf("expected 8 trailing main log lines (line-5..line-12), got %v", logs)
+	}
+}

@@ -228,7 +228,14 @@ func KillProcessTree(pid int) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "taskkill", "/F", "/T", "/PID", strconv.Itoa(pid))
+	taskkillExe := "taskkill.exe"
+	if sr := strings.TrimSpace(os.Getenv("SystemRoot")); sr != "" {
+		cand := filepath.Join(sr, "System32", "taskkill.exe")
+		if _, err := os.Stat(cand); err == nil {
+			taskkillExe = cand
+		}
+	}
+	cmd := exec.CommandContext(ctx, taskkillExe, "/F", "/T", "/PID", strconv.Itoa(pid))
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
 	_ = cmd.Run()
 }

@@ -689,3 +689,29 @@ func TestGoSSHStopCleanly(t *testing.T) {
 		}
 	}
 }
+
+func TestActivityConnTracksInboundReadActivity(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	ac := newActivityConn(c1)
+	// Simulate an older monotonic read offset (10s earlier than current base).
+	ac.base = time.Now().Add(-10 * time.Second)
+	ac.lastReadOffset.Store(0)
+	if ac.lastReadAge() < 9*time.Second {
+		t.Fatalf("expected stale read age >= 9s, got %v", ac.lastReadAge())
+	}
+
+	go func() {
+		_, _ = c2.Write([]byte("ping"))
+	}()
+	buf := make([]byte, 16)
+	n, err := ac.Read(buf)
+	if err != nil || n != 4 {
+		t.Fatalf("Read failed: n=%d err=%v", n, err)
+	}
+	if age := ac.lastReadAge(); age > time.Second {
+		t.Fatalf("expected lastReadAge to reset on Read, got %v", age)
+	}
+}

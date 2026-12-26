@@ -334,3 +334,112 @@ func TestParseSQLiteUTCFormats(t *testing.T) {
 		}
 	}
 }
+
+func TestSyncerBatchMarkLoadedPublishesOnce(t *testing.T) {
+	cfg := config.Default()
+	tmp := t.TempDir()
+	paths := config.ResolvePaths(cfg, tmp, filepath.Join(tmp, "config.json"), config.Overrides{})
+	auth := &stubAuth{sess: "s1"}
+	publishCount := 0
+	sup := NewSupervisor(cfg, paths, auth, nil, func(cids []string) {
+		publishCount++
+	})
+
+	for i := 0; i < 50; i++ {
+		sup.markLoadedNoPublish("cid-" + strconv.Itoa(i))
+	}
+	if publishCount != 0 {
+		t.Fatalf("expected markLoadedNoPublish not to broadcast per item, got %d", publishCount)
+	}
+	sup.publishTrackedCIDsSnapshot()
+	if publishCount != 1 {
+		t.Fatalf("expected exactly 1 broadcast after batch publish, got %d", publishCount)
+	}
+	if len(sup.TrackedCIDsSnapshot(100)) != 50 {
+		t.Fatalf("expected 50 tracked CIDs, got %d", len(sup.TrackedCIDsSnapshot(100)))
+	}
+}
+
+func TestSyncerAuditRegressions(t *testing.T) {
+	// 1. O(1) lruCache eviction order and ReverseKeys recency.
+	lru := newLRUCache[int](3)
+	lru.Put("a", 1)
+	lru.Put("b", 2)
+	lru.Put("c", 3)
+	if v, ok := lru.Get("a"); !ok || v != 1 {
+		t.Fatalf("expected a=1, got %v %v", v, ok)
+	}
+	lru.Put("d", 4) // should evict "b"
+	if lru.Has("b") {
+		t.Fatal("expected oldest key b to be evicted")
+	}
+	rk := lru.ReverseKeys()
+	if len(rk) != 3 || rk[0] != "d" || rk[1] != "a" || rk[2] != "c" {
+		t.Fatalf("unexpected ReverseKeys order: %v", rk)
+	}
+
+	// 2. RefreshAndInspect releases syncMu before invoking callbacks and recovers callback panics.
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "summaries.db")
+	convsDir := filepath.Join(tmp, "conversations")
+	if err := os.MkdirAll(convsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`CREATE TABLE conversation_summaries (conversation_id TEXT, project_id TEXT, last_modified_time TEXT, step_count INTEGER)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+	_, err = db.Exec(`INSERT INTO conversation_summaries VALUES ('cid-cb', 'proj1', ?, 5)`, nowISO)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+	if err := os.WriteFile(filepath.Join(convsDir, "cid-cb.db"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"trajectorySummaries":{"cid-cb":{"status":"CASCADE_RUN_STATUS_IDLE","stepCount":2}}}`))
+	}))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	port, _ := strconv.Atoi(u.Port())
+
+	cfg := config.Default()
+	cfg.HubHost = "127.0.0.1"
+	cfg.HubPort = port
+	paths := &config.ResolvedPaths{SummaryDBFile: dbPath, ConversationsDir: convsDir}
+	auth := &stubAuth{sess: "sess-1"}
+
+	var sup *Supervisor
+	cbCalled := false
+	sup = NewSupervisor(cfg, paths, auth, nil, func(cids []string) {
+		cbCalled = true
+		// Must not deadlock: syncMu must NOT be held when callback executes.
+		if !sup.syncMu.TryLock() {
+			t.Errorf("syncMu was still held during onTrackedCIDsReady callback")
+		} else {
+			sup.syncMu.Unlock()
+		}
+		panic("simulated callback panic")
+	})
+
+	// Seed session epoch first.
+	sup.SyncOnce(context.Background(), true)
+	cbCalled = false
+	res := sup.RefreshAndInspect(context.Background())
+	if ok, _ := res["ok"].(bool); !ok {
+		t.Fatalf("expected RefreshAndInspect ok=true, got %v", res)
+	}
+	// Verify panic recovery worked cleanly even if callback fired.
+	sup.fireTrackedCIDsCallback([]string{"cid-cb"})
+	if !cbCalled {
+		t.Fatal("expected callback to be invoked and recovered cleanly")
+	}
+}
