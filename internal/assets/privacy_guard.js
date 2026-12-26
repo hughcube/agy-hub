@@ -607,6 +607,13 @@
       '#__agy_panel .cli-sync-acts button.p-takeover{flex:none;background:rgba(217,164,65,.14);border-color:rgba(217,164,65,.36);color:#d9a441;display:none}',
       '#__agy_panel .cli-sync-acts button.p-takeover:hover{background:rgba(217,164,65,.22);color:#eab95c}',
       '#__agy_panel .cli-sync-acts button.p-sync-force{flex:none;color:var(--secondary-foreground,#bcbdc6)}',
+      '#__agy_panel .push-sec{margin:10px 0;padding-top:10px;border-top:1px solid var(--border,rgba(255,255,255,.08))}',
+      '#__agy_panel .push-sec .p-push-toggle{flex:1 1 120px;background:rgba(52,211,153,.14);border-color:rgba(52,211,153,.34);color:#34d399}',
+      '#__agy_panel .push-sec .p-push-toggle:hover{background:rgba(52,211,153,.22);color:#6ee7b7}',
+      '#__agy_panel .push-sec .p-push-toggle.is-on{background:rgba(248,113,113,.14);border-color:rgba(248,113,113,.34);color:#f87171}',
+      '#__agy_panel .push-sec .p-push-toggle.is-on:hover{background:rgba(248,113,113,.22);color:#fca5a5}',
+      '#__agy_panel .push-sec .p-push-test{flex:none;color:var(--secondary-foreground,#bcbdc6)}',
+      '#__agy_panel .push-sec button:disabled{opacity:.55;cursor:default}',
       '#__agy_proj .agy-proj-sync{display:inline-flex;align-items:center;gap:4px;border:0;background:transparent;color:#60a5fa;font:500 11px/1 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-variant-numeric:tabular-nums;height:18px;padding:0 5px;margin:0 -3px 0 0;border-radius:5px;cursor:pointer;flex:none;white-space:nowrap;-webkit-tap-highlight-color:transparent;transition:color .15s,background .15s}',
       '#__agy_proj .agy-proj-sync svg{width:11px;height:11px;flex:none;stroke:currentColor;fill:none;stroke-width:2.1;stroke-linecap:round;stroke-linejoin:round}',
       '#__agy_proj .agy-proj-sync.is-spin svg{animation:__agy_spin .7s linear infinite}',
@@ -691,7 +698,7 @@
       SVG_ACTIVITY +
       '<span>连接检测</span></button><button type="button" class="p-hard">' +
       SVG_RELOAD +
-      '<span>强制刷新</span></button></div><div class="cli-sync-sec"><div class="cli-sync-hd"><span>CLI 会话同步</span><span class="cli-sync-hint">独立功能 · 重启前弹窗确认</span></div><div class="cli-sync-acts"><button type="button" class="p-sync">同步</button><button type="button" class="p-takeover" title="安全退出电脑端单会话 CLI 释放锁并接管">接管</button><button type="button" class="p-sync-force" title="即使未检测到新步数，也经确认后软重启 Hub 从磁盘重载">重载 Hub</button></div></div><div style="margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:11.5px;color:var(--muted-foreground,#87888f)"><span>单击刷新 · 长按/右键菜单 · 拖拽贴边</span><button type="button" class="p-toggle-fab" style="flex:none;background:none;border:1px solid var(--border,rgba(255,255,255,.1));color:var(--secondary-foreground,#bcbdc6);border-radius:7px;padding:3px 8px;font-size:11px;cursor:pointer">隐藏</button></div><div class="meta">检测中…</div></div>';
+      '<span>强制刷新</span></button></div><div class="cli-sync-sec"><div class="cli-sync-hd"><span>CLI 会话同步</span><span class="cli-sync-hint">独立功能 · 重启前弹窗确认</span></div><div class="cli-sync-acts"><button type="button" class="p-sync">同步</button><button type="button" class="p-takeover" title="安全退出电脑端单会话 CLI 释放锁并接管">接管</button><button type="button" class="p-sync-force" title="即使未检测到新步数，也经确认后软重启 Hub 从磁盘重载">重载 Hub</button></div></div><div class="push-sec"><div class="cli-sync-hd"><span>锁屏推送通知</span><span class="cli-sync-hint p-push-hint">检测中…</span></div><div class="cli-sync-acts"><button type="button" class="p-push-toggle">开启通知</button><button type="button" class="p-push-test" disabled>测试推送</button></div></div><div style="margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:11.5px;color:var(--muted-foreground,#87888f)"><span>单击刷新 · 长按/右键菜单 · 拖拽贴边</span><button type="button" class="p-toggle-fab" style="flex:none;background:none;border:1px solid var(--border,rgba(255,255,255,.1));color:var(--secondary-foreground,#bcbdc6);border-radius:7px;padding:3px 8px;font-size:11px;cursor:pointer">隐藏</button></div><div class="meta">检测中…</div></div>';
     panelEl.addEventListener('pointerdown', function (e) {
       // Use pointerdown for backdrop click detection so releasing a >850ms long-press on the FAB does not dismiss the panel immediately
       if (e.target === panelEl) {
@@ -3789,4 +3796,461 @@
   }
 
   window.addEventListener('resize', projSched);
+
+  // =========================================================================
+  // 4. PWA Web Push notifications (iPhone/desktop lock-screen alerts)
+  // =========================================================================
+  (function initWebPushUI() {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+
+    var pushHintEl = null;
+    var pushToggleBtn = null;
+    var pushTestBtn = null;
+    var pushBusy = false;
+    var pushSubscribed = false;
+    var pushEnabledServer = false;
+    var pushSuppressWhenVisible = false;
+    var pushVapidKey = '';
+    var pushSubCount = 0;
+    var pushFetch = typeof rawFetch === 'function' ? rawFetch : window.fetch.bind(window);
+
+    function isIOSDevice() {
+      try {
+        var ua = navigator.userAgent || '';
+        return /iPad|iPhone|iPod/i.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+      } catch (e) {
+        return false;
+      }
+    }
+
+    function isStandalonePWA() {
+      try {
+        if (window.navigator && window.navigator.standalone === true) return true;
+        if (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) return true;
+      } catch (e) {}
+      return false;
+    }
+
+    function sanitizeSameOriginPath(raw) {
+      if (typeof raw !== 'string') return '';
+      if (raw.length === 0 || raw.charAt(0) !== '/') return '';
+      if (raw.indexOf('//') === 0 || raw.indexOf('/\\') === 0) return '';
+      if (/[\x00-\x1f\x7f]/.test(raw)) return '';
+      try {
+        var u = new URL(raw, location.origin);
+        if (u.origin !== location.origin) return '';
+        return u.pathname + u.search + u.hash;
+      } catch (e) {
+        return '';
+      }
+    }
+
+    function urlBase64ToUint8Array(base64String) {
+      var pad = '='.repeat((4 - (base64String.length % 4)) % 4);
+      var b64 = (base64String + pad).replace(/-/g, '+').replace(/_/g, '/');
+      var raw = atob(b64);
+      var out = new Uint8Array(raw.length);
+      for (var i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+      return out;
+    }
+
+    function arrayBufferToBase64URL(buf) {
+      if (!buf) return '';
+      var bytes = new Uint8Array(buf);
+      var bin = '';
+      for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    }
+
+    function subscriptionMatchesVapidKey(sub, expectedKey) {
+      if (!sub || !expectedKey) return false;
+      try {
+        var opts = sub.options;
+        if (!opts || !opts.applicationServerKey) return true;
+        var curKey = arrayBufferToBase64URL(opts.applicationServerKey);
+        return !curKey || curKey === expectedKey;
+      } catch (e) {
+        return true;
+      }
+    }
+
+    function getSubKeys(sub) {
+      if (!sub) return null;
+      var jsonSub = typeof sub.toJSON === 'function' ? sub.toJSON() : null;
+      var endpoint = (jsonSub && jsonSub.endpoint) || sub.endpoint || '';
+      var p256dh = (jsonSub && jsonSub.keys && jsonSub.keys.p256dh) || '';
+      var auth = (jsonSub && jsonSub.keys && jsonSub.keys.auth) || '';
+      if ((!p256dh || !auth) && typeof sub.getKey === 'function') {
+        try {
+          if (!p256dh) p256dh = arrayBufferToBase64URL(sub.getKey('p256dh'));
+          if (!auth) auth = arrayBufferToBase64URL(sub.getKey('auth'));
+        } catch (e) {}
+      }
+      if (!endpoint || !p256dh || !auth) return null;
+      return { endpoint: endpoint, keys: { p256dh: p256dh, auth: auth } };
+    }
+
+    function getCSRFToken() {
+      try {
+        return String((window.__APP_CONFIG__ && window.__APP_CONFIG__.csrfToken) || '').trim();
+      } catch (e) {
+        return '';
+      }
+    }
+
+    function postJSON(url, bodyObj, keepalive) {
+      var headers = { 'Content-Type': 'application/json' };
+      var csrf = getCSRFToken();
+      if (csrf) headers['X-Codeium-Csrf-Token'] = csrf;
+      var init = {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: headers,
+        body: JSON.stringify(bodyObj || {}),
+      };
+      if (keepalive) init.keepalive = true;
+      return pushFetch(url, init).then(function (r) {
+        return r.json().catch(function () {
+          return { ok: false, error: 'HTTP ' + r.status };
+        }).then(function (data) {
+          return { status: r.status, data: data };
+        });
+      });
+    }
+
+    function renderPushUI(overrideMsg) {
+      if (!pushHintEl || !pushToggleBtn || !pushTestBtn) return;
+      var hasSW = 'serviceWorker' in navigator;
+      var hasPush = 'PushManager' in window && typeof Notification !== 'undefined';
+      var isSecure = window.isSecureContext === true;
+
+      if (!isSecure) {
+        pushHintEl.textContent = overrideMsg || '需要 HTTPS 环境才支持推送';
+        pushToggleBtn.textContent = '开启通知';
+        pushToggleBtn.classList.remove('is-on');
+        pushToggleBtn.disabled = true;
+        pushTestBtn.disabled = true;
+        return;
+      }
+      if (isIOSDevice() && !isStandalonePWA()) {
+        pushHintEl.textContent = overrideMsg || 'iPhone 请先在 Safari 点分享→添加到主屏幕';
+        pushToggleBtn.textContent = '开启通知';
+        pushToggleBtn.classList.remove('is-on');
+        pushToggleBtn.disabled = true;
+        pushTestBtn.disabled = true;
+        return;
+      }
+      if (!hasSW || !hasPush) {
+        pushHintEl.textContent = overrideMsg || '当前浏览器不支持 Web Push';
+        pushToggleBtn.textContent = '开启通知';
+        pushToggleBtn.classList.remove('is-on');
+        pushToggleBtn.disabled = true;
+        pushTestBtn.disabled = true;
+        return;
+      }
+      if (!pushEnabledServer) {
+        pushHintEl.textContent = overrideMsg || '服务端未启用推送';
+        pushToggleBtn.textContent = '开启通知';
+        pushToggleBtn.classList.remove('is-on');
+        pushToggleBtn.disabled = true;
+        pushTestBtn.disabled = true;
+        return;
+      }
+      if (Notification.permission === 'denied') {
+        pushHintEl.textContent = overrideMsg || '通知权限已被拒绝，请在系统设置中开启';
+        pushToggleBtn.textContent = '开启通知';
+        pushToggleBtn.classList.remove('is-on');
+        pushToggleBtn.disabled = true;
+        pushTestBtn.disabled = true;
+        return;
+      }
+
+      pushToggleBtn.disabled = pushBusy;
+      pushTestBtn.disabled = pushBusy || !pushSubscribed;
+      if (pushSubscribed) {
+        pushToggleBtn.textContent = pushBusy ? '处理中…' : '关闭通知';
+        pushToggleBtn.classList.add('is-on');
+        pushHintEl.textContent = overrideMsg || ('已开启 · ' + Math.max(1, pushSubCount) + ' 台设备');
+      } else {
+        pushToggleBtn.textContent = pushBusy ? '开启中…' : '开启通知';
+        pushToggleBtn.classList.remove('is-on');
+        pushHintEl.textContent = overrideMsg || '锁屏后接收任务完成/审批提醒';
+      }
+    }
+
+    function ensureSWRegistration() {
+      return navigator.serviceWorker.register('/__agy_sw.js', { scope: '/' }).then(function () {
+        return navigator.serviceWorker.ready;
+      });
+    }
+
+    function refreshPushState(autoSyncIfSubscribed) {
+      if (!window.isSecureContext) {
+        renderPushUI();
+        return Promise.resolve();
+      }
+      return pushFetch('/__agy_push/status', { credentials: 'same-origin' })
+        .then(function (r) {
+          return r.json();
+        })
+        .then(function (st) {
+          pushEnabledServer = !!(st && st.enabled);
+          pushVapidKey = (st && st.vapid_public_key) || '';
+          pushSubCount = (st && st.subscription_count) || 0;
+          pushSuppressWhenVisible = !!(st && st.suppress_when_visible);
+          if (!pushEnabledServer || !('serviceWorker' in navigator) || !('PushManager' in window)) {
+            pushSubscribed = false;
+            renderPushUI();
+            return;
+          }
+          return navigator.serviceWorker.getRegistration('/').then(function (reg) {
+            if (!reg || !reg.pushManager) {
+              pushSubscribed = false;
+              renderPushUI();
+              return;
+            }
+            return reg.pushManager.getSubscription().then(function (sub) {
+              if (!sub) {
+                pushSubscribed = false;
+                renderPushUI();
+                return;
+              }
+              if (!subscriptionMatchesVapidKey(sub, pushVapidKey)) {
+                // Server VAPID key rotated: unsubscribe stale browser subscription so user can cleanly re-subscribe.
+                var staleEp = sub.endpoint || '';
+                return sub
+                  .unsubscribe()
+                  .catch(function () {})
+                  .then(function () {
+                    if (staleEp) return postJSON('/__agy_push/unsubscribe', { endpoint: staleEp }).catch(function () {});
+                  })
+                  .then(function () {
+                    pushSubscribed = false;
+                    renderPushUI('推送密钥已更新，请重新开启');
+                  });
+              }
+              var payload = getSubKeys(sub);
+              if (!payload) {
+                pushSubscribed = false;
+                renderPushUI();
+                return;
+              }
+              if (autoSyncIfSubscribed) {
+                return postJSON('/__agy_push/subscribe', payload).then(function (res) {
+                  pushSubscribed = !!(res && res.data && res.data.ok);
+                  if (res && res.data && typeof res.data.subscription_count === 'number') {
+                    pushSubCount = res.data.subscription_count;
+                  }
+                  renderPushUI();
+                });
+              }
+              return postJSON('/__agy_push/status', { endpoint: payload.endpoint }).then(function (res) {
+                pushSubscribed = !!(res && res.data && res.data.subscribed);
+                if (res && res.data && typeof res.data.subscription_count === 'number') {
+                  pushSubCount = res.data.subscription_count;
+                }
+                renderPushUI();
+              });
+            });
+          });
+        })
+        .catch(function () {
+          renderPushUI();
+        });
+    }
+
+    function enablePush() {
+      if (pushBusy) return;
+      pushBusy = true;
+      renderPushUI('请求通知权限…');
+      // Call Notification.requestPermission() synchronously inside the click handler so iOS Safari preserves user gesture.
+      var permPromise;
+      try {
+        permPromise =
+          Notification.permission === 'granted'
+            ? Promise.resolve('granted')
+            : Promise.resolve(Notification.requestPermission());
+      } catch (syncErr) {
+        pushBusy = false;
+        renderPushUI((syncErr && syncErr.message) || '请求通知权限失败');
+        return;
+      }
+
+      permPromise
+        .then(function (perm) {
+          if (perm !== 'granted') {
+            throw new Error(perm === 'denied' ? '通知权限被拒绝' : '未授予通知权限');
+          }
+          renderPushUI('正在注册推送通道…');
+          return pushFetch('/__agy_push/status', { credentials: 'same-origin' })
+            .then(function (r) {
+              return r.json();
+            })
+            .then(function (st) {
+              if (!st || !st.enabled || !st.vapid_public_key) {
+                throw new Error('服务端未启用 Web Push');
+              }
+              pushEnabledServer = true;
+              pushVapidKey = st.vapid_public_key;
+              pushSuppressWhenVisible = !!st.suppress_when_visible;
+              return ensureSWRegistration();
+            });
+        })
+        .then(function (reg) {
+          return reg.pushManager.getSubscription().then(function (existing) {
+            if (existing) {
+              if (subscriptionMatchesVapidKey(existing, pushVapidKey)) {
+                return existing;
+              }
+              return existing
+                .unsubscribe()
+                .catch(function () {})
+                .then(function () {
+                  return reg.pushManager.subscribe({
+                    userVisibleOnly: true,
+                    applicationServerKey: urlBase64ToUint8Array(pushVapidKey),
+                  });
+                });
+            }
+            return reg.pushManager.subscribe({
+              userVisibleOnly: true,
+              applicationServerKey: urlBase64ToUint8Array(pushVapidKey),
+            });
+          });
+        })
+        .then(function (sub) {
+          var payload = getSubKeys(sub);
+          if (!payload) throw new Error('无法读取浏览器推送密钥');
+          return postJSON('/__agy_push/subscribe', payload);
+        })
+        .then(function (res) {
+          if (!res || !res.data || !res.data.ok) {
+            throw new Error((res && res.data && res.data.error) || '订阅保存失败');
+          }
+          pushSubscribed = true;
+          if (typeof res.data.subscription_count === 'number') pushSubCount = res.data.subscription_count;
+          pushBusy = false;
+          renderPushUI('已开启 · 可点右侧测试');
+        })
+        .catch(function (err) {
+          pushBusy = false;
+          renderPushUI((err && err.message) || '开启失败');
+        });
+    }
+
+    function disablePush() {
+      if (pushBusy) return;
+      pushBusy = true;
+      renderPushUI('正在关闭…');
+      navigator.serviceWorker
+        .getRegistration('/')
+        .then(function (reg) {
+          if (!reg || !reg.pushManager) return null;
+          return reg.pushManager.getSubscription();
+        })
+        .then(function (sub) {
+          if (!sub) return;
+          var ep = sub.endpoint || '';
+          return sub
+            .unsubscribe()
+            .catch(function () {})
+            .then(function () {
+              if (ep) return postJSON('/__agy_push/unsubscribe', { endpoint: ep });
+            });
+        })
+        .then(function (res) {
+          pushSubscribed = false;
+          if (res && res.data && typeof res.data.subscription_count === 'number') {
+            pushSubCount = res.data.subscription_count;
+          }
+          pushBusy = false;
+          renderPushUI('已关闭本设备推送');
+        })
+        .catch(function () {
+          pushBusy = false;
+          renderPushUI('关闭失败，请重试');
+        });
+    }
+
+    function sendTestPush() {
+      if (pushBusy || !pushSubscribed) return;
+      pushBusy = true;
+      renderPushUI('正在发送测试通知…');
+      postJSON('/__agy_push/test', {})
+        .then(function (res) {
+          pushBusy = false;
+          if (res && res.data && res.data.ok) {
+            renderPushUI('已发送(' + (res.data.sent || 1) + ')，请查看系统通知');
+          } else {
+            var msg = (res && res.data && res.data.errors && res.data.errors[0]) || (res && res.data && res.data.error) || '推送失败';
+            renderPushUI('失败: ' + msg);
+          }
+        })
+        .catch(function () {
+          pushBusy = false;
+          renderPushUI('网络异常，测试推送失败');
+        });
+    }
+
+    function reportPresence(visible) {
+      if (!pushSubscribed || !pushSuppressWhenVisible) return;
+      if (downMode || unloading || (typeof isPlannedRestart === 'function' && isPlannedRestart())) return;
+      var cid = typeof currentConversationId === 'function' ? currentConversationId() : '';
+      try {
+        postJSON('/__agy_push/presence', { cid: cid, visible: !!visible }, !visible).catch(function () {});
+      } catch (e) {}
+    }
+
+    function bindPushUI() {
+      var panel = document.getElementById('__agy_panel');
+      if (!panel) return false;
+      pushHintEl = panel.querySelector('.p-push-hint');
+      pushToggleBtn = panel.querySelector('.p-push-toggle');
+      pushTestBtn = panel.querySelector('.p-push-test');
+      if (!pushHintEl || !pushToggleBtn || !pushTestBtn) return false;
+      pushToggleBtn.onclick = function () {
+        if (pushSubscribed) disablePush();
+        else enablePush();
+      };
+      pushTestBtn.onclick = function () {
+        sendTestPush();
+      };
+      refreshPushState(true);
+      return true;
+    }
+
+    function startPushModule() {
+      if (!bindPushUI()) {
+        setTimeout(bindPushUI, 150);
+        setTimeout(bindPushUI, 1000);
+      }
+      document.addEventListener('visibilitychange', function () {
+        reportPresence(document.visibilityState === 'visible');
+      });
+      setInterval(function () {
+        if (document.visibilityState === 'visible') {
+          reportPresence(true);
+        }
+      }, 20000);
+      if ('serviceWorker' in navigator && typeof navigator.serviceWorker.addEventListener === 'function') {
+        navigator.serviceWorker.addEventListener('message', function (ev) {
+          var d = ev && ev.data;
+          if (d && d.type === '__agy_open_url' && typeof d.url === 'string') {
+            var safePath = sanitizeSameOriginPath(d.url);
+            if (!safePath) return;
+            try {
+              var curFull = location.pathname + location.search + location.hash;
+              if (curFull !== safePath) location.assign(safePath);
+            } catch (e) {}
+          }
+        });
+      }
+    }
+
+    if (document.readyState === 'loading') {
+      window.addEventListener('DOMContentLoaded', startPushModule);
+    } else {
+      startPushModule();
+    }
+  })();
 })();

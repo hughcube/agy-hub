@@ -453,9 +453,11 @@ type Supervisor struct {
 	dbPath             string
 	convsDir           string
 	auth               AuthProvider
-	onStateChange      func()
-	onTrackedCIDsReady func([]string)
-	localClient        *http.Client
+	onStateChange             func()
+	onTrackedCIDsReady        func([]string)
+	onSummariesObserved       func(map[string]any)
+	hasActiveSummariesObserve func() bool
+	localClient               *http.Client
 
 	mu                 sync.Mutex
 	syncMu             sync.Mutex
@@ -520,6 +522,26 @@ func NewSupervisor(
 		staleByCID:      map[string]staleEntry{},
 		loadedCIDsCache: map[string]bool{},
 		hubStepsCache:   map[string]int{},
+	}
+}
+
+// SetSummariesObserver registers an unlocked callback invoked whenever live trajectorySummaries are fetched.
+func (s *Supervisor) SetSummariesObserver(onObserved func(map[string]any), hasActive func() bool) {
+	s.mu.Lock()
+	s.onSummariesObserved = onObserved
+	s.hasActiveSummariesObserve = hasActive
+	s.mu.Unlock()
+}
+
+func (s *Supervisor) notifySummariesObserved(summaries map[string]any) {
+	if len(summaries) == 0 {
+		return
+	}
+	s.mu.Lock()
+	fn := s.onSummariesObserved
+	s.mu.Unlock()
+	if fn != nil {
+		fn(summaries)
 	}
 }
 
@@ -1413,8 +1435,14 @@ func (s *Supervisor) SyncOnce(ctx context.Context, force bool) int {
 		s.resetCacheForNewSession(session)
 		force = true
 	}
+	s.mu.Lock()
+	hubWasBusy := s.hubBusyCount > 0
+	obsActive := s.hasActiveSummariesObserve != nil && s.hasActiveSummariesObserve()
+	s.mu.Unlock()
+
 	sig := s.currentDBSig()
-	if sig.db == (fileSig{}) && sig.wal == (fileSig{}) {
+	hasLocalDB := sig.db != (fileSig{}) || sig.wal != (fileSig{})
+	if !hasLocalDB && !obsActive {
 		tracked, stateChanged := s.takeDeferredCallbacksLocked()
 		s.syncMu.Unlock()
 		s.flushDeferredCallbacks(tracked, stateChanged)
@@ -1429,24 +1457,30 @@ func (s *Supervisor) SyncOnce(ctx context.Context, force bool) int {
 			break
 		}
 	}
-	s.mu.Lock()
-	hubWasBusy := s.hubBusyCount > 0
-	s.mu.Unlock()
-	if !force && s.lastDBSig != nil && *s.lastDBSig == sig && !hasDueRetry && !hubWasBusy {
+	if !force && hasLocalDB && s.lastDBSig != nil && *s.lastDBSig == sig && !hasDueRetry && !hubWasBusy && !obsActive {
 		tracked, stateChanged := s.takeDeferredCallbacksLocked()
 		s.syncMu.Unlock()
 		s.flushDeferredCallbacks(tracked, stateChanged)
 		return 0
 	}
 
-	candidates, hasPendingEmpty, err := s.queryCandidates(ctx)
-	if err != nil {
-		slog.Debug("read-only summary db query failed", "error", err)
-		s.setError("sqlite: " + err.Error())
-		tracked, stateChanged := s.takeDeferredCallbacksLocked()
-		s.syncMu.Unlock()
-		s.flushDeferredCallbacks(tracked, stateChanged)
-		return 0
+	var (
+		candidates      []candidateRow
+		hasPendingEmpty bool
+		err             error
+	)
+	if hasLocalDB {
+		candidates, hasPendingEmpty, err = s.queryCandidates(ctx)
+		if err != nil {
+			slog.Debug("read-only summary db query failed", "error", err)
+			s.setError("sqlite: " + err.Error())
+			if !obsActive {
+				tracked, stateChanged := s.takeDeferredCallbacksLocked()
+				s.syncMu.Unlock()
+				s.flushDeferredCallbacks(tracked, stateChanged)
+				return 0
+			}
+		}
 	}
 
 	candSet := make(map[string]bool, len(candidates))
@@ -1479,7 +1513,7 @@ func (s *Supervisor) SyncOnce(ctx context.Context, force bool) int {
 			hasAnyStep = true
 		}
 	}
-	needStaleCheck := (hasAnyStep || s.knownLoaded.Len() > 0 || hubWasBusy) && !usedImmutable && (len(candidates) > 0 || s.knownLoaded.Len() > 0 || hubWasBusy)
+	needStaleCheck := ((hasAnyStep || s.knownLoaded.Len() > 0 || hubWasBusy) && !usedImmutable && (len(candidates) > 0 || s.knownLoaded.Len() > 0 || hubWasBusy)) || obsActive
 
 	if len(pending) == 0 && !needStaleCheck {
 		if !hasPendingEmpty && !usedImmutable && s.auth.GetSession() == session {
@@ -1517,11 +1551,13 @@ func (s *Supervisor) SyncOnce(ctx context.Context, force bool) int {
 	}
 
 	// Phase C (locked): merge summaries, update stale map, and determine unloaded batch.
+	var observedSummaries map[string]any
 	s.syncMu.Lock()
 	s.deferTrackedCB = true
 	s.deferredTracked = nil
 	s.deferredStateCB = false
 	if summaries, ok := resp["trajectorySummaries"].(map[string]any); ok {
+		observedSummaries = summaries
 		if s.auth.GetSession() == session && session == s.lastSession {
 			for k := range summaries {
 				s.markLoadedNoPublish(k)
@@ -1558,11 +1594,13 @@ func (s *Supervisor) SyncOnce(ctx context.Context, force bool) int {
 		tracked, stateChanged := s.takeDeferredCallbacksLocked()
 		s.syncMu.Unlock()
 		s.flushDeferredCallbacks(tracked, stateChanged)
+		s.notifySummariesObserved(observedSummaries)
 		return 0
 	}
 	phaseCCB, phaseCState := s.takeDeferredCallbacksLocked()
 	s.syncMu.Unlock()
 	s.flushDeferredCallbacks(phaseCCB, phaseCState)
+	s.notifySummariesObserved(observedSummaries)
 
 	// Phase D (unlocked): pre-warm up to maxLoadPerCycle unloaded candidates using a bounded worker pool.
 	var loadedIDs []string

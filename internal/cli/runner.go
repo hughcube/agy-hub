@@ -19,6 +19,7 @@ import (
 	"github.com/hughcube/agy-hub/internal/probe"
 	"github.com/hughcube/agy-hub/internal/proxy"
 	"github.com/hughcube/agy-hub/internal/ptyproc"
+	"github.com/hughcube/agy-hub/internal/push"
 	"github.com/hughcube/agy-hub/internal/service"
 	"github.com/hughcube/agy-hub/internal/syncer"
 	"github.com/hughcube/agy-hub/internal/takeover"
@@ -122,6 +123,7 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 		tunSup    *tunnel.Supervisor
 		syncSup   *syncer.Supervisor
 		takeCoord *takeover.Coordinator
+		pushMgr   *push.Manager
 		proxySrv  *proxy.Server
 	)
 
@@ -176,12 +178,30 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 		tunSup = tunnel.NewSupervisor(cfg, paths, writeState)
 	}
 
+	if cfg.Push.Enabled {
+		pushMgr = push.NewManager(cfg.Push, cfg.PublicURL, paths.VAPIDKeyFile, paths.PushSubsFile)
+		pushMgr.SetBaseContext(rootCtx)
+	}
+
 	if cfg.Sync.Enabled && cfg.Sync.IntervalSecs > 0 {
 		syncSup = syncer.NewSupervisor(cfg, paths, auth, writeState, func(cids []string) {
 			if takeCoord != nil {
 				takeCoord.TriggerL1BackgroundRefresh(cids)
 			}
 		})
+		if pushMgr != nil {
+			syncSup.SetSummariesObserver(pushMgr.ObserveSummaries, pushMgr.HasSubscriptions)
+		}
+	} else if pushMgr != nil {
+		// When sync is disabled, run a lightweight observer-only supervisor so Web Push transitions still fire.
+		obsCfg := *cfg
+		obsCfg.Sync.Enabled = true
+		obsCfg.Sync.IntervalSecs = 3.0
+		obsPaths := *paths
+		obsPaths.SummaryDBFile = ""
+		obsPaths.ConversationsDir = ""
+		syncSup = syncer.NewSupervisor(&obsCfg, &obsPaths, auth, nil, nil)
+		syncSup.SetSummariesObserver(pushMgr.ObserveSummaries, pushMgr.HasSubscriptions)
 	}
 
 	onNetReady := func() {
@@ -303,6 +323,76 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 			},
 			TakeoverExecute: func(ctx context.Context, cid, confirmToken string, allowCancel, forceRestart bool) (int, map[string]any) {
 				return takeCoord.Execute(ctx, cid, confirmToken, allowCancel, forceRestart)
+			},
+			PushStatus: func(endpoint string) (int, map[string]any) {
+				if pushMgr == nil {
+					return 200, map[string]any{"enabled": false, "subscription_count": 0, "subscribed": false, "suppress_when_visible": false}
+				}
+				st := pushMgr.Status(endpoint)
+				return 200, map[string]any{
+					"enabled":               st.Enabled,
+					"vapid_public_key":      st.VAPIDPublicKey,
+					"subscription_count":    st.SubscriptionCount,
+					"subscribed":            st.Subscribed,
+					"suppress_when_visible": st.SuppressWhenVisible,
+				}
+			},
+			PushSubscribe: func(endpoint, p256dh, authKey, ua string) (int, map[string]any) {
+				if pushMgr == nil || !pushMgr.Enabled() {
+					return 503, map[string]any{"ok": false, "error": "web push disabled"}
+				}
+				sub, err := pushMgr.Subscribe(endpoint, p256dh, authKey, ua)
+				if err != nil {
+					slog.Warn("web push subscribe rejected", "error", config.RedactSecrets(err.Error()))
+					return 400, map[string]any{"ok": false, "error": "invalid_subscription"}
+				}
+				st := pushMgr.Status(endpoint)
+				return 200, map[string]any{
+					"ok":                 true,
+					"id":                 sub.ID,
+					"subscription_count": st.SubscriptionCount,
+				}
+			},
+			PushUnsubscribe: func(endpoint string) (int, map[string]any) {
+				if pushMgr == nil {
+					return 200, map[string]any{"ok": true, "removed": false, "subscription_count": 0}
+				}
+				removed, err := pushMgr.Unsubscribe(endpoint)
+				if err != nil {
+					slog.Warn("web push unsubscribe failed", "error", config.RedactSecrets(err.Error()))
+					return 500, map[string]any{"ok": false, "error": "unsubscribe_failed"}
+				}
+				st := pushMgr.Status("")
+				return 200, map[string]any{
+					"ok":                 true,
+					"removed":            removed,
+					"subscription_count": st.SubscriptionCount,
+				}
+			},
+			PushTest: func(ctx context.Context) (int, map[string]any) {
+				if pushMgr == nil || !pushMgr.Enabled() {
+					return 503, map[string]any{"ok": false, "error": "web push disabled"}
+				}
+				res := pushMgr.SendTest(ctx)
+				code := 200
+				if !res.OK {
+					code = 502
+					if len(res.Errors) == 1 && res.Errors[0] == "no active subscriptions" {
+						code = 400
+					}
+				}
+				return code, map[string]any{
+					"ok":      res.OK,
+					"sent":    res.Sent,
+					"failed":  res.Failed,
+					"removed": res.Removed,
+					"errors":  res.Errors,
+				}
+			},
+			PushPresence: func(cid string, visible bool) {
+				if pushMgr != nil {
+					pushMgr.RecordPresence(cid, visible)
+				}
 			},
 			OnHTMLRequest: func() {
 				if syncSup != nil {
