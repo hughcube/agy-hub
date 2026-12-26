@@ -357,6 +357,18 @@ type SyncConfig struct {
 	ConversationsDir  string  `json:"conversations_dir,omitempty"`
 }
 
+// PushConfig controls native PWA Web Push (RFC 8291/8292 VAPID) notifications.
+type PushConfig struct {
+	Enabled             bool    `json:"enabled"`
+	MinDurationSecs     float64 `json:"min_duration_secs"`
+	CooldownSecs        float64 `json:"cooldown_secs"`
+	NotifyOnComplete    bool    `json:"notify_on_complete"`
+	NotifyOnWaiting     bool    `json:"notify_on_waiting"`
+	NotifyOnError       bool    `json:"notify_on_error"`
+	SuppressWhenVisible bool    `json:"suppress_when_visible"`
+	Subject             string  `json:"subject,omitempty"`
+}
+
 // SSHConfig controls the built-in pure-Go reverse SSH tunnel.
 type SSHConfig struct {
 	Enabled           bool   `json:"enabled"`
@@ -387,6 +399,7 @@ type Config struct {
 	Hub          HubConfig          `json:"hub"`
 	NetworkProbe NetworkProbeConfig `json:"network_probe"`
 	Sync         SyncConfig         `json:"sync"`
+	Push         PushConfig         `json:"push"`
 	SSH          SSHConfig          `json:"ssh"`
 }
 
@@ -426,9 +439,11 @@ type ResolvedPaths struct {
 	TakeoverEventsDir string
 	PresenceDir       string
 	ProjectsDir       string
-	SummaryDBFile     string
-	ConversationsDir  string
+	SummaryDBFile         string
+	ConversationsDir      string
 	PrivacyGuardFile      string
+	VAPIDKeyFile          string
+	PushSubsFile          string
 	SSHKeyPath            string
 	SSHKeyExplicit        bool
 	SSHPubPath            string
@@ -489,6 +504,16 @@ func Default() *Config {
 			IncludeDefaultCLI: false,
 			DBPath:            "",
 			ConversationsDir:  "",
+		},
+		Push: PushConfig{
+			Enabled:             true,
+			MinDurationSecs:     0.0,
+			CooldownSecs:        15.0,
+			NotifyOnComplete:    true,
+			NotifyOnWaiting:     true,
+			NotifyOnError:       true,
+			SuppressWhenVisible: false,
+			Subject:             "",
 		},
 		SSH: SSHConfig{
 			Enabled:           false,
@@ -749,6 +774,17 @@ type syncDecode struct {
 	ConversationsDir  *string  `json:"conversations_dir"`
 }
 
+type pushDecode struct {
+	Enabled             *bool    `json:"enabled"`
+	MinDurationSecs     *float64 `json:"min_duration_secs"`
+	CooldownSecs        *float64 `json:"cooldown_secs"`
+	NotifyOnComplete    *bool    `json:"notify_on_complete"`
+	NotifyOnWaiting     *bool    `json:"notify_on_waiting"`
+	NotifyOnError       *bool    `json:"notify_on_error"`
+	SuppressWhenVisible *bool    `json:"suppress_when_visible"`
+	Subject             *string  `json:"subject"`
+}
+
 type sshDecode struct {
 	Enabled           *bool  `json:"enabled"`
 	Host              string `json:"host"`
@@ -777,6 +813,7 @@ type configDecode struct {
 	Hub          hubDecode          `json:"hub"`
 	NetworkProbe NetworkProbeConfig `json:"network_probe"`
 	Sync         *syncDecode        `json:"sync"`
+	Push         *pushDecode        `json:"push"`
 	SSH          sshDecode          `json:"ssh"`
 
 	// Legacy top-level flat sync fields supported for read-only backward compatibility.
@@ -1005,6 +1042,32 @@ func loadRawConfig(configPath string, explicitConfig bool, ov Overrides) (*Confi
 		if !explicitSyncEnabled && cfg.Sync.IntervalSecs == 0 {
 			cfg.Sync.Enabled = false
 		}
+		if decCfg.Push != nil {
+			if decCfg.Push.Enabled != nil {
+				cfg.Push.Enabled = *decCfg.Push.Enabled
+			}
+			if decCfg.Push.MinDurationSecs != nil {
+				cfg.Push.MinDurationSecs = *decCfg.Push.MinDurationSecs
+			}
+			if decCfg.Push.CooldownSecs != nil {
+				cfg.Push.CooldownSecs = *decCfg.Push.CooldownSecs
+			}
+			if decCfg.Push.NotifyOnComplete != nil {
+				cfg.Push.NotifyOnComplete = *decCfg.Push.NotifyOnComplete
+			}
+			if decCfg.Push.NotifyOnWaiting != nil {
+				cfg.Push.NotifyOnWaiting = *decCfg.Push.NotifyOnWaiting
+			}
+			if decCfg.Push.NotifyOnError != nil {
+				cfg.Push.NotifyOnError = *decCfg.Push.NotifyOnError
+			}
+			if decCfg.Push.SuppressWhenVisible != nil {
+				cfg.Push.SuppressWhenVisible = *decCfg.Push.SuppressWhenVisible
+			}
+			if decCfg.Push.Subject != nil {
+				cfg.Push.Subject = *decCfg.Push.Subject
+			}
+		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, "", "", false, false, asValidationErr(fmt.Errorf("failed to read config %s: %w", cfgFile, err))
 	} else if explicitConfig {
@@ -1165,6 +1228,7 @@ func normalizeConfig(cfg *Config) {
 	cfg.SSH.User = strings.TrimSpace(cfg.SSH.User)
 	cfg.SSH.HostKey = strings.TrimSpace(cfg.SSH.HostKey)
 	cfg.SSH.Ciphers = strings.TrimSpace(cfg.SSH.Ciphers)
+	cfg.Push.Subject = strings.TrimSpace(cfg.Push.Subject)
 }
 
 // ResolvePaths computes all concrete filesystem paths with profile isolation for non-default configs.
@@ -1280,6 +1344,11 @@ func ResolvePaths(cfg *Config, homeDir, cfgFile string, _ Overrides) *ResolvedPa
 		linuxSvc = "agy-hub-" + profileID + ".service"
 	}
 
+	vapidKey := filepath.Join(cfgDir, "vapid.json")
+	if profileID != "default" {
+		vapidKey = filepath.Join(runDir, "vapid.json")
+	}
+
 	return &ResolvedPaths{
 		HomeDir:           absHome,
 		ConfigFile:        absCfg,
@@ -1298,9 +1367,11 @@ func ResolvePaths(cfg *Config, homeDir, cfgFile string, _ Overrides) *ResolvedPa
 		TakeoverEventsDir: takeoverDir,
 		PresenceDir:       presenceDir,
 		ProjectsDir:       projectsDir,
-		SummaryDBFile:     summaryDB,
-		ConversationsDir:  convsDir,
+		SummaryDBFile:         summaryDB,
+		ConversationsDir:      convsDir,
 		PrivacyGuardFile:      privacyGuardFile,
+		VAPIDKeyFile:          vapidKey,
+		PushSubsFile:          filepath.Join(runDir, "push_subscriptions.json"),
 		SSHKeyPath:            sshKey,
 		SSHKeyExplicit:        sshKeyExplicit,
 		SSHPubPath:            sshPub,
@@ -1363,6 +1434,7 @@ func checkRawControlCharsAll(c *Config) []error {
 		{"ssh.ciphers", c.SSH.Ciphers},
 		{"ssh.key_path", c.SSH.KeyPath},
 		{"ssh.known_hosts_path", c.SSH.KnownHostsPath},
+		{"push.subject", c.Push.Subject},
 	} {
 		if hasBadCtrl(item.val) {
 			safeVal := RedactSecrets(item.val)
@@ -1380,6 +1452,7 @@ func checkRawControlCharsAll(c *Config) []error {
 	}{
 		{"ssh.key_path", c.SSH.KeyPath},
 		{"ssh.known_hosts_path", c.SSH.KnownHostsPath},
+		{"push.subject", c.Push.Subject},
 	} {
 		if strings.ContainsRune(qitem.val, '"') {
 			errs = append(errs, fmt.Errorf("%s contains unsafe double-quote character: %q", qitem.name, RedactSecrets(qitem.val)))
@@ -1456,6 +1529,7 @@ func (c *Config) validateAll(paths *ResolvedPaths, checkRaw bool) []error {
 	errs = append(errs, c.validateHub(paths)...)
 	errs = append(errs, validateProbeConfigAll(c.NetworkProbe, false)...)
 	errs = append(errs, c.validateSync()...)
+	errs = append(errs, c.validatePush()...)
 	errs = append(errs, c.validateSSH(paths)...)
 	for i, e := range errs {
 		errs[i] = asValidationErr(e)
@@ -1571,6 +1645,56 @@ func (c *Config) validateSync() []error {
 		errs = append(errs, errors.New("sync.lookback_days must be >= 0"))
 	}
 	return errs
+}
+
+func (c *Config) validatePush() []error {
+	var errs []error
+	if math.IsNaN(c.Push.MinDurationSecs) || math.IsInf(c.Push.MinDurationSecs, 0) || c.Push.MinDurationSecs < 0 {
+		errs = append(errs, errors.New("push.min_duration_secs must be >= 0"))
+	}
+	if math.IsNaN(c.Push.CooldownSecs) || math.IsInf(c.Push.CooldownSecs, 0) || c.Push.CooldownSecs < 0 {
+		errs = append(errs, errors.New("push.cooldown_secs must be >= 0"))
+	}
+	if sub := strings.TrimSpace(c.Push.Subject); sub != "" {
+		if err := ValidateVAPIDSubject(sub); err != nil {
+			errs = append(errs, fmt.Errorf("push.subject: %w", err))
+		}
+	}
+	return errs
+}
+
+// ValidateVAPIDSubject checks RFC 8292 VAPID subject validity (strict APNs compatibility: rejects .local/localhost).
+func ValidateVAPIDSubject(sub string) error {
+	s := strings.TrimSpace(sub)
+	if hasWhitespaceOrCtrl(s) {
+		return errors.New("must not contain whitespace or control characters")
+	}
+	low := strings.ToLower(s)
+	switch {
+	case strings.HasPrefix(low, "mailto:"):
+		addr := s[len("mailto:"):]
+		at := strings.IndexByte(addr, '@')
+		if at <= 0 || at >= len(addr)-1 || strings.Contains(addr[at+1:], "@") {
+			return errors.New("mailto: subject must contain a valid email address")
+		}
+		dom := strings.ToLower(strings.TrimSuffix(addr[at+1:], "."))
+		if !strings.Contains(dom, ".") || dom == "localhost" || strings.HasSuffix(dom, ".localhost") || strings.HasSuffix(dom, ".local") || strings.HasSuffix(dom, ".internal") {
+			return errors.New("mailto: domain must be a public non-local domain (APNs rejects .local/localhost)")
+		}
+		return nil
+	case strings.HasPrefix(low, "https://"):
+		u, err := url.Parse(s)
+		if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Hostname() == "" || u.User != nil {
+			return errors.New("https:// subject must be a valid HTTPS URL")
+		}
+		h := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+		if !strings.Contains(h, ".") || h == "localhost" || strings.HasSuffix(h, ".localhost") || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") {
+			return errors.New("https:// host must be a public non-local domain (APNs rejects .local/localhost)")
+		}
+		return nil
+	default:
+		return errors.New("must start with mailto: or https://")
+	}
 }
 
 func (c *Config) validateSSH(paths *ResolvedPaths) []error {

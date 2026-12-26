@@ -100,6 +100,11 @@ type Hooks struct {
 	HubRefreshHandler  func(ctx context.Context, force, reloadAnyway, confirmRestart bool) (int, map[string]any)
 	TakeoverInspect    func(ctx context.Context, cid string) (int, map[string]any)
 	TakeoverExecute    func(ctx context.Context, cid, confirmToken string, allowCancelRunning, forceHubRestart bool) (int, map[string]any)
+	PushStatus         func(endpoint string) (int, map[string]any)
+	PushSubscribe      func(endpoint, p256dh, auth, userAgent string) (int, map[string]any)
+	PushUnsubscribe    func(endpoint string) (int, map[string]any)
+	PushTest           func(ctx context.Context) (int, map[string]any)
+	PushPresence       func(cid string, visible bool)
 	ExternalEnvFn      func() map[string]string
 	OnHTMLRequest      func()
 }
@@ -684,7 +689,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		requireOrigin := r.URL.Path == "/__agy_health/refresh" ||
 			r.URL.Path == "/__agy_hub/refresh" ||
 			r.URL.Path == "/__agy_takeover/inspect" ||
-			r.URL.Path == "/__agy_takeover/execute"
+			r.URL.Path == "/__agy_takeover/execute" ||
+			r.URL.Path == "/__agy_push/status" ||
+			r.URL.Path == "/__agy_push/subscribe" ||
+			r.URL.Path == "/__agy_push/unsubscribe" ||
+			r.URL.Path == "/__agy_push/test" ||
+			r.URL.Path == "/__agy_push/presence"
 		if !s.isOriginAllowed(r, reqHost, reqPort, requireOrigin) {
 			writePlain(w, http.StatusForbidden, "Forbidden Origin")
 			return
@@ -757,6 +767,24 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case p == "/__agy_takeover/execute":
 		s.handleTakeoverExecute(w, r)
+		return
+	case p == "/__agy_sw.js":
+		s.handleServiceWorker(w, r)
+		return
+	case p == "/__agy_push/status":
+		s.handlePushStatus(w, r)
+		return
+	case p == "/__agy_push/subscribe":
+		s.handlePushSubscribe(w, r)
+		return
+	case p == "/__agy_push/unsubscribe":
+		s.handlePushUnsubscribe(w, r)
+		return
+	case p == "/__agy_push/test":
+		s.handlePushTest(w, r)
+		return
+	case p == "/__agy_push/presence":
+		s.handlePushPresence(w, r)
 		return
 	case isBlockedTelemetryPath(p):
 		s.handleBlockedTelemetryRPC(w, r)

@@ -1,0 +1,115 @@
+/* Antigravity Hub lightweight PWA Service Worker (Web Push only; never intercepts fetch). */
+self.addEventListener('install', function () {
+  self.skipWaiting();
+});
+
+self.addEventListener('activate', function (event) {
+  event.waitUntil(self.clients.claim());
+});
+
+function sanitizeSameOriginPath(raw) {
+  if (typeof raw !== 'string') return '/';
+  if (raw.length === 0 || raw.charAt(0) !== '/') return '/';
+  if (raw.indexOf('//') === 0 || raw.indexOf('/\\') === 0) return '/';
+  if (/[\x00-\x1f\x7f]/.test(raw)) return '/';
+  try {
+    var u = new URL(raw, self.location.origin);
+    if (u.origin !== self.location.origin) return '/';
+    return u.pathname + u.search + u.hash;
+  } catch (e) {
+    return '/';
+  }
+}
+
+self.addEventListener('push', function (event) {
+  var payload = {
+    title: 'Antigravity Hub',
+    body: '任务状态已更新，点击查看',
+    url: '/',
+    tag: 'agy-hub',
+  };
+  if (event.data) {
+    try {
+      var parsed = event.data.json();
+      if (parsed && typeof parsed === 'object') {
+        if (typeof parsed.title === 'string' && parsed.title) payload.title = parsed.title;
+        if (typeof parsed.body === 'string' && parsed.body) payload.body = parsed.body;
+        if (typeof parsed.url === 'string') payload.url = sanitizeSameOriginPath(parsed.url);
+        if (typeof parsed.tag === 'string' && parsed.tag) payload.tag = parsed.tag;
+      }
+    } catch (e) {
+      try {
+        var txt = event.data.text();
+        if (txt) payload.body = txt;
+      } catch (e2) {}
+    }
+  }
+  event.waitUntil(
+    self.registration.showNotification(payload.title, {
+      body: payload.body,
+      icon: '/apple-touch-icon.png',
+      badge: '/apple-touch-icon.png',
+      tag: payload.tag,
+      renotify: true,
+      data: { url: payload.url },
+    })
+  );
+});
+
+self.addEventListener('notificationclick', function (event) {
+  event.notification.close();
+  var rawUrl = event.notification && event.notification.data ? event.notification.data.url : '/';
+  var targetPath = sanitizeSameOriginPath(rawUrl);
+  var targetObj = new URL(targetPath, self.location.origin);
+  var targetUrl = targetObj.href;
+
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(function (clientsList) {
+      function tryClient(idx) {
+        if (idx >= clientsList.length) {
+          if (self.clients.openWindow) {
+            return self.clients.openWindow(targetUrl);
+          }
+          return undefined;
+        }
+        var c = clientsList[idx];
+        var curObj;
+        try {
+          curObj = new URL(c.url);
+        } catch (e) {
+          return tryClient(idx + 1);
+        }
+        if (curObj.origin !== self.location.origin) {
+          return tryClient(idx + 1);
+        }
+        var sameRoute = targetPath === '/' || curObj.pathname === targetObj.pathname;
+        var navPromise;
+        if (!sameRoute) {
+          if (typeof c.navigate === 'function') {
+            navPromise = c.navigate(targetUrl).catch(function () {
+              try { c.postMessage({ type: '__agy_open_url', url: targetPath }); } catch (e2) {}
+              return c;
+            });
+          } else {
+            try { c.postMessage({ type: '__agy_open_url', url: targetPath }); } catch (e3) {}
+            navPromise = Promise.resolve(c);
+          }
+        } else {
+          navPromise = Promise.resolve(c);
+        }
+        return navPromise
+          .then(function (nc) {
+            var targetClient = nc || c;
+            if (typeof targetClient.focus === 'function') {
+              return targetClient.focus();
+            }
+            return undefined;
+          })
+          .catch(function () {
+            return tryClient(idx + 1);
+          });
+      }
+      return tryClient(0);
+    })
+  );
+});

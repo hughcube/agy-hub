@@ -28,6 +28,9 @@ import (
 //go:embed privacy_guard.js
 var embeddedPrivacyGuardJS []byte
 
+//go:embed sw.js
+var embeddedServiceWorkerJS []byte
+
 //go:embed favicon.svg
 var embeddedFaviconSVG []byte
 
@@ -54,6 +57,8 @@ var (
 	logoIconHash8     string
 	manifestJSONBytes []byte
 	manifestHash8     string
+	swJSBytes         []byte
+	swJSHash8         string
 )
 
 // safeCSSMinifyFunc wraps css.Minify while preserving Tailwind v3/v4 empty custom property declarations (`--tw-*: ;`).
@@ -240,13 +245,16 @@ func initIcons() {
 		mb, _ := json.Marshal(manifest)
 		manifestJSONBytes = mb
 		manifestHash8 = shaHex(mb, 8)
+		swJSBytes = MinifyJS(embeddedServiceWorkerJS)
+		swJSHash8 = shaHex(swJSBytes, 8)
 	})
 }
 
-func FaviconSVG() ([]byte, string)     { initIcons(); return faviconMinSVG, faviconHash8 }
-func AppleTouchPNG() ([]byte, string)  { initIcons(); return appleIconPNG, appleIconHash8 }
-func LogoPNG() ([]byte, string)        { initIcons(); return logoIconPNG, logoIconHash8 }
-func ManifestJSON() ([]byte, string)   { initIcons(); return manifestJSONBytes, manifestHash8 }
+func FaviconSVG() ([]byte, string)      { initIcons(); return faviconMinSVG, faviconHash8 }
+func AppleTouchPNG() ([]byte, string)   { initIcons(); return appleIconPNG, appleIconHash8 }
+func LogoPNG() ([]byte, string)         { initIcons(); return logoIconPNG, logoIconHash8 }
+func ManifestJSON() ([]byte, string)    { initIcons(); return manifestJSONBytes, manifestHash8 }
+func ServiceWorkerJS() ([]byte, string) { initIcons(); return swJSBytes, swJSHash8 }
 
 // IconHeadTags returns the HTML <head> link/meta tags referencing versioned local icons & PWA manifest.
 func IconHeadTags() string {
