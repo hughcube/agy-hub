@@ -337,6 +337,7 @@ type NetworkProbeConfig struct {
 	Enabled              bool    `json:"enabled"`
 	URL                  string  `json:"url"`
 	Method               string  `json:"method"`
+	Proxy                string  `json:"proxy,omitempty"`
 	TimeoutSecs          float64 `json:"timeout_secs"`
 	ConsecutiveSuccesses int     `json:"consecutive_successes"`
 	SuccessIntervalSecs  float64 `json:"success_interval_secs"`
@@ -1155,6 +1156,10 @@ func normalizeConfig(cfg *Config) {
 	cfg.Hub.ServerMode = strings.ToLower(strings.TrimSpace(cfg.Hub.ServerMode))
 	cfg.Hub.Effort = strings.ToLower(strings.TrimSpace(cfg.Hub.Effort))
 	cfg.NetworkProbe.Method = strings.ToUpper(strings.TrimSpace(cfg.NetworkProbe.Method))
+	cfg.NetworkProbe.Proxy = strings.TrimSpace(cfg.NetworkProbe.Proxy)
+	if strings.EqualFold(cfg.NetworkProbe.Proxy, "direct") {
+		cfg.NetworkProbe.Proxy = "direct"
+	}
 	cfg.NetworkProbe.OnTimeout = strings.ToLower(strings.TrimSpace(cfg.NetworkProbe.OnTimeout))
 	cfg.SSH.Host = strings.TrimSpace(cfg.SSH.Host)
 	cfg.SSH.User = strings.TrimSpace(cfg.SSH.User)
@@ -1340,6 +1345,7 @@ func checkRawControlCharsAll(c *Config) []error {
 		{"hub.cwd", c.Hub.Cwd},
 		{"network_probe.url", c.NetworkProbe.URL},
 		{"network_probe.method", c.NetworkProbe.Method},
+		{"network_probe.proxy", c.NetworkProbe.Proxy},
 		{"network_probe.on_timeout", c.NetworkProbe.OnTimeout},
 		{"sync.db_path", c.Sync.DBPath},
 		{"sync.conversations_dir", c.Sync.ConversationsDir},
@@ -1362,6 +1368,8 @@ func checkRawControlCharsAll(c *Config) []error {
 			safeVal := RedactSecrets(item.val)
 			if item.name == "ssh.host" || item.name == "ssh.user" {
 				safeVal = redactSSHEndpointField(item.val)
+			} else if item.name == "network_probe.proxy" {
+				safeVal = RedactProxyURL(item.val)
 			}
 			errs = append(errs, fmt.Errorf("%s contains control characters: %q", item.name, safeVal))
 		}
@@ -1529,6 +1537,9 @@ func validateProbeConfigAll(p NetworkProbeConfig, checkURLWhenDisabled bool) []e
 	}
 	if !ValidProbeMethods[p.Method] {
 		errs = append(errs, fmt.Errorf("invalid network_probe.method %q (allowed: HEAD, GET)", p.Method))
+	}
+	if err := validateProbeProxy(p.Proxy); err != nil {
+		errs = append(errs, err)
 	}
 	if math.IsNaN(p.TimeoutSecs) || math.IsInf(p.TimeoutSecs, 0) || p.TimeoutSecs <= 0 {
 		errs = append(errs, errors.New("network_probe.timeout_secs must be > 0"))
@@ -1716,6 +1727,62 @@ func RedactEnvMap(m map[string]*string) map[string]any {
 	return out
 }
 
+// RedactProxyURL structurally strips credentials from proxy URLs while preserving "direct" or empty values.
+func RedactProxyURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.EqualFold(trimmed, "direct") {
+		return trimmed
+	}
+	if u, err := url.Parse(trimmed); err == nil && u.Scheme != "" && u.Host != "" {
+		if u.User != nil {
+			u.User = url.User("[REDACTED]")
+			return strings.Replace(u.String(), "%5BREDACTED%5D", "[REDACTED]", 1)
+		}
+		if !strings.Contains(trimmed, "@") {
+			return RedactSecrets(trimmed)
+		}
+	}
+	if strings.Contains(trimmed, "@") {
+		return "[REDACTED]"
+	}
+	return RedactSecrets(trimmed)
+}
+
+func validateProbeProxy(raw string) error {
+	if hasBadCtrl(raw) {
+		return fmt.Errorf("network_probe.proxy contains control characters: %q", RedactProxyURL(raw))
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.EqualFold(trimmed, "direct") {
+		return nil
+	}
+	if hasWhitespaceOrCtrl(trimmed) {
+		return fmt.Errorf("network_probe.proxy contains whitespace or control characters: %q", RedactProxyURL(trimmed))
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("network_probe.proxy must be \"direct\" or a valid proxy URL: %q", RedactProxyURL(trimmed))
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "socks", "socks4", "socks4a", "socks5", "socks5h":
+	default:
+		return fmt.Errorf("network_probe.proxy has unsupported scheme %q (allowed: direct, http, https, socks, socks4, socks4a, socks5, socks5h)", u.Scheme)
+	}
+	if strings.TrimSpace(u.Hostname()) == "" {
+		return fmt.Errorf("network_probe.proxy missing host: %q", RedactProxyURL(trimmed))
+	}
+	if p := u.Port(); p != "" {
+		pn, perr := strconv.Atoi(p)
+		if perr != nil || pn < 1 || pn > 65535 {
+			return fmt.Errorf("network_probe.proxy port out of range (1-65535): %q", RedactProxyURL(trimmed))
+		}
+	}
+	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("network_probe.proxy must not include path, query, or fragment: %q", RedactProxyURL(trimmed))
+	}
+	return nil
+}
+
 func redactSSHEndpointField(v string) string {
 	safe := RedactSecrets(v)
 	if strings.Contains(safe, "@") {
@@ -1735,6 +1802,9 @@ func (c *Config) RedactedClone() *Config {
 	}
 	if cp.NetworkProbe.URL != "" {
 		cp.NetworkProbe.URL = RedactSecrets(cp.NetworkProbe.URL)
+	}
+	if cp.NetworkProbe.Proxy != "" {
+		cp.NetworkProbe.Proxy = RedactProxyURL(cp.NetworkProbe.Proxy)
 	}
 	if cp.SSH.Host != "" {
 		cp.SSH.Host = redactSSHEndpointField(cp.SSH.Host)

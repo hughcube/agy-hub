@@ -26,7 +26,7 @@ import (
 )
 
 // RunDaemon executes the main supervisor loop (foreground or --daemon) with 2-phase shutdown and self-handoff restart.
-func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noProbe bool, rawRunArgs []string) (exitCode int) {
+func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noProbe, autostart bool, rawRunArgs []string) (exitCode int) {
 	defer func() {
 		if r := recover(); r != nil {
 			msg := fmt.Sprintf("[%s] agy-hub daemon panic: %v\n%s\n", time.Now().Format(time.RFC3339), r, string(debug.Stack()))
@@ -91,6 +91,7 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 		"pid", os.Getpid(),
 		"profile", paths.ProfileID,
 		"mode", cfg.LaunchMode,
+		"autostart", autostart,
 		"hub", config.FormatHostPort(cfg.HubHost, cfg.HubPort),
 		"proxy_enabled", cfg.ProxyEnabled(),
 		"tunnel_enabled", cfg.TunnelEnabled(),
@@ -190,6 +191,7 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 			}
 		},
 	)
+	hubSup.SetAutostart(autostart)
 
 	requestHubRestartWithInvalidation := func() (bool, string, float64) {
 		ok, reason, cd := hubSup.RequestRestart()
@@ -598,6 +600,10 @@ func buildHandoffRunArgs(baseArgs []string, paths *config.ResolvedPaths, req *se
 	hasNoProbe := false
 	for i := 0; i < len(baseArgs); i++ {
 		tok := baseArgs[i]
+		// Self-handoff (`restart` / `upgrade`) is an active warm restart, never an OS boot autostart.
+		if tok == "--autostart" || strings.HasPrefix(tok, "--autostart=") {
+			continue
+		}
 		if tok == "--no-probe" || strings.HasPrefix(tok, "--no-probe=") {
 			curVal := true
 			if strings.HasPrefix(tok, "--no-probe=") {

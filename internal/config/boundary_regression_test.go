@@ -81,3 +81,51 @@ func TestValidateRedactsSSHCredentials(t *testing.T) {
 		t.Fatalf("expected RedactedClone to redact ssh credentials, got host=%q user=%q", rc.SSH.Host, rc.SSH.User)
 	}
 }
+
+func TestValidateProbeProxyAndRedaction(t *testing.T) {
+	// Valid values: empty, direct (case-insensitive), http/socks5h URLs.
+	for _, good := range []string{"", "direct", "DIRECT", "http://127.0.0.1:7891", "socks5h://127.0.0.1:7891"} {
+		cfg := Default()
+		cfg.NetworkProbe.Proxy = good
+		normalizeConfig(cfg)
+		if err := ValidateProbeConfig(cfg.NetworkProbe, true); err != nil {
+			t.Fatalf("expected proxy %q to be valid, got: %v", good, err)
+		}
+		if strings.EqualFold(good, "direct") && cfg.NetworkProbe.Proxy != "direct" {
+			t.Fatalf("expected %q normalized to \"direct\", got %q", good, cfg.NetworkProbe.Proxy)
+		}
+	}
+
+	// Invalid values must be rejected without leaking embedded credentials.
+	const credFixture = "proxy_cred_fixture_7711"
+	for _, bad := range []string{
+		"ftp://127.0.0.1:7891",
+		"http://",
+		"http://127.0.0.1:99999",
+		"http://u:" + credFixture + "@127.0.0.1:7891/path",
+		"http://u:" + credFixture + "@127.0.0.1:7891?k=v",
+		"http://u:" + credFixture + "@127.0.0.1:7891\n",
+		"u:" + credFixture + "@bad host",
+	} {
+		p := Default().NetworkProbe
+		p.Proxy = bad
+		err := ValidateProbeConfig(p, true)
+		if err == nil {
+			t.Fatalf("expected ValidateProbeConfig to reject proxy %q", bad)
+		}
+		if strings.Contains(err.Error(), credFixture) {
+			t.Fatalf("ValidateProbeConfig leaked proxy credential for %q: %v", bad, err)
+		}
+	}
+
+	// RedactedClone and RedactProxyURL must scrub credentials (including '@' inside password).
+	cfg := Default()
+	cfg.NetworkProbe.Proxy = "http://alice:p%40ss_" + credFixture + "@127.0.0.1:7891"
+	rc := cfg.RedactedClone()
+	if strings.Contains(rc.NetworkProbe.Proxy, credFixture) || !strings.Contains(rc.NetworkProbe.Proxy, "[REDACTED]") {
+		t.Fatalf("expected RedactedClone to scrub network_probe.proxy, got %q", rc.NetworkProbe.Proxy)
+	}
+	if got := RedactProxyURL("direct"); got != "direct" {
+		t.Fatalf("RedactProxyURL(\"direct\") = %q, want \"direct\"", got)
+	}
+}

@@ -383,6 +383,9 @@ func toFloatMeta(v any) (float64, bool) {
 
 func formatProbeMeta(d map[string]any) string {
 	var parts []string
+	if mode, ok := d["mode"].(string); ok && mode != "" {
+		parts = append(parts, "mode="+mode)
+	}
 	if att, ok := toIntMeta(d["attempts"]); ok && att > 0 {
 		parts = append(parts, fmt.Sprintf("attempts=%d", att))
 	}

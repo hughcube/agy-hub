@@ -238,6 +238,7 @@ type Supervisor struct {
 	enteredRunning       bool
 	exitingRun           bool
 	networkReadyNotified bool
+	autostart            bool
 
 	wakeCh chan struct{}
 	doneCh chan struct{}
@@ -266,6 +267,20 @@ func NewSupervisor(
 		state:          "init",
 		wakeCh:         make(chan struct{}, 1),
 	}
+}
+
+// SetAutostart marks whether this supervisor was launched via OS boot/login autostart
+// so the initial network stability probe enforces full strict consecutive_successes.
+func (s *Supervisor) SetAutostart(v bool) {
+	s.mu.Lock()
+	s.autostart = v
+	s.mu.Unlock()
+}
+
+func (s *Supervisor) isAutostart() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.autostart
 }
 
 func (s *Supervisor) PID() int {
@@ -660,7 +675,8 @@ func (s *Supervisor) runLoop(ctx context.Context) {
 		shouldProbe := !skipThisProbe && s.cfg.NetworkProbe.Enabled && (attemptIdx == 0 || s.cfg.NetworkProbe.OnRestart)
 		if shouldProbe {
 			s.setState("waiting_network")
-			ok := s.prober.WaitUntilStable(ctx, envMap, func(probe.Status) {
+			warmFast := !s.isAutostart() && attemptIdx == 0
+			ok := s.prober.WaitUntilStableWithMode(ctx, envMap, warmFast, func(probe.Status) {
 				if s.onStateChange != nil {
 					s.onStateChange()
 				}
