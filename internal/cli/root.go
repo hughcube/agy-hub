@@ -265,12 +265,17 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 			fmt.Printf("Profile:       %s (mode=%s, proxy=%v, tunnel=%v, log=%s)\n", paths.ProfileID, cfg.LaunchMode, cfg.ProxyEnabled(), cfg.TunnelEnabled(), paths.LogFile)
 			fmt.Printf("Hub Command:   %s\n", strings.Join(config.RedactCLIArgs(cliArgs), " "))
 			fmt.Printf("Hub Env Diff:  %s\n", string(envDiffBytes))
-			fmt.Printf("Net Probe:     enabled=%v, url=%s, method=%s, required=%d, timeout=%.1fs\n",
+			probeProxyStr := ""
+			if cfg.NetworkProbe.Proxy != "" {
+				probeProxyStr = ", proxy=" + config.RedactProxyURL(cfg.NetworkProbe.Proxy)
+			}
+			fmt.Printf("Net Probe:     enabled=%v, url=%s, method=%s, required=%d, timeout=%.1fs%s\n",
 				cfg.NetworkProbe.Enabled,
 				config.RedactSecrets(cfg.NetworkProbe.URL),
 				cfg.NetworkProbe.Method,
 				cfg.NetworkProbe.ConsecutiveSuccesses,
 				cfg.NetworkProbe.TimeoutSecs,
+				probeProxyStr,
 			)
 			if cfg.TunnelEnabled() {
 				keyOrigin := "default"
@@ -312,7 +317,8 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 			defer stopSig()
 
 			if probeOnce {
-				ok, code, lat, errMsg := probe.Once(ctx, probeCfg.URL, probeCfg.Method, time.Duration(probeCfg.TimeoutSecs*float64(time.Second)), envMap)
+				probeEnv := probe.WithProbeProxyEnv(envMap, probeCfg.Proxy)
+				ok, code, lat, errMsg := probe.Once(ctx, probeCfg.URL, probeCfg.Method, time.Duration(probeCfg.TimeoutSecs*float64(time.Second)), probeEnv)
 				if ctx.Err() != nil {
 					return &ExitCodeError{Code: 130, Message: "probe interrupted"}
 				}
@@ -347,7 +353,7 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 	cmdProbe.Flags().BoolVar(&probeOnce, "once", false, "Run a single probe attempt")
 
 	// ---- run ----
-	var runDaemon, runNoProbe bool
+	var runDaemon, runNoProbe, runAutostart bool
 	var runMode, runProxyHost string
 	var runHubPort, runProxyPort int
 	cmdRun := &cobra.Command{
@@ -363,7 +369,7 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			rc := RunDaemon(cfg, paths, runDaemon, runNoProbe, buildRunArgs(paths, runMode, runNoProbe, runHubPort, runProxyPort, runProxyHost))
+			rc := RunDaemon(cfg, paths, runDaemon, runNoProbe, runAutostart, buildRunArgs(paths, runMode, runNoProbe, runHubPort, runProxyPort, runProxyHost))
 			if rc != 0 {
 				os.Exit(rc)
 			}
@@ -371,6 +377,7 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 		},
 	}
 	cmdRun.Flags().BoolVar(&runDaemon, "daemon", false, "Run in quiet background daemon mode")
+	cmdRun.Flags().BoolVar(&runAutostart, "autostart", false, "Mark launch as OS boot/login autostart (enforces strict network stability probe)")
 	cmdRun.Flags().StringVar(&runMode, "launch-mode", "", "Override launch_mode: local|tunnel|direct")
 	cmdRun.Flags().BoolVar(&runNoProbe, "no-probe", false, "Skip network stability probe")
 	cmdRun.Flags().IntVar(&runHubPort, "hub-port", 0, "Override hub_port")
@@ -637,14 +644,24 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 			}
 			fmt.Println(")")
 			if st != nil && running {
-				probeErr := ""
+				probeMeta := ""
+				if st.Probe.Mode != "" {
+					probeMeta += fmt.Sprintf(", mode=%s", st.Probe.Mode)
+				}
+				if st.Probe.EffectiveProxy != "" {
+					probeMeta += fmt.Sprintf(", proxy=%s", config.RedactProxyURL(st.Probe.EffectiveProxy))
+				}
 				if st.Probe.LastError != "" {
-					probeErr = fmt.Sprintf(", last_error=%q", config.RedactSecrets(st.Probe.LastError))
+					probeMeta += fmt.Sprintf(", last_error=%q", config.RedactSecrets(st.Probe.LastError))
 				}
 				fmt.Printf("Net Probe: state=%s, streak=%d/%d, attempts=%d%s\n",
-					st.Probe.State, st.Probe.Streak, st.Probe.Required, st.Probe.Attempts, probeErr)
+					st.Probe.State, st.Probe.Streak, st.Probe.Required, st.Probe.Attempts, probeMeta)
 			} else {
-				fmt.Printf("Net Probe: enabled=%v, required=%d\n", cfg.NetworkProbe.Enabled, cfg.NetworkProbe.ConsecutiveSuccesses)
+				proxyNote := ""
+				if cfg.NetworkProbe.Proxy != "" {
+					proxyNote = fmt.Sprintf(", proxy=%s", config.RedactProxyURL(cfg.NetworkProbe.Proxy))
+				}
+				fmt.Printf("Net Probe: enabled=%v, required=%d%s\n", cfg.NetworkProbe.Enabled, cfg.NetworkProbe.ConsecutiveSuccesses, proxyNote)
 			}
 			if stateStale && agyPIDAlive {
 				fmt.Printf("Orphan Warn: stale state detected with live child process: agy_pid=%d(alive=%v)\n",
@@ -739,6 +756,7 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 				return err
 			}
 			rArgs := buildRunArgs(paths, regMode, regNoProbe, 0, 0, "")
+			rArgs = append(rArgs, "--autostart")
 			target, err := service.RegisterAutostart(paths, exe, rArgs)
 			if err != nil {
 				return err

@@ -779,3 +779,22 @@ func TestReporterRedactsSecretsInErrors(t *testing.T) {
 		t.Fatalf("expected Reporter JSON outputs to redact secret, got:\n%s", jsBuf.String())
 	}
 }
+
+func TestBuildHandoffRunArgsStripsAutostart(t *testing.T) {
+	cfg := config.Default()
+	paths := config.ResolvePaths(cfg, t.TempDir(), "", config.Overrides{})
+	base := []string{"run", "--daemon", "--autostart", "--launch-mode", "tunnel"}
+	got := buildHandoffRunArgs(base, paths, &service.RestartRequest{LaunchMode: "tunnel"})
+	for _, tok := range got {
+		if tok == "--autostart" || strings.HasPrefix(tok, "--autostart=") {
+			t.Fatalf("expected buildHandoffRunArgs to strip --autostart, got %v", got)
+		}
+	}
+	baseEq := []string{"run", "--daemon", "--autostart=true"}
+	gotEq := buildHandoffRunArgs(baseEq, paths, &service.RestartRequest{})
+	for _, tok := range gotEq {
+		if tok == "--autostart" || strings.HasPrefix(tok, "--autostart=") {
+			t.Fatalf("expected buildHandoffRunArgs to strip --autostart=true, got %v", gotEq)
+		}
+	}
+}

@@ -24,6 +24,7 @@
     "enabled": true,
     "url": "https://daily-cloudcode-pa.googleapis.com/",
     "method": "HEAD",
+    "proxy": "",
     "timeout_secs": 5,
     "consecutive_successes": 3,
     "success_interval_secs": 1.5,

@@ -579,8 +579,16 @@ func waitHubReady(cfg *config.Config, paths *config.ResolvedPaths, daemonPID int
 
 func waitHubReadyWithCTime(cfg *config.Config, paths *config.ResolvedPaths, daemonPID int, daemonCTime string, t0 time.Time, emit func(string, map[string]any)) *StartResult {
 	waitTimeout := 60 * time.Second
-	if cfg.NetworkProbe.Enabled && cfg.NetworkProbe.MaxWaitSecs > 0 {
-		waitTimeout = time.Duration(cfg.NetworkProbe.MaxWaitSecs)*time.Second + 45*time.Second
+	if cfg.NetworkProbe.Enabled {
+		if cfg.NetworkProbe.MaxWaitSecs > 0 {
+			waitTimeout = time.Duration(cfg.NetworkProbe.MaxWaitSecs)*time.Second + 45*time.Second
+		} else if cfg.NetworkProbe.ConsecutiveSuccesses > 1 {
+			minStrict := time.Duration(float64(cfg.NetworkProbe.ConsecutiveSuccesses-1)*cfg.NetworkProbe.SuccessIntervalSecs*float64(time.Second)) +
+				time.Duration(float64(cfg.NetworkProbe.ConsecutiveSuccesses)*1500)*time.Millisecond + 60*time.Second
+			if minStrict > waitTimeout {
+				waitTimeout = minStrict
+			}
+		}
 	}
 	deadline := time.Now().Add(waitTimeout)
 	var lastProbeAttempts int
@@ -604,6 +612,7 @@ func waitHubReadyWithCTime(cfg *config.Config, paths *config.ResolvedPaths, daem
 						"required":           st.Probe.Required,
 						"attempts":           st.Probe.Attempts,
 						"elapsed_secs":       st.Probe.ElapsedSecs,
+						"mode":               st.Probe.Mode,
 						"proceed_on_timeout": false,
 					}
 					if st.Probe.LastLatencyMs != nil {
@@ -639,6 +648,7 @@ func waitHubReadyWithCTime(cfg *config.Config, paths *config.ResolvedPaths, daem
 						"required":     st.Probe.Required,
 						"attempts":     st.Probe.Attempts,
 						"elapsed_secs": st.Probe.ElapsedSecs,
+						"mode":         st.Probe.Mode,
 						"last_error":   st.Probe.LastError,
 					})
 				}

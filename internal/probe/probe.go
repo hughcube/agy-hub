@@ -27,6 +27,7 @@ const DefaultExternalUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit
 type Status struct {
 	Enabled        bool     `json:"enabled"`
 	State          string   `json:"state"`
+	Mode           string   `json:"mode,omitempty"`
 	URL            string   `json:"url"`
 	Method         string   `json:"method"`
 	Streak         int      `json:"streak"`
@@ -405,11 +406,57 @@ func (p *Prober) Snapshot() Status {
 	return cp
 }
 
+// WithProbeProxyEnv returns an isolated env map applying an explicit network_probe.proxy override
+// ("direct" or proxy URL) without mutating the caller's map or leaking proxy vars into `agy --hub`.
+func WithProbeProxyEnv(env map[string]string, probeProxy string) map[string]string {
+	trimmed := strings.TrimSpace(probeProxy)
+	if trimmed == "" {
+		return env
+	}
+	out := make(map[string]string, len(env)+3)
+	for k, v := range env {
+		lk := strings.ToLower(k)
+		if lk == "no_proxy" {
+			continue
+		}
+		skip := false
+		for _, pk := range explicitProxyEnvKeys {
+			if lk == pk {
+				skip = true
+				break
+			}
+		}
+		if skip {
+			continue
+		}
+		out[k] = v
+	}
+	if strings.EqualFold(trimmed, "direct") {
+		// Setting explicit empty proxy keys suppresses OS system proxy fallback in ResolveEffectiveProxy.
+		out["http_proxy"] = ""
+		out["https_proxy"] = ""
+		out["all_proxy"] = ""
+		return out
+	}
+	out["http_proxy"] = trimmed
+	out["https_proxy"] = trimmed
+	out["all_proxy"] = trimmed
+	return out
+}
+
 // WaitUntilStable blocks until consecutive_successes are achieved, timeout expires, or ctx is canceled.
 func (p *Prober) WaitUntilStable(ctx context.Context, env map[string]string, onUpdate func(Status)) bool {
+	return p.WaitUntilStableWithMode(ctx, env, false, onUpdate)
+}
+
+// WaitUntilStableWithMode runs the pre-flight stability probe. When warmFast is true (manual start/restart/upgrade),
+// a single immediate success passes in ~1s; on the first failure it automatically escalates to full
+// consecutive_successes strict gating so unstable networks or restarting proxies are safely absorbed.
+func (p *Prober) WaitUntilStableWithMode(ctx context.Context, env map[string]string, warmFast bool, onUpdate func(Status)) bool {
 	if !p.cfg.Enabled {
 		p.mu.Lock()
 		p.status.State = "disabled"
+		p.status.Mode = ""
 		snap := p.status
 		p.mu.Unlock()
 		if onUpdate != nil {
@@ -418,18 +465,33 @@ func (p *Prober) WaitUntilStable(ctx context.Context, env map[string]string, onU
 		return true
 	}
 
-	startWall := float64(time.Now().UnixNano()) / 1e9
-	startMono := time.Now()
-	reqStreak := p.cfg.ConsecutiveSuccesses
-	if reqStreak < 1 {
-		reqStreak = 1
+	effEnv := WithProbeProxyEnv(env, p.cfg.Proxy)
+	displayProxy := func() string {
+		if strings.EqualFold(strings.TrimSpace(p.cfg.Proxy), "direct") {
+			return "direct"
+		}
+		return config.RedactProxyURL(ResolveEffectiveProxy(p.cfg.URL, effEnv))
 	}
 
-	effProxy := config.RedactSecrets(ResolveEffectiveProxy(p.cfg.URL, env))
+	startWall := float64(time.Now().UnixNano()) / 1e9
+	startMono := time.Now()
+	strictReq := p.cfg.ConsecutiveSuccesses
+	if strictReq < 1 {
+		strictReq = 1
+	}
+	reqStreak := strictReq
+	mode := "strict"
+	if warmFast && strictReq > 1 {
+		reqStreak = 1
+		mode = "warm_fast"
+	}
+
+	effProxy := displayProxy()
 	p.mu.Lock()
 	p.status.Enabled = p.cfg.Enabled
 	p.status.URL = config.RedactSecrets(p.cfg.URL)
 	p.status.Method = p.cfg.Method
+	p.status.Mode = mode
 	p.status.Required = reqStreak
 	p.status.State = "probing"
 	p.status.Attempts = 0
@@ -493,22 +555,33 @@ func (p *Prober) WaitUntilStable(ctx context.Context, env map[string]string, onU
 			if onUpdate != nil {
 				onUpdate(snap)
 			}
-			slog.Warn("network stability probe timed out", "url", config.RedactSecrets(p.cfg.URL), "on_timeout", p.cfg.OnTimeout)
+			slog.Warn("network stability probe timed out", "url", config.RedactSecrets(p.cfg.URL), "mode", mode, "on_timeout", p.cfg.OnTimeout)
 			return p.cfg.OnTimeout == "proceed"
 		}
 
-		ok, code, lat, errMsg := Once(waitCtx, p.cfg.URL, p.cfg.Method, timeout, env)
+		ok, code, lat, errMsg := Once(waitCtx, p.cfg.URL, p.cfg.Method, timeout, effEnv)
 		if ctx.Err() != nil {
 			markStopped()
 			return false
 		}
 		now := float64(time.Now().UnixNano()) / 1e9
+		curProxy := displayProxy()
+
+		escalated := false
+		if !ok && mode == "warm_fast" {
+			mode = "escalated_strict"
+			reqStreak = strictReq
+			escalated = true
+		}
 
 		p.mu.Lock()
 		p.status.Attempts++
 		p.status.LastCheckedAt = &now
 		p.status.LastLatencyMs = &lat
 		p.status.ElapsedSecs = time.Since(startMono).Seconds()
+		p.status.EffectiveProxy = curProxy
+		p.status.Mode = mode
+		p.status.Required = reqStreak
 		if code > 0 {
 			c := code
 			p.status.LastStatus = &c
@@ -531,6 +604,10 @@ func (p *Prober) WaitUntilStable(ctx context.Context, env map[string]string, onU
 		snap = p.status
 		p.mu.Unlock()
 
+		if escalated {
+			slog.Info("warm fast probe failed; escalating to strict stability mode", "required", reqStreak, "error", errMsg)
+		}
+
 		if onUpdate != nil {
 			onUpdate(snap)
 		}
@@ -538,7 +615,7 @@ func (p *Prober) WaitUntilStable(ctx context.Context, env map[string]string, onU
 		if ok {
 			consecutiveFails = 0
 			lastLoggedErr = ""
-			slog.Info("network probe ok", "streak", fmt.Sprintf("%d/%d", streak, reqStreak), "status", code, "latency_ms", fmt.Sprintf("%.0f", lat))
+			slog.Info("network probe ok", "mode", mode, "streak", fmt.Sprintf("%d/%d", streak, reqStreak), "status", code, "latency_ms", fmt.Sprintf("%.0f", lat))
 			if streak >= reqStreak {
 				return true
 			}
@@ -560,10 +637,10 @@ func (p *Prober) WaitUntilStable(ctx context.Context, env map[string]string, onU
 				waitDur = 500 * time.Millisecond
 			}
 			if prevStreak > 0 || consecutiveFails == 1 || errMsg != lastLoggedErr || consecutiveFails%5 == 0 {
-				slog.Warn("network probe failed", "error", errMsg, "consecutive_fails", consecutiveFails, "retry_in", waitDur.String())
+				slog.Warn("network probe failed", "mode", mode, "error", errMsg, "consecutive_fails", consecutiveFails, "retry_in", waitDur.String())
 				lastLoggedErr = errMsg
 			} else {
-				slog.Debug("network probe failed", "error", errMsg, "consecutive_fails", consecutiveFails, "retry_in", waitDur.String())
+				slog.Debug("network probe failed", "mode", mode, "error", errMsg, "consecutive_fails", consecutiveFails, "retry_in", waitDur.String())
 			}
 			if !sleepCtx(waitCtx, waitDur) {
 				if ctx.Err() != nil {
