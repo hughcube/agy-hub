@@ -51,6 +51,7 @@ type DaemonState struct {
 	SSHEnabled       bool         `json:"ssh_enabled"`
 	SSHState         string       `json:"ssh_state"`
 	SSHReconnects    int          `json:"ssh_reconnects"`
+	SSHLastError     string       `json:"ssh_last_error,omitempty"`
 	SyncLoaded       int          `json:"sync_loaded"`
 	SyncLastAt       *float64     `json:"sync_last_at"`
 	SyncLastError    string       `json:"sync_last_error"`
@@ -135,12 +136,13 @@ func isDarwinSystemRootLink(path string) bool {
 	return err == nil && resolved == "/private"+clean
 }
 
+// IsUnsafeLink reports whether path is a symlink or (on Windows) an NTFS junction/reparse point.
+func IsUnsafeLink(path string) bool {
+	return isUnsafeLink(path)
+}
+
 func isSymlink(path string) bool {
-	if isDarwinSystemRootLink(path) {
-		return false
-	}
-	fi, err := os.Lstat(path)
-	return err == nil && fi.Mode()&os.ModeSymlink != 0
+	return isUnsafeLink(path)
 }
 
 func removeIfNotSymlink(path string) {
@@ -182,7 +184,7 @@ func rotateErrFileIfNeeded(path string) {
 	const maxSize = 5 * 1024 * 1024
 	const keepBytes = 256 * 1024
 	fi, err := os.Lstat(path)
-	if err != nil || fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() || fi.Size() <= maxSize {
+	if err != nil || isUnsafeLink(path) || fi.IsDir() || fi.Size() <= maxSize {
 		return
 	}
 	f, err := OpenReadOnlyShareDelete(path)
@@ -205,7 +207,7 @@ func rotateErrFileIfNeeded(path string) {
 }
 
 func WritePIDFile(paths *config.ResolvedPaths, pid int) error {
-	if isSymlink(paths.PIDFile) {
+	if isSymlink(paths.PIDFile) || isUnsafeLink(paths.RunDir) {
 		return fmt.Errorf("refusing to write symlink pid file: %s", paths.PIDFile)
 	}
 	if err := os.MkdirAll(paths.RunDir, 0o700); err != nil {
@@ -260,7 +262,7 @@ func GetRunningPID(paths *config.ResolvedPaths) (int, string) {
 }
 
 func WriteState(paths *config.ResolvedPaths, st *DaemonState) {
-	if isSymlink(paths.StateFile) {
+	if isSymlink(paths.StateFile) || isUnsafeLink(paths.RunDir) {
 		return
 	}
 	if err := os.MkdirAll(paths.RunDir, 0o700); err != nil {
@@ -423,6 +425,9 @@ func StartDaemon(cfg *config.Config, paths *config.ResolvedPaths, runArgs []stri
 		}
 	}
 
+	if isUnsafeLink(paths.RunDir) {
+		return &StartResult{OK: false, Error: fmt.Sprintf("refusing to use symlink/reparse point run_dir: %s", paths.RunDir), Elapsed: time.Since(t0).Seconds()}
+	}
 	if err := os.MkdirAll(paths.RunDir, 0o700); err != nil {
 		return &StartResult{OK: false, Error: err.Error(), Elapsed: time.Since(t0).Seconds()}
 	}
@@ -492,13 +497,14 @@ func StartDaemon(cfg *config.Config, paths *config.ResolvedPaths, runArgs []stri
 	if confirmedPID == 0 {
 		confirmedPID = pid
 	}
+	daemonCTime := procutil.GetPIDCreateTime(confirmedPID)
 	emit("daemon_spawned", map[string]any{"pid": confirmedPID})
 
 	if !waitReady {
 		return &StartResult{OK: true, DaemonPID: confirmedPID, State: ReadState(paths), Elapsed: time.Since(t0).Seconds()}
 	}
 
-	return waitHubReady(cfg, paths, confirmedPID, t0, emit)
+	return waitHubReadyWithCTime(cfg, paths, confirmedPID, daemonCTime, t0, emit)
 }
 
 // WaitHubReady polls daemon state and local ports until Hub/proxy/tunnel are ready, emitting progress events.
@@ -512,6 +518,10 @@ func WaitHubReady(cfg *config.Config, paths *config.ResolvedPaths, daemonPID int
 }
 
 func waitHubReady(cfg *config.Config, paths *config.ResolvedPaths, daemonPID int, t0 time.Time, emit func(string, map[string]any)) *StartResult {
+	return waitHubReadyWithCTime(cfg, paths, daemonPID, procutil.GetPIDCreateTime(daemonPID), t0, emit)
+}
+
+func waitHubReadyWithCTime(cfg *config.Config, paths *config.ResolvedPaths, daemonPID int, daemonCTime string, t0 time.Time, emit func(string, map[string]any)) *StartResult {
 	waitTimeout := 60 * time.Second
 	if cfg.NetworkProbe.Enabled && cfg.NetworkProbe.MaxWaitSecs > 0 {
 		waitTimeout = time.Duration(cfg.NetworkProbe.MaxWaitSecs)*time.Second + 45*time.Second
@@ -526,7 +536,7 @@ func waitHubReady(cfg *config.Config, paths *config.ResolvedPaths, daemonPID int
 	}
 
 	for time.Now().Before(deadline) {
-		if !procutil.IsPIDAlive(daemonPID) {
+		if !procutil.PIDStillRunningForStop(daemonPID, daemonCTime) {
 			return &StartResult{OK: false, DaemonPID: daemonPID, Error: "daemon exited while waiting for Hub readiness", Elapsed: time.Since(t0).Seconds()}
 		}
 		st := ReadState(paths)
@@ -606,11 +616,24 @@ func waitHubReady(cfg *config.Config, paths *config.ResolvedPaths, daemonPID int
 		time.Sleep(150 * time.Millisecond)
 	}
 
+	stLast := ReadState(paths)
+	agyState := "unknown"
+	probeSummary := "unknown"
+	if stLast != nil {
+		if stLast.AgyState != "" {
+			agyState = stLast.AgyState
+		}
+		probeSummary = fmt.Sprintf("%s(%d/%d)", stLast.Probe.State, stLast.Probe.Streak, stLast.Probe.Required)
+	}
+	hubListen := IsPortOpen(cfg.HubHost, cfg.HubPort)
+	proxyListen := !cfg.ProxyEnabled() || IsPortOpen(cfg.ProxyHost, cfg.ProxyPort)
+	errMsg := fmt.Sprintf("timed out waiting for agy --hub to become ready (agy_state=%s, probe=%s, hub_listen=%v, proxy_listen=%v, log=%s)",
+		agyState, probeSummary, hubListen, proxyListen, paths.LogFile)
 	return &StartResult{
 		OK:        false,
 		DaemonPID: daemonPID,
-		State:     ReadState(paths),
-		Error:     "timed out waiting for agy --hub to become ready",
+		State:     stLast,
+		Error:     errMsg,
 		Elapsed:   time.Since(t0).Seconds(),
 	}
 }
@@ -677,7 +700,7 @@ func StopDaemon(paths *config.ResolvedPaths, timeout time.Duration, onProgress P
 	emit("stop_signal_sent", map[string]any{"pid": pid, "hub_pid": knownHubPID})
 
 	if timeout <= 0 {
-		timeout = 12 * time.Second
+		timeout = 20 * time.Second
 	}
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
@@ -690,17 +713,17 @@ func StopDaemon(paths *config.ResolvedPaths, timeout time.Duration, onProgress P
 		time.Sleep(150 * time.Millisecond)
 	}
 
-	// Force kill fallback (only if PID creation time still matches!).
+	// Force kill fallback (only if a non-empty PID creation time fingerprint still matches!).
 	forceKilled := false
 	if procutil.PIDStillRunningForStop(pid, ctime) || IsLockHeld(paths.LockFile) {
-		if !procutil.PIDMatchesCreateTime(pid, ctime) {
-			if IsLockHeld(paths.LockFile) {
+		if ctime == "" || !procutil.PIDMatchesCreateTime(pid, ctime) {
+			if IsLockHeld(paths.LockFile) || procutil.IsPIDAlive(pid) {
 				return &StopResult{
 					OK:         false,
 					WasRunning: true,
 					PID:        pid,
 					Elapsed:    time.Since(t0).Seconds(),
-					Error:      fmt.Sprintf("daemon (PID %d) is still running or lock is held, but create time fingerprint mismatch; refusing blind kill", pid),
+					Error:      fmt.Sprintf("daemon (PID %d) is still running or lock is held, but create time fingerprint is missing/mismatched; refusing blind kill", pid),
 				}
 			}
 		} else {
@@ -749,6 +772,9 @@ func StopDaemon(paths *config.ResolvedPaths, timeout time.Duration, onProgress P
 
 // ReadTailLines reads the last maxLines lines from file (reading at most maxBytes from EOF) and redacts secrets.
 func ReadTailLines(path string, maxLines int, maxBytes int64) []string {
+	if isUnsafeLink(path) {
+		return nil
+	}
 	f, err := OpenReadOnlyShareDelete(path)
 	if err != nil {
 		return nil
@@ -790,7 +816,7 @@ func ReadTailLines(path string, maxLines int, maxBytes int64) []string {
 
 // ReadDiagnosticLogs collects recent redacted log & err log lines for failure diagnostics.
 func ReadDiagnosticLogs(paths *config.ResolvedPaths) (logs, errLogs []string) {
-	return ReadTailLines(paths.LogFile, 6, 32768), ReadTailLines(paths.ErrLogFile, 6, 32768)
+	return ReadTailLines(paths.LogFile, 8, 32768), ReadTailLines(paths.ErrLogFile, 6, 32768)
 }
 
 var ErrAlreadyRunning = errors.New("agy-hub daemon is already running")

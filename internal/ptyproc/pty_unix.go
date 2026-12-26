@@ -68,15 +68,20 @@ func SpawnPTY(args []string, env []string, cwd string) (*PTYProcess, error) {
 	go func() {
 		// Wait for exit without reaping the zombie first so pid/pgid stays pinned
 		// until lingering grandchildren are killed, preventing PID/PGID reuse races.
+		// Only signal -p.pid here when waitBeforeReap confirmed p.pid has already exited;
+		// if waitBeforeReap returned false (e.g. seccomp ENOSYS or non-Linux/Darwin OS),
+		// p.pid is still running and must NOT be killed prematurely before cmd.Wait().
 		waitedWithoutReap := waitBeforeReap(p.pid)
-		p.mu.Lock()
-		if waitedWithoutReap && !p.pgidCleaned && p.pid > 0 {
-			_ = unix.Kill(-p.pid, unix.SIGKILL)
+		if waitedWithoutReap {
+			p.mu.Lock()
+			if !p.pgidCleaned && p.pid > 0 {
+				_ = unix.Kill(-p.pid, unix.SIGKILL)
+			}
+			// Mark pgidCleaned BEFORE cmd.Wait() reaps the PID so TerminateTree can never
+			// signal -pid after the kernel releases p.pid for reuse.
+			p.pgidCleaned = true
+			p.mu.Unlock()
 		}
-		// Mark pgidCleaned BEFORE cmd.Wait() reaps the PID so TerminateTree can never
-		// signal -pid after the kernel releases p.pid for reuse.
-		p.pgidCleaned = true
-		p.mu.Unlock()
 
 		err := cmd.Wait()
 		code := 0

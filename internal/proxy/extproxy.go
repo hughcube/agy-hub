@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"container/list"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -99,6 +100,17 @@ var (
 		"application/javascript":   true,
 		"application/x-javascript": true,
 	}
+	gstaticJSMimes = map[string]bool{
+		"text/javascript":          true,
+		"application/javascript":   true,
+		"application/x-javascript": true,
+	}
+	// Restrict same-origin JS proxying on www.gstatic.com strictly to known static JS library prefixes
+	// so arbitrary scripts hosted elsewhere on gstatic cannot be loaded as same-origin gadgets.
+	gstaticAllowedJSPrefixes = []string{
+		"/charts/",
+		"/external_hosted/",
+	}
 
 	subAssetRewritePairs = [][2]string{
 		{"https://www.gstatic.com/charts/", "/__agy_ext_raw/www.gstatic.com/charts/"},
@@ -137,22 +149,27 @@ func RewriteExternalURLsInJSON(body []byte) []byte {
 	return rewriteExtURLRe.ReplaceAll(out, []byte("/__agy_ext_raw/$1$2"))
 }
 
-func unescapeTolerant(s string) string {
+// unescapeStrict decodes %XX escapes and rejects any malformed percent escape (e.g. %ZZ or trailing %).
+func unescapeStrict(s string) (string, bool) {
 	var b strings.Builder
 	b.Grow(len(s))
 	for i := 0; i < len(s); i++ {
-		if s[i] == '%' && i+2 < len(s) {
+		if s[i] == '%' {
+			if i+2 >= len(s) {
+				return "", false
+			}
 			hi := fromHex(s[i+1])
 			lo := fromHex(s[i+2])
-			if hi >= 0 && lo >= 0 {
-				b.WriteByte(byte(hi<<4 | lo))
-				i += 2
-				continue
+			if hi < 0 || lo < 0 {
+				return "", false
 			}
+			b.WriteByte(byte(hi<<4 | lo))
+			i += 2
+			continue
 		}
 		b.WriteByte(s[i])
 	}
-	return b.String()
+	return b.String(), true
 }
 
 func fromHex(c byte) int {
@@ -224,19 +241,30 @@ func ParseExtRawTarget(rawPath, rawQuery string) (host, remoteURL string, isImag
 		}
 	}
 
+	if rawQuery != "" {
+		if _, qok := unescapeStrict(rawQuery); !qok {
+			return "", "", false, false
+		}
+	}
+
 	decoded := rel
-	for round := 0; round < 4; round++ {
+	converged := false
+	for round := 0; round < 8; round++ {
 		if hasTraversalOrUnsafeChars(decoded) {
 			return "", "", false, false
 		}
-		if round == 3 {
-			break
+		next, okEsc := unescapeStrict(decoded)
+		if !okEsc {
+			return "", "", false, false
 		}
-		next := unescapeTolerant(decoded)
 		if next == decoded {
+			converged = true
 			break
 		}
 		decoded = next
+	}
+	if !converged || hasTraversalOrUnsafeChars(decoded) {
+		return "", "", false, false
 	}
 
 	remoteURL = "https://" + host + rel
@@ -305,6 +333,21 @@ func normalizeAndCheckExtMime(host, ct, reqPath string) (string, bool) {
 		return m, fontMimeExact[m]
 	}
 	if host == "www.gstatic.com" {
+		if gstaticJSMimes[m] {
+			if _, unsafe := hasUnsafeEncodedPath(reqPath); unsafe {
+				return "", false
+			}
+			allowedPrefix := false
+			for _, p := range gstaticAllowedJSPrefixes {
+				if strings.HasPrefix(reqPath, p) {
+					allowedPrefix = true
+					break
+				}
+			}
+			if !allowedPrefix {
+				return "", false
+			}
+		}
 		return m, gstaticCodeMimes[m] || gstaticImageMimes[m] || fontMimeExact[m]
 	}
 	return "", false
@@ -319,9 +362,9 @@ type extCacheItem struct {
 }
 
 type sfCall struct {
-	wg  sync.WaitGroup
-	val any
-	err error
+	done chan struct{}
+	val  any
+	err  error
 }
 
 type sfGroup struct {
@@ -330,46 +373,68 @@ type sfGroup struct {
 }
 
 func (g *sfGroup) Do(key string, fn func() (any, error)) (val any, err error) {
+	return g.DoContext(context.Background(), key, fn)
+}
+
+// DoContext deduplicates concurrent calls by key while letting individual callers abort cleanly on ctx.Done()
+// without cancelling the shared in-flight fetch for sibling waiters.
+func (g *sfGroup) DoContext(ctx context.Context, key string, fn func() (any, error)) (any, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	g.mu.Lock()
 	if g.m == nil {
 		g.m = make(map[string]*sfCall)
 	}
 	if c, ok := g.m[key]; ok {
 		g.mu.Unlock()
-		c.wg.Wait()
-		return c.val, c.err
+		select {
+		case <-c.done:
+			return c.val, c.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
-	c := new(sfCall)
-	c.wg.Add(1)
+	c := &sfCall{done: make(chan struct{})}
 	g.m[key] = c
 	g.mu.Unlock()
 
-	defer func() {
-		if r := recover(); r != nil {
-			c.err = fmt.Errorf("singleflight panic: %v", r)
-			val = nil
-			err = c.err
-		}
-		g.mu.Lock()
-		delete(g.m, key)
-		g.mu.Unlock()
-		c.wg.Done()
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				c.err = fmt.Errorf("singleflight panic: %v", r)
+				c.val = nil
+			}
+			g.mu.Lock()
+			delete(g.m, key)
+			g.mu.Unlock()
+			close(c.done)
+		}()
+		c.val, c.err = fn()
 	}()
 
-	c.val, c.err = fn()
-	return c.val, c.err
+	select {
+	case <-c.done:
+		return c.val, c.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // ExternalAssetProxy caches allowlisted third-party assets locally (memory LRU + disk) with strict MIME & SSRF controls.
 type ExternalAssetProxy struct {
-	diskDir   string
-	envFn     func() map[string]string
-	mu        sync.Mutex
-	diskMu    sync.Mutex
-	lruList   *list.List
-	lruMap    map[string]*list.Element
-	memBytes  int64
-	lastEvict time.Time
+	diskDir      string
+	envFn        func() map[string]string
+	baseCtx      context.Context
+	mu           sync.Mutex
+	diskMu       sync.RWMutex
+	lruList      *list.List
+	lruMap       map[string]*list.Element
+	memBytes     int64
+	lastEvict    time.Time
 	sf           sfGroup
 	semOnce      sync.Once
 	sem          chan struct{}
@@ -385,10 +450,30 @@ func NewExternalAssetProxy(assetsCacheDir string, envFn func() map[string]string
 	return &ExternalAssetProxy{
 		diskDir: dir,
 		envFn:   envFn,
+		baseCtx: context.Background(),
 		lruList: list.New(),
 		lruMap:  map[string]*list.Element{},
 		sem:     make(chan struct{}, maxInflightExt),
 	}
+}
+
+// SetBaseContext binds shared outbound external fetches to the proxy server shutdown context.
+func (e *ExternalAssetProxy) SetBaseContext(ctx context.Context) {
+	if ctx != nil {
+		e.mu.Lock()
+		e.baseCtx = ctx
+		e.mu.Unlock()
+	}
+}
+
+func (e *ExternalAssetProxy) getBaseContext() context.Context {
+	e.mu.Lock()
+	ctx := e.baseCtx
+	e.mu.Unlock()
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
 }
 
 func (e *ExternalAssetProxy) ensureSem() chan struct{} {
@@ -447,12 +532,15 @@ func (e *ExternalAssetProxy) getDisk(key, host, remoteURL string) *extCacheItem 
 	}
 	metaPath := filepath.Join(e.diskDir, key+".json")
 	binPath := filepath.Join(e.diskDir, key+".bin")
+	e.diskMu.RLock()
 	mfi, merr := os.Lstat(metaPath)
 	if merr != nil || !mfi.Mode().IsRegular() || mfi.Size() > 64*1024 {
+		e.diskMu.RUnlock()
 		return nil
 	}
 	mb, err := os.ReadFile(metaPath)
 	if err != nil {
+		e.diskMu.RUnlock()
 		return nil
 	}
 	var meta struct {
@@ -460,6 +548,7 @@ func (e *ExternalAssetProxy) getDisk(key, host, remoteURL string) *extCacheItem 
 		MIME string `json:"mime"`
 	}
 	if json.Unmarshal(mb, &meta) != nil {
+		e.diskMu.RUnlock()
 		return nil
 	}
 	rawCT := meta.CT
@@ -467,6 +556,7 @@ func (e *ExternalAssetProxy) getDisk(key, host, remoteURL string) *extCacheItem 
 		rawCT = meta.MIME
 	}
 	if rawCT == "" {
+		e.diskMu.RUnlock()
 		return nil
 	}
 	u, _ := url.Parse(remoteURL)
@@ -476,13 +566,16 @@ func (e *ExternalAssetProxy) getDisk(key, host, remoteURL string) *extCacheItem 
 	}
 	ct, allowed := normalizeAndCheckExtMime(host, rawCT, reqPath)
 	if !allowed {
+		e.diskMu.RUnlock()
 		return nil
 	}
 	fi, err := os.Lstat(binPath)
 	if err != nil || !fi.Mode().IsRegular() || fi.Size() > MaxExternalAssetBytes {
+		e.diskMu.RUnlock()
 		return nil
 	}
 	body, err := os.ReadFile(binPath)
+	e.diskMu.RUnlock()
 	if err != nil || len(body) == 0 {
 		return nil
 	}
@@ -602,6 +695,15 @@ func (e *ExternalAssetProxy) evictDisk() {
 
 // Fetch retrieves an allowlisted external resource (from memory/disk cache or outbound via configured proxy env).
 func (e *ExternalAssetProxy) Fetch(host, remoteURL string) (*extCacheItem, error) {
+	return e.FetchContext(context.Background(), host, remoteURL)
+}
+
+// FetchContext retrieves an allowlisted external resource while letting the caller cancel its wait cleanly
+// and binding the shared outbound fetch to the server shutdown context.
+func (e *ExternalAssetProxy) FetchContext(ctx context.Context, host, remoteURL string) (*extCacheItem, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	key := e.cacheKey(remoteURL)
 	if it := e.getMem(key); it != nil {
 		return it, nil
@@ -610,7 +712,7 @@ func (e *ExternalAssetProxy) Fetch(host, remoteURL string) (*extCacheItem, error
 		return it, nil
 	}
 
-	v, err := e.sf.Do(remoteURL, func() (any, error) {
+	v, err := e.sf.DoContext(ctx, remoteURL, func() (any, error) {
 		if it := e.getMem(key); it != nil {
 			return it, nil
 		}
@@ -618,15 +720,22 @@ func (e *ExternalAssetProxy) Fetch(host, remoteURL string) (*extCacheItem, error
 			return it, nil
 		}
 
+		baseCtx := e.getBaseContext()
 		sem := e.ensureSem()
 		timer := time.NewTimer(12 * time.Second)
 		select {
 		case sem <- struct{}{}:
 			timer.Stop()
 			defer func() { <-sem }()
+		case <-baseCtx.Done():
+			timer.Stop()
+			return nil, baseCtx.Err()
 		case <-timer.C:
 			return nil, errors.New("external asset semaphore saturated")
 		}
+
+		fetchCtx, cancel := context.WithTimeout(baseCtx, 12*time.Second)
+		defer cancel()
 
 		var client *http.Client
 		var err error
@@ -644,7 +753,7 @@ func (e *ExternalAssetProxy) Fetch(host, remoteURL string) (*extCacheItem, error
 		}
 		defer client.CloseIdleConnections()
 
-		req, err := http.NewRequest(http.MethodGet, remoteURL, nil)
+		req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, remoteURL, nil)
 		if err != nil {
 			return nil, err
 		}

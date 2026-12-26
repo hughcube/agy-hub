@@ -23,6 +23,30 @@ import (
 // DetachConsoleForDaemon is a no-op on POSIX platforms.
 func DetachConsoleForDaemon() {}
 
+func isUnsafeLink(path string) bool {
+	clean := filepath.Clean(path)
+	if clean == "" || clean == "." {
+		return false
+	}
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = abs
+	}
+	cur := clean
+	for depth := 0; depth < 64; depth++ {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+		if !isDarwinSystemRootLink(cur) {
+			if fi, err := os.Lstat(cur); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+				return true
+			}
+		}
+		cur = parent
+	}
+	return true // fail closed if path exceeds max traversal depth
+}
+
 // InstanceLock holds a non-blocking exclusive flock on lockPath.
 type InstanceLock struct {
 	path string
@@ -37,7 +61,7 @@ func AcquireInstanceLock(lockPath string) (*InstanceLock, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	if fi, err := os.Lstat(lockPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+	if isUnsafeLink(lockPath) {
 		return nil, fmt.Errorf("refusing to lock symlink: %s", lockPath)
 	}
 	fd, err := syscall.Open(lockPath, syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
@@ -63,7 +87,7 @@ func (l *InstanceLock) Release() {
 
 func IsLockHeld(lockPath string) bool {
 	fi, err := os.Lstat(lockPath)
-	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+	if err != nil || isUnsafeLink(lockPath) || !fi.Mode().IsRegular() {
 		return false
 	}
 	fd, err := syscall.Open(lockPath, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)

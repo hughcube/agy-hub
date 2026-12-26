@@ -2,10 +2,13 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -67,10 +70,10 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 	startedAt := float64(time.Now().UnixNano()) / 1e9
 	_ = service.WritePIDFile(paths, os.Getpid())
 	// Only remove stale stop.flag / restart.flag (>1s old) to avoid racing with an immediate external command.
-	if st, err := os.Lstat(paths.StopFlag); err == nil && st.Mode()&os.ModeSymlink == 0 && time.Since(st.ModTime()) > time.Second {
+	if st, err := os.Lstat(paths.StopFlag); err == nil && !service.IsUnsafeLink(paths.StopFlag) && st.Mode().IsRegular() && time.Since(st.ModTime()) > time.Second {
 		_ = os.Remove(paths.StopFlag)
 	}
-	if st, err := os.Lstat(paths.RestartFlag); err == nil && st.Mode()&os.ModeSymlink == 0 && time.Since(st.ModTime()) > time.Second {
+	if st, err := os.Lstat(paths.RestartFlag); err == nil && !service.IsUnsafeLink(paths.RestartFlag) && st.Mode().IsRegular() && time.Since(st.ModTime()) > time.Second {
 		_ = os.Remove(paths.RestartFlag)
 	}
 
@@ -133,6 +136,7 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 		if tunSup != nil {
 			st.SSHState = tunSup.State()
 			st.SSHReconnects = tunSup.Reconnects()
+			st.SSHLastError = tunSup.LastError()
 		} else {
 			st.SSHState = "disabled"
 		}
@@ -177,11 +181,19 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 		},
 	)
 
+	requestHubRestartWithInvalidation := func() (bool, string, float64) {
+		ok, reason, cd := hubSup.RequestRestart()
+		if ok && takeCoord != nil {
+			takeCoord.InvalidateL1Cache()
+		}
+		return ok, reason, cd
+	}
+
 	takeCoord = takeover.NewCoordinator(paths, takeover.Callbacks{
 		GetHubPID:         func() int { return hubSup.PID() },
 		HubState:          hubSup.State,
 		RestartStatus:     func() (bool, float64) { return hubSup.RestartStatus() },
-		RequestHubRestart: func() (bool, string, float64) { return hubSup.RequestRestart() },
+		RequestHubRestart: requestHubRestartWithInvalidation,
 		SyncStatusSnapshot: func(cid string) syncer.SyncStatusResponse {
 			if syncSup == nil {
 				return syncer.SyncStatusResponse{StaleCIDs: map[string]int{}}
@@ -216,7 +228,10 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 				return hubSup.ReadinessStatus()
 			},
 			HubVersionProvider: func() string {
-				return hubSup.ServerVersion()
+				if v := strings.TrimSpace(hubSup.ServerVersion()); v != "" {
+					return v
+				}
+				return readHubDaemonDiscoveryVersion(paths, cfg.HubPort, hubSup.PID())
 			},
 			ExternalEnvFn: func() map[string]string {
 				return config.EnvSliceToMap(cfg.Hub.BuildEnv(nil))
@@ -257,7 +272,7 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 				if syncSup != nil {
 					refreshFn = syncSup.RefreshAndInspect
 				}
-				return executeHubRefresh(ctx, hubSup.State, hubSup.RestartStatus, refreshFn, hubSup.RequestRestart, force, reloadAnyway, confirmRestart)
+				return executeHubRefresh(ctx, hubSup.State, hubSup.RestartStatus, refreshFn, requestHubRestartWithInvalidation, force, reloadAnyway, confirmRestart)
 			},
 			TakeoverInspect: func(ctx context.Context, cid string) (int, map[string]any) {
 				return takeCoord.Inspect(ctx, cid)
@@ -274,9 +289,12 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 		proxySrv = proxy.NewServer(cfg, paths, auth, hooks)
 		if err := proxySrv.Start(); err != nil {
 			slog.Error("failed to start reverse proxy", "error", err)
+			slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
 			closeLogs()
 			lock.Release()
-			_ = os.Remove(paths.PIDFile)
+			if !service.IsUnsafeLink(paths.PIDFile) {
+				_ = os.Remove(paths.PIDFile)
+			}
 			return 1
 		}
 	}
@@ -295,6 +313,7 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 
 	var restartReq *service.RestartRequest
+	var restartFlagBytes []byte
 	pollTicker := time.NewTicker(150 * time.Millisecond)
 	defer pollTicker.Stop()
 	stateTicker := time.NewTicker(5 * time.Second)
@@ -309,11 +328,14 @@ waitLoop:
 		case <-stateTicker.C:
 			writeState()
 		case <-pollTicker.C:
-			if st, err := os.Lstat(paths.StopFlag); err == nil && st.Mode()&os.ModeSymlink == 0 {
+			if st, err := os.Lstat(paths.StopFlag); err == nil && !service.IsUnsafeLink(paths.StopFlag) && st.Mode().IsRegular() {
 				slog.Info("stop.flag detected; shutting down cleanly")
 				break waitLoop
 			}
 			if req := service.ReadRestartFlag(paths); req != nil {
+				if st, serr := os.Lstat(paths.RestartFlag); serr == nil && !service.IsUnsafeLink(paths.RestartFlag) && st.Mode().IsRegular() && st.Size() <= 64*1024 {
+					restartFlagBytes, _ = os.ReadFile(paths.RestartFlag)
+				}
 				slog.Info("restart.flag detected; initiating safe self-handoff")
 				restartReq = req
 				break waitLoop
@@ -354,16 +376,29 @@ waitLoop:
 	writeState()
 
 	// Check if a concurrent stop.flag arrived during shutdown (stop overrides restart).
-	if st, err := os.Lstat(paths.StopFlag); err == nil && st.Mode()&os.ModeSymlink == 0 {
+	if st, err := os.Lstat(paths.StopFlag); err == nil && !service.IsUnsafeLink(paths.StopFlag) && st.Mode().IsRegular() {
 		restartReq = nil
 	}
 
-	_ = os.Remove(paths.PIDFile)
-	_ = os.Remove(paths.StopFlag)
-	_ = os.Remove(paths.RestartFlag)
+	if !service.IsUnsafeLink(paths.PIDFile) {
+		_ = os.Remove(paths.PIDFile)
+	}
+	if !service.IsUnsafeLink(paths.StopFlag) {
+		_ = os.Remove(paths.StopFlag)
+	}
+	if !service.IsUnsafeLink(paths.RestartFlag) {
+		if len(restartFlagBytes) == 0 {
+			_ = os.Remove(paths.RestartFlag)
+		} else if cur, err := os.ReadFile(paths.RestartFlag); err == nil && string(cur) == string(restartFlagBytes) {
+			_ = os.Remove(paths.RestartFlag)
+		}
+	}
 	lock.Release()
 
 	slog.Info("agy-hub daemon stopped cleanly")
+	// Redirect default slog to discard BEFORE closing lumberjack so lingering background goroutines
+	// cannot re-open the rotated log file handle on Windows and block the new daemon.
+	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	closeLogs()
 
 	// Safe self-handoff restart after releasing lock and log file handles (avoids Windows file-lock conflicts).
@@ -371,17 +406,64 @@ waitLoop:
 		handoffArgs := buildHandoffRunArgs(rawRunArgs, paths, restartReq)
 		var lastErr string
 		for attempt := 0; attempt < 3; attempt++ {
+			// Honor a concurrent stop.flag dropped during the handoff retry window.
+			if st, err := os.Lstat(paths.StopFlag); err == nil && !service.IsUnsafeLink(paths.StopFlag) && st.Mode().IsRegular() {
+				return 0
+			}
 			res := service.StartDaemon(cfg, paths, handoffArgs, false, nil)
 			if res.OK {
 				return 0
 			}
 			lastErr = res.Error
 			time.Sleep(500 * time.Millisecond)
+			if st, err := os.Lstat(paths.StopFlag); err == nil && !service.IsUnsafeLink(paths.StopFlag) && st.Mode().IsRegular() {
+				return 0
+			}
 		}
 		service.AppendErrLogLine(paths.ErrLogFile, fmt.Sprintf("[%s] self-handoff restart failed after 3 attempts: %s\n", time.Now().Format(time.RFC3339), config.RedactSecrets(lastErr)))
 		return 1
 	}
 	return 0
+}
+
+// readHubDaemonDiscoveryVersion reads lsVersion from <antigravity-cli>/daemon/hub_<port>.json
+// ONLY when the file is non-link, its parent directories are safe, and its recorded PID matches
+// the currently supervised Hub PID (preventing stale discovery files from poisoning disk caches).
+func readHubDaemonDiscoveryVersion(paths *config.ResolvedPaths, hubPort, expectedPID int) string {
+	if hubPort <= 0 || expectedPID <= 0 {
+		return ""
+	}
+	var daemonDir string
+	if paths != nil && strings.TrimSpace(paths.PresenceDir) != "" {
+		daemonDir = filepath.Join(filepath.Dir(paths.PresenceDir), "daemon")
+	} else {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return ""
+		}
+		daemonDir = filepath.Join(home, ".gemini", "antigravity-cli", "daemon")
+	}
+	baseDir := filepath.Dir(daemonDir)
+	if service.IsUnsafeLink(baseDir) || service.IsUnsafeLink(daemonDir) {
+		return ""
+	}
+	p := filepath.Join(daemonDir, fmt.Sprintf("hub_%d.json", hubPort))
+	fi, err := os.Lstat(p)
+	if err != nil || service.IsUnsafeLink(p) || !fi.Mode().IsRegular() || fi.Size() > 64*1024 {
+		return ""
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return ""
+	}
+	var parsed struct {
+		PID       int    `json:"pid"`
+		LSVersion string `json:"lsVersion"`
+	}
+	if json.Unmarshal(raw, &parsed) != nil || parsed.PID != expectedPID {
+		return ""
+	}
+	return strings.TrimSpace(parsed.LSVersion)
 }
 
 func executeHubRefresh(

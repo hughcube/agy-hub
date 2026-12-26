@@ -22,10 +22,47 @@ import (
 	"github.com/hughcube/agy-hub/internal/procutil"
 )
 
+func isDarwinSystemRootLink(path string) bool {
+	if runtime.GOOS != "darwin" {
+		return false
+	}
+	clean := filepath.Clean(path)
+	if clean != "/tmp" && clean != "/var" {
+		return false
+	}
+	resolved, err := filepath.EvalSymlinks(clean)
+	return err == nil && resolved == "/private"+clean
+}
+
+// isUnsafeLinkPath reports whether path or any of its ancestor directories is a POSIX symlink.
+func isUnsafeLinkPath(path string) bool {
+	clean := filepath.Clean(path)
+	if clean == "" || clean == "." {
+		return false
+	}
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = abs
+	}
+	cur := clean
+	for depth := 0; depth < 64; depth++ {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+		if !isDarwinSystemRootLink(cur) {
+			if fi, err := os.Lstat(cur); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+				return true
+			}
+		}
+		cur = parent
+	}
+	return true // fail closed if path exceeds max traversal depth
+}
+
 // IsPresenceLockHeld probes a presence lock file with O_NOFOLLOW + flock(LOCK_SH|LOCK_NB) + F_GETLK.
 func IsPresenceLockHeld(lockPath string) bool {
 	fi, err := os.Lstat(lockPath)
-	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+	if err != nil || isUnsafeLinkPath(lockPath) || !fi.Mode().IsRegular() {
 		return false
 	}
 	fd, err := unix.Open(lockPath, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
@@ -63,7 +100,7 @@ func IsPresenceLockHeld(lockPath string) bool {
 // FindOSLockOwners locates PIDs holding lockPath via /proc/locks (+ /proc/<pid>/fd fallback) on Linux,
 // or targeted lsof on macOS.
 func FindOSLockOwners(lockPath string, candidatePIDs []int) (bool, []int) {
-	if fi, err := os.Lstat(lockPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+	if isUnsafeLinkPath(lockPath) {
 		return true, nil
 	}
 	realPath, err := filepath.EvalSymlinks(lockPath)
@@ -107,7 +144,10 @@ func FindOSLockOwners(lockPath string, candidatePIDs []int) (bool, []int) {
 func findLinuxLockOwners(realPath, procLocksPath string, candidatePIDs []int) (bool, []int) {
 	st, err := os.Stat(realPath)
 	if err != nil {
-		return true, nil
+		if os.IsNotExist(err) {
+			return true, nil
+		}
+		return false, nil
 	}
 	sysSt, ok := st.Sys().(*syscall.Stat_t)
 	if !ok {

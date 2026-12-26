@@ -806,3 +806,70 @@ func TestValidationErrorsRedactURLSecretsAndRejectLegacySSHFields(t *testing.T) 
 		}
 	}
 }
+
+func TestConfigPercentPathCLITunnelOverrideAndBuildEnv(t *testing.T) {
+	tmp := t.TempDir()
+	pctDir := filepath.Join(tmp, "dir%20home")
+	if err := os.MkdirAll(pctDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(pctDir, "config.json")
+	raw := `{
+		"launch_mode": "local",
+		"public_url": "https://agy.example.com/",
+		"ssh": {
+			"enabled": false,
+			"host": "gw.example.com",
+			"user": "tunnel",
+			"host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockHostKeyForUnitTestOnly1234567890"
+		}
+	}`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Paths inside a directory containing '%' must pass validation (pure-Go SSH has no OpenSSH % expansion risk),
+	//    and explicit CLI --launch-mode tunnel OR AGY_HUB_LAUNCH_MODE=tunnel must enable SSH even when config.json had ssh.enabled=false.
+	cfg, paths, err := LoadStrict(cfgPath, true, Overrides{HomeDir: pctDir, LaunchMode: "tunnel"}, true)
+	if err != nil {
+		t.Fatalf("expected percent-containing path and CLI tunnel override to succeed, got: %v", err)
+	}
+	if !cfg.TunnelEnabled() {
+		t.Fatalf("expected CLI --launch-mode tunnel to enable cfg.SSH.Enabled")
+	}
+	t.Setenv("AGY_HUB_LAUNCH_MODE", "tunnel")
+	cfgEnv, _, err := LoadStrict(cfgPath, true, Overrides{HomeDir: pctDir}, true)
+	if err != nil || !cfgEnv.TunnelEnabled() {
+		t.Fatalf("expected AGY_HUB_LAUNCH_MODE=tunnel to enable cfg.SSH.Enabled, err=%v enabled=%v", err, cfgEnv != nil && cfgEnv.TunnelEnabled())
+	}
+	t.Setenv("AGY_HUB_LAUNCH_MODE", "")
+	if !strings.Contains(paths.SSHKeyPath, "%") {
+		t.Fatalf("expected SSHKeyPath to retain percent dir, got %q", paths.SSHKeyPath)
+	}
+
+	// 2. BuildCLIArgs, BuildEnv (tri-state null deletion), and RedactedClone regression checks.
+	cfg.Hub.Mode = "auto"
+	cfg.Hub.PermissionMode = "sandbox"
+	dummyVal := "synthetic-val-123"
+	cfg.Hub.ExtraArgs = []string{"--token=" + dummyVal, "--flag"}
+	args := cfg.Hub.BuildCLIArgs("agy", 4400, pctDir)
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "--hub") || !strings.Contains(joined, "--hub-port 4400") || !strings.Contains(joined, "--sandbox") {
+		t.Fatalf("unexpected BuildCLIArgs output: %v", args)
+	}
+	cfg.Hub.Env = map[string]*string{
+		"AGY_TEST_ADD":    strPtr("hello"),
+		"AGY_TEST_REMOVE": nil,
+	}
+	envOut := EnvSliceToMap(cfg.Hub.BuildEnv([]string{"AGY_TEST_REMOVE=old", "KEEP=1"}))
+	if envOut["AGY_TEST_ADD"] != "hello" || envOut["KEEP"] != "1" {
+		t.Fatalf("unexpected BuildEnv result: %v", envOut)
+	}
+	if _, exists := envOut["AGY_TEST_REMOVE"]; exists {
+		t.Fatalf("expected null hub.env key to strip inherited var")
+	}
+	red := cfg.RedactedClone()
+	if strings.Contains(strings.Join(red.Hub.ExtraArgs, " "), dummyVal) {
+		t.Fatalf("RedactedClone leaked secret in extra_args: %v", red.Hub.ExtraArgs)
+	}
+}

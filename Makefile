@@ -6,7 +6,7 @@ DATE      ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)
 LDFLAGS   := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.date=$(DATE)
 PREFIX    ?= /usr/local/bin
 
-.PHONY: build test vet lint install clean
+.PHONY: build test test-race vet lint install clean
 
 build:
 	CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" -o $(BINARY) $(PKG)
@@ -15,6 +15,9 @@ vet:
 	go vet ./...
 
 test:
+	go test -v ./...
+
+test-race:
 	go test -v -race ./...
 
 install: build

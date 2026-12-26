@@ -2,16 +2,19 @@ package updater
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -298,6 +301,69 @@ func resolveGitHubToken(env map[string]string) string {
 	return ""
 }
 
+// resolveGitHubTokenWithFallback returns an env token if set, or best-effort reads
+// `gh auth token` when allowGHCLI is true (production API fallback only).
+func resolveGitHubTokenWithFallback(ctx context.Context, env map[string]string, allowGHCLI bool) string {
+	if tok := resolveGitHubToken(env); tok != "" {
+		return tok
+	}
+	if !allowGHCLI {
+		return ""
+	}
+	ghPath, err := exec.LookPath("gh")
+	if err != nil || ghPath == "" {
+		return ""
+	}
+	tctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(tctx, ghPath, "auth", "token").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func isTransientStatus(code int) bool {
+	return code == http.StatusTooManyRequests ||
+		code == http.StatusBadGateway ||
+		code == http.StatusServiceUnavailable ||
+		code == http.StatusGatewayTimeout
+}
+
+func retryDelayForResponse(resp *http.Response, attempt int) time.Duration {
+	if resp != nil {
+		if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+			if secs, err := strconv.Atoi(ra); err == nil && secs > 0 {
+				d := time.Duration(secs) * time.Second
+				if d > 5*time.Second {
+					d = 5 * time.Second
+				}
+				return d
+			}
+		}
+	}
+	// Exponential backoff: 300ms, 900ms
+	d := 300 * time.Millisecond
+	for i := 0; i < attempt; i++ {
+		d *= 3
+	}
+	if d > 3*time.Second {
+		d = 3 * time.Second
+	}
+	return d
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
 func isSameOrigin(rawURL, baseURL string) bool {
 	u, err1 := url.Parse(rawURL)
 	b, err2 := url.Parse(baseURL)
@@ -363,9 +429,13 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	}
 
 	if opts.CheckOnly {
-		if updateAvail {
+		cmp := CompareSemver(opts.CurrentVersion, rel.TagName)
+		switch {
+		case cmp < 0:
 			res.Message = fmt.Sprintf("update available: %s -> %s", opts.CurrentVersion, rel.TagName)
-		} else {
+		case cmp > 0 && targetTag != "":
+			res.Message = fmt.Sprintf("pinned version %s is older than current (%s); run `agy-hub upgrade --version %s` to downgrade", rel.TagName, opts.CurrentVersion, rel.TagName)
+		default:
 			res.Message = fmt.Sprintf("already up to date (%s)", opts.CurrentVersion)
 		}
 		return res, nil
@@ -533,9 +603,10 @@ func replaceBinaryAtomically(targetExe, tmpPath string) error {
 }
 
 // resolveRelease resolves the target release metadata.
-// For public GitHub repositories, it queries github.com web release redirects first so
-// anonymous callers never consume api.github.com's 60 req/hr per-IP rate limit, falling back
-// to api.github.com (with optional GITHUB_TOKEN/GH_TOKEN Bearer auth) when needed (e.g., private repos).
+// For public GitHub repositories, it queries github.com web release redirects first (and
+// falls back to releases.atom on transient redirect failure) so anonymous callers never
+// consume api.github.com's 60 req/hr per-IP rate limit, falling back to api.github.com
+// (with optional GITHUB_TOKEN/GH_TOKEN or `gh auth token` Bearer auth) when needed.
 func resolveRelease(
 	ctx context.Context,
 	repo, targetTag, assetName, curVer string,
@@ -555,11 +626,24 @@ func resolveRelease(
 		webErr = err
 	}
 
+	// Only attempt `gh auth token` when hitting real api.github.com (never in unit tests with custom APIBase).
+	apiEnv := env
+	if resolveGitHubToken(env) == "" && testAPIBase == "" {
+		if cliTok := resolveGitHubTokenWithFallback(ctx, env, true); cliTok != "" {
+			cloned := make(map[string]string, len(env)+1)
+			for k, v := range env {
+				cloned[k] = v
+			}
+			cloned["AGY_HUB_GITHUB_TOKEN"] = cliTok
+			apiEnv = cloned
+		}
+	}
+
 	relURL := fmt.Sprintf("%s/repos/%s/releases/latest", apiBase, repo)
 	if targetTag != "" {
 		relURL = fmt.Sprintf("%s/repos/%s/releases/tags/%s", apiBase, repo, url.PathEscape(targetTag))
 	}
-	rel, apiErr := fetchReleaseViaAPI(ctx, relURL, curVer, apiBase, testAPIBase, testWebBase, env)
+	rel, apiErr := fetchReleaseViaAPI(ctx, relURL, curVer, apiBase, testAPIBase, testWebBase, apiEnv)
 	if apiErr != nil {
 		if webErr != nil {
 			return nil, fmt.Errorf("%w (web lookup also failed: %v)", apiErr, webErr)
@@ -578,9 +662,18 @@ func resolveReleaseViaWeb(
 ) (*ghRelease, bool, error) {
 	tag := targetTag
 	if tag == "" {
-		resolvedTag, noReleases, err := resolveLatestTagViaWebRedirect(ctx, repo, curVer, webBase, testAPIBase, testWebBase, env)
+		resolvedTag, definiteNotFound, err := resolveLatestTagViaWebRedirect(ctx, repo, curVer, webBase, testAPIBase, testWebBase, env)
 		if err != nil {
-			return nil, noReleases, err
+			if definiteNotFound {
+				return nil, true, err
+			}
+			// Secondary zero-API-quota fallback: parse github.com/<repo>/releases.atom.
+			if atomTag, atomErr := resolveLatestTagViaAtom(ctx, repo, curVer, webBase, testAPIBase, testWebBase, env); atomErr == nil {
+				resolvedTag = atomTag
+				err = nil
+			} else {
+				return nil, false, err
+			}
 		}
 		tag = resolvedTag
 	} else if checkOnly {
@@ -638,23 +731,41 @@ func resolveLatestTagViaWebRedirect(
 		return client.Do(req)
 	}
 
-	resp, err := doReq(http.MethodHead)
-	if err != nil {
-		return "", false, err
-	}
-	if resp.StatusCode == http.StatusMethodNotAllowed {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-		resp, err = doReq(http.MethodGet)
+	var resp *http.Response
+	for attempt := 0; attempt < 3; attempt++ {
+		resp, err = doReq(http.MethodHead)
 		if err != nil {
 			return "", false, err
 		}
+		if resp.StatusCode == http.StatusMethodNotAllowed {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			resp, err = doReq(http.MethodGet)
+			if err != nil {
+				return "", false, err
+			}
+		}
+		if isTransientStatus(resp.StatusCode) && attempt < 2 {
+			delay := retryDelayForResponse(resp, attempt)
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			if serr := sleepWithContext(ctx, delay); serr != nil {
+				return "", false, serr
+			}
+			continue
+		}
+		break
 	}
 	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
+		if resp != nil && resp.Body != nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+		}
 	}()
 
+	if resp.StatusCode == http.StatusNotFound {
+		return "", true, fmt.Errorf("repository or latest release not found for %s", repo)
+	}
 	if resp.StatusCode < 300 || resp.StatusCode >= 400 {
 		return "", false, fmt.Errorf("unexpected HTTP %d from %s", resp.StatusCode, config.RedactSecrets(latestURL))
 	}
@@ -675,6 +786,59 @@ func resolveLatestTagViaWebRedirect(
 		return "", false, err
 	}
 	return extractTagFromReleaseURL(resolved, repo)
+}
+
+type atomFeed struct {
+	Entries []atomEntry `xml:"entry"`
+}
+
+type atomEntry struct {
+	ID    string     `xml:"id"`
+	Links []atomLink `xml:"link"`
+}
+
+type atomLink struct {
+	Href string `xml:"href,attr"`
+}
+
+func resolveLatestTagViaAtom(
+	ctx context.Context,
+	repo, curVer, webBase, testAPIBase, testWebBase string,
+	env map[string]string,
+) (string, error) {
+	atomURL := fmt.Sprintf("%s/%s/releases.atom", webBase, repo)
+	body, err := downloadBytes(ctx, atomURL, curVer, "application/atom+xml, application/xml, */*", "", testAPIBase, testWebBase, env, 512*1024)
+	if err != nil {
+		return "", err
+	}
+	var feed atomFeed
+	if err := xml.NewDecoder(bytes.NewReader(body)).Decode(&feed); err != nil {
+		return "", fmt.Errorf("parse releases.atom: %w", err)
+	}
+	baseU, err := url.Parse(atomURL)
+	if err != nil {
+		return "", err
+	}
+	for _, entry := range feed.Entries {
+		for _, lk := range entry.Links {
+			href := strings.TrimSpace(lk.Href)
+			if href == "" {
+				continue
+			}
+			lu, err := url.Parse(href)
+			if err != nil {
+				continue
+			}
+			resolved := baseU.ResolveReference(lu)
+			if err := validateDownloadURL(resolved.String(), testAPIBase, testWebBase); err != nil {
+				continue
+			}
+			if tag, _, err := extractTagFromReleaseURL(resolved, repo); err == nil {
+				return tag, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("no valid release tag found in %s", config.RedactSecrets(atomURL))
 }
 
 func extractTagFromReleaseURL(u *url.URL, repo string) (string, bool, error) {
@@ -794,28 +958,41 @@ func doExternalGet(ctx context.Context, rawURL, curVer, accept, apiBase, testAPI
 		}
 		return nil
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		client.CloseIdleConnections()
-		return nil, nil, err
-	}
-	req.Header.Set("User-Agent", "agy-hub/"+curVer)
-	if accept == "" {
-		accept = "*/*"
-	}
-	req.Header.Set("Accept", accept)
-	if isSameOrigin(rawURL, apiBase) {
-		req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-		if tok := resolveGitHubToken(env); tok != "" {
-			req.Header.Set("Authorization", "Bearer "+tok)
+	for attempt := 0; attempt < 3; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		if err != nil {
+			client.CloseIdleConnections()
+			return nil, nil, err
 		}
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		client.CloseIdleConnections()
-		return nil, nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
+		req.Header.Set("User-Agent", "agy-hub/"+curVer)
+		if accept == "" {
+			accept = "*/*"
+		}
+		req.Header.Set("Accept", accept)
+		if apiBase != "" && isSameOrigin(rawURL, apiBase) {
+			req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+			if tok := resolveGitHubToken(env); tok != "" {
+				req.Header.Set("Authorization", "Bearer "+tok)
+			}
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			client.CloseIdleConnections()
+			return nil, nil, err
+		}
+		if resp.StatusCode == http.StatusOK {
+			return resp, client.CloseIdleConnections, nil
+		}
+		if isTransientStatus(resp.StatusCode) && attempt < 2 {
+			delay := retryDelayForResponse(resp, attempt)
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			if serr := sleepWithContext(ctx, delay); serr != nil {
+				client.CloseIdleConnections()
+				return nil, nil, serr
+			}
+			continue
+		}
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
 		client.CloseIdleConnections()
@@ -827,7 +1004,8 @@ func doExternalGet(ctx context.Context, rawURL, curVer, accept, apiBase, testAPI
 			BodySnippet:        string(snippet),
 		}
 	}
-	return resp, client.CloseIdleConnections, nil
+	client.CloseIdleConnections()
+	return nil, nil, fmt.Errorf("request to %s failed after retries", config.RedactSecrets(rawURL))
 }
 
 func downloadAssetBytes(ctx context.Context, asset ghAsset, curVer, apiBase, testAPIBase, testWebBase string, env map[string]string, maxBytes int64) ([]byte, error) {

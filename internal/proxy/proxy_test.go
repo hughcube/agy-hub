@@ -2093,3 +2093,382 @@ func TestExternalProxyLegacyMimeFieldFallback(t *testing.T) {
 		t.Fatalf("expected getDisk to accept legacy Python meta.json with 'mime' field, got %+v", it)
 	}
 }
+
+func TestProxyHopByHopStrippedAndCanonicalStaticURL(t *testing.T) {
+	var seenReqHeaders http.Header
+	var seenURI string
+	srv, _, _ := newTestProxyServer(t, func(w http.ResponseWriter, r *http.Request) {
+		seenReqHeaders = r.Header.Clone()
+		seenURI = r.URL.RequestURI()
+		if r.URL.Path == "/main.js" {
+			w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+			_, _ = w.Write([]byte(`var c={REPORTING_ENABLED:!0};`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+
+	// 1. Standard proxy request must strip RFC 9110 hop-by-hop headers and Connection-nominated custom headers.
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4401/api/ping", nil)
+	req.Host = "127.0.0.1:4401"
+	req.Header.Set("Connection", "keep-alive, X-Custom-Hop")
+	req.Header.Set("Keep-Alive", "timeout=5")
+	req.Header.Set("TE", "trailers")
+	req.Header.Set("Upgrade", "h2c")
+	req.Header.Set("X-Custom-Hop", "should-not-forward")
+	req.Header.Set("X-Safe-Header", "keep-me")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	for _, forbidden := range []string{"X-Custom-Hop", "Keep-Alive", "Te", "Upgrade"} {
+		if got := seenReqHeaders.Get(forbidden); got != "" {
+			t.Fatalf("hop-by-hop header %s leaked upstream: %q", forbidden, got)
+		}
+	}
+	if seenReqHeaders.Get("X-Safe-Header") != "keep-me" {
+		t.Fatalf("expected X-Safe-Header to pass through, got %q", seenReqHeaders.Get("X-Safe-Header"))
+	}
+
+	// 2. /main.js singleflight fetch must use canonical escaped ?v= URL (dropping extra query params).
+	reqJS := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4401/main.js?v=a%26b&extra=poison", nil)
+	reqJS.Host = "127.0.0.1:4401"
+	reqJS.Header.Set("Connection", "X-Hop-Static")
+	reqJS.Header.Set("X-Hop-Static", "secret")
+	recJS := httptest.NewRecorder()
+	srv.ServeHTTP(recJS, reqJS)
+	if recJS.Code != 200 {
+		t.Fatalf("expected 200 for /main.js, got %d", recJS.Code)
+	}
+	if seenURI != "/main.js?v=a%26b" {
+		t.Fatalf("expected canonical escaped upstream URI /main.js?v=a%%26b, got %q", seenURI)
+	}
+	if seenReqHeaders.Get("X-Hop-Static") != "" {
+		t.Fatalf("expected Connection-nominated header stripped on static fetch")
+	}
+}
+
+func TestProxyWebSocketBlockedDuringSoftRestartingAnd502WhenRunning(t *testing.T) {
+	srv, up, _ := newTestProxyServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	hubState := "soft_restarting"
+	srv.hooks.ReadinessProvider = func() (string, probe.Status) {
+		return hubState, probe.Status{State: "ready", Streak: 3, Required: 3}
+	}
+
+	// 1. WebSocket upgrade during soft_restarting must be short-circuited with 503 waiting page.
+	wsReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4401/ws", nil)
+	wsReq.Host = "127.0.0.1:4401"
+	wsReq.Header.Set("Origin", "http://127.0.0.1:4401")
+	wsReq.Header.Set("Connection", "Upgrade")
+	wsReq.Header.Set("Upgrade", "websocket")
+	wsReq.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+	wsReq.Header.Set("Sec-WebSocket-Version", "13")
+	wsRec := httptest.NewRecorder()
+	srv.ServeHTTP(wsRec, wsReq)
+	if wsRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 for WS during soft_restarting, got %d", wsRec.Code)
+	}
+
+	// 2. When Hub is supposedly running but upstream is closed, proxy must return 502 Bad Gateway (not 503).
+	up.Close()
+	hubState = "running"
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4401/api/ping", nil)
+	req.Host = "127.0.0.1:4401"
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 Bad Gateway when running hub is unreachable, got %d", rec.Code)
+	}
+
+	// 3. When Hub is in starting transition state and upstream is closed, proxy returns 503 waiting page.
+	hubState = "starting"
+	rec503 := httptest.NewRecorder()
+	srv.ServeHTTP(rec503, req)
+	if rec503.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 waiting page when hub is starting, got %d", rec503.Code)
+	}
+}
+
+func TestProxyHTMLAuthWaitBoundedAndCancelable(t *testing.T) {
+	unblockAuth := make(chan struct{})
+	t.Cleanup(func() { close(unblockAuth) })
+	srv, _, auth := newTestProxyServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/auth" {
+			_, _ = io.Copy(io.Discard, r.Body)
+			select {
+			case <-r.Context().Done():
+			case <-unblockAuth:
+			case <-time.After(5 * time.Second):
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html><html><head><meta charset="utf-8"></head><body><script>window.__APP_CONFIG__={"csrfToken":null};</script></body></html>`))
+	})
+	auth.Clear()
+	auth.SetBootstrap("boot-stalled")
+	srv.hooks.ReadinessProvider = func() (string, probe.Status) {
+		return "starting", probe.Status{State: "ready", Streak: 3, Required: 3}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4401/", nil).WithContext(ctx)
+	req.Host = "127.0.0.1:4401"
+	req.Header.Set("Accept", "text/html")
+	rec := httptest.NewRecorder()
+	t0 := time.Now()
+	srv.ServeHTTP(rec, req)
+	if elapsed := time.Since(t0); elapsed > 1200*time.Millisecond {
+		t.Fatalf("HTML auth wait ignored request context / 1s budget (took %v)", elapsed)
+	}
+}
+
+func TestProxySingleflightDoContextAndTelemetryEchoAndGstaticJS(t *testing.T) {
+	// 1. sfGroup.DoContext cancels waiter without aborting peer.
+	var sf sfGroup
+	release := make(chan struct{})
+	started := make(chan struct{})
+	peerDone := make(chan string, 1)
+	go func() {
+		v, err := sf.DoContext(context.Background(), "k1", func() (any, error) {
+			close(started)
+			<-release
+			return "ok-val", nil
+		})
+		if err == nil {
+			peerDone <- v.(string)
+		}
+	}()
+	<-started
+	cctx, ccancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer ccancel()
+	if _, err := sf.DoContext(cctx, "k1", func() (any, error) { return "never", nil }); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected waiter context deadline exceeded, got %v", err)
+	}
+	close(release)
+	select {
+	case got := <-peerDone:
+		if got != "ok-val" {
+			t.Fatalf("unexpected peer value: %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("peer waiter did not receive shared result after sibling cancel")
+	}
+
+	// 2. Telemetry RPC strictly allowlists Content-Type (no arbitrary reflection of text/html).
+	srv, _, _ := newTestProxyServer(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("telemetry RPC must never reach upstream")
+	})
+	reqTel := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4401/exa.language_server_pb.LanguageServerService/RecordError", strings.NewReader("{}"))
+	reqTel.Host = "127.0.0.1:4401"
+	reqTel.Header.Set("Origin", "http://127.0.0.1:4401")
+	reqTel.Header.Set("Content-Type", "application/connect+proto; charset=utf-8")
+	recTel := httptest.NewRecorder()
+	srv.ServeHTTP(recTel, reqTel)
+	if recTel.Code != 200 || recTel.Header().Get("Content-Type") != "application/connect+proto" {
+		t.Fatalf("expected 200 canonical application/connect+proto, got %d ct=%q", recTel.Code, recTel.Header().Get("Content-Type"))
+	}
+	reqEvilCT := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4401/exa.language_server_pb.LanguageServerService/RecordError", strings.NewReader("{}"))
+	reqEvilCT.Host = "127.0.0.1:4401"
+	reqEvilCT.Header.Set("Origin", "http://127.0.0.1:4401")
+	reqEvilCT.Header.Set("Content-Type", "text/html; foo=connect+")
+	recEvilCT := httptest.NewRecorder()
+	srv.ServeHTTP(recEvilCT, reqEvilCT)
+	if recEvilCT.Code != 200 || recEvilCT.Header().Get("Content-Type") != "application/json; charset=utf-8" {
+		t.Fatalf("expected non-allowlisted Content-Type to fall back to application/json, got %d ct=%q", recEvilCT.Code, recEvilCT.Header().Get("Content-Type"))
+	}
+
+	// 3. www.gstatic.com JS MIME must be restricted strictly to /charts/ and /external_hosted/.
+	for _, bad := range []string{"/arbitrary/gadget.js", "/images/a.js", "/vertexaisearch/x.js", "/charts/../evil.js"} {
+		if _, ok := normalizeAndCheckExtMime("www.gstatic.com", "application/javascript", bad); ok {
+			t.Fatalf("expected JS path %q on www.gstatic.com to be rejected", bad)
+		}
+	}
+	if _, ok := normalizeAndCheckExtMime("www.gstatic.com", "application/javascript", "/charts/loader.js"); !ok {
+		t.Fatalf("expected /charts/loader.js on www.gstatic.com to be allowed")
+	}
+
+	// 4. Deeply multi-encoded traversal (4x & 8x) must fail closed in both PassthroughStaticCacheControl and ParseExtRawTarget.
+	if cc := PassthroughStaticCacheControl("/symbols-icons/%2525255c..%2525255csecret.svg", "", 200, "1.0"); cc != "" {
+		t.Fatalf("expected empty Cache-Control on 4x-encoded backslash traversal, got %q", cc)
+	}
+	if cc := PassthroughStaticCacheControl("/symbols-icons/%252525252525255csecret.svg", "", 200, "1.0"); cc != "" {
+		t.Fatalf("expected empty Cache-Control on 8x-encoded backslash traversal, got %q", cc)
+	}
+	if _, _, _, ok := ParseExtRawTarget("/__agy_ext_raw/www.gstatic.com/%2525252e%2525252e/secret.png", ""); ok {
+		t.Fatalf("expected 4x-encoded dot-dot in ParseExtRawTarget to be rejected")
+	}
+	if _, _, _, ok := ParseExtRawTarget("/__agy_ext_raw/www.gstatic.com/images/a%ZZ.png", ""); ok {
+		t.Fatalf("expected malformed %%ZZ in ParseExtRawTarget path to be rejected")
+	}
+	if _, _, _, ok := ParseExtRawTarget("/__agy_ext_raw/www.gstatic.com/images/a.png", "x=%ZZ"); ok {
+		t.Fatalf("expected malformed %%ZZ in ParseExtRawTarget query to be rejected")
+	}
+	if _, _, ok := IsCacheableUpstreamStaticPath("/i18n/en#frag.json", "v=1"); ok {
+		t.Fatalf("expected '#' in IsCacheableUpstreamStaticPath to be rejected")
+	}
+
+	// 5. Pre-canceled ctx in AuthStore.EnsureSessionTokenCtx(ctx, true, true) must NEVER poison lastForceRefresh cooldown.
+	var authCalls atomic.Int32
+	_, _, authStore := newTestProxyServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/auth" {
+			n := authCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"sessionToken":"tok-%d"}`, n)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	authStore.SetBootstrap("boot-r2")
+	authStore.SetSessionForTest("stale-tok")
+	for i := 0; i < 50; i++ {
+		cctx, ccancel := context.WithCancel(context.Background())
+		ccancel()
+		if got := authStore.EnsureSessionTokenCtx(cctx, true, true); got != "" {
+			t.Fatalf("expected empty token on pre-canceled forceRefresh, got %q", got)
+		}
+	}
+	if got := authStore.EnsureSessionTokenCtx(context.Background(), true, true); got != "tok-1" {
+		t.Fatalf("pre-canceled forceRefresh poisoned cooldown: expected tok-1, got %q", got)
+	}
+}
+
+func TestProxyWebSocketForwardsUpgradeHeaderStrictRFC6455(t *testing.T) {
+	// Strict mock upstream that rejects WebSocket upgrade unless BOTH Connection: Upgrade AND Upgrade: websocket arrive.
+	upLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upLn.Close()
+	go func() {
+		conn, err := upLn.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		br := bufio.NewReader(conn)
+		req, err := http.ReadRequest(br)
+		if err != nil {
+			return
+		}
+		if !strings.EqualFold(req.Header.Get("Upgrade"), "websocket") || !headerHasToken(req.Header.Values("Connection"), "upgrade") {
+			_, _ = conn.Write([]byte("HTTP/1.1 400 Bad Request\r\nContent-Length: 15\r\nConnection: close\r\n\r\nMissing Upgrade"))
+			return
+		}
+		_, _ = conn.Write([]byte("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"))
+		buf := make([]byte, 4)
+		if _, err := io.ReadFull(br, buf); err == nil {
+			_, _ = conn.Write([]byte("PONG"))
+		}
+	}()
+
+	cfg := config.Default()
+	cfg.HubHost = "127.0.0.1"
+	cfg.HubPort = upLn.Addr().(*net.TCPAddr).Port
+	cfg.ProxyHost = "127.0.0.1"
+	cfg.ProxyPort = 0
+	paths := &config.ResolvedPaths{AssetsCacheDir: t.TempDir()}
+	auth := NewAuthStore(cfg.HubHost, cfg.HubPort)
+	srv := NewServer(cfg, paths, auth, Hooks{})
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop(context.Background())
+
+	addr := srv.ln.Addr().String()
+	c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+	_, _ = fmt.Fprintf(c, "GET /ws HTTP/1.1\r\nHost: %s\r\nOrigin: http://%s\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", addr, addr)
+	br := bufio.NewReader(c)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+	if err != nil {
+		t.Fatalf("failed reading WS handshake response: %v", err)
+	}
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("expected 101 Switching Protocols, got %d body=%q", resp.StatusCode, string(b))
+	}
+	_, _ = c.Write([]byte("PING"))
+	reply := make([]byte, 4)
+	if _, err := io.ReadFull(br, reply); err != nil || string(reply) != "PONG" {
+		t.Fatalf("expected PONG over upgraded WS, got %q err=%v", string(reply), err)
+	}
+}
+
+func TestProxyAuditRegressions405AllowHealthProbeAndStaticCap(t *testing.T) {
+	srv, _, auth := newTestProxyServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	// 1. All GET built-in endpoints return 405 with Allow: GET, HEAD on non-GET/HEAD methods.
+	for _, ep := range []string{
+		"/__agy_health",
+		"/__agy_projects",
+		"/__agy_sync_status",
+		"/__agy_assets/privacy_guard.js",
+		"/__agy_assets/empty.css",
+		"/__agy_ext_raw/www.gstatic.com/images/a.png",
+	} {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4401"+ep, nil)
+		req.Host = "127.0.0.1:4401"
+		req.Header.Set("Origin", "http://127.0.0.1:4401")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "GET, HEAD" {
+			t.Fatalf("%s: expected 405 with Allow: GET, HEAD, got %d Allow=%q", ep, rec.Code, rec.Header().Get("Allow"))
+		}
+	}
+
+	// 2. /__agy_health returns empty probe map when hub port is up but session token is still authenticating.
+	auth.Clear()
+	reqH := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4401/__agy_health", nil)
+	reqH.Host = "127.0.0.1:4401"
+	recH := httptest.NewRecorder()
+	srv.ServeHTTP(recH, reqH)
+	var hp map[string]any
+	if err := json.Unmarshal(recH.Body.Bytes(), &hp); err != nil {
+		t.Fatalf("decode health JSON: %v", err)
+	}
+	if hp["hub_state"] != "authenticating" {
+		t.Fatalf("expected hub_state=authenticating, got %v", hp["hub_state"])
+	}
+	if pm, ok := hp["probe"].(map[string]any); !ok || len(pm) != 0 {
+		t.Fatalf("expected empty probe map while authenticating, got %v", hp["probe"])
+	}
+
+	// 3. UpstreamStaticCache.SetMaxEntryBytes prevents one oversized entry from evicting other cached files.
+	cache := NewUpstreamStaticCache(4, 1000, "")
+	cache.SetMaxEntryBytes(500)
+	cache.Put("small", "text/css", make([]byte, 100), nil)
+	cache.Put("huge", "text/css", make([]byte, 700), nil)
+	if cache.Get("small") == nil {
+		t.Fatal("expected small entry to survive oversized Put")
+	}
+	if cache.Get("huge") != nil {
+		t.Fatal("expected oversized entry not to be admitted to memory LRU")
+	}
+
+	// 4. Built-in 413 drains up to 64KB before replying when Expect != 100-continue.
+	bigBody := bytes.NewReader(bytes.Repeat([]byte("a"), 8192))
+	req413 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4401/__agy_health/refresh", bigBody)
+	req413.Host = "127.0.0.1:4401"
+	req413.Header.Set("Origin", "http://127.0.0.1:4401")
+	rec413 := httptest.NewRecorder()
+	srv.ServeHTTP(rec413, req413)
+	if rec413.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413, got %d", rec413.Code)
+	}
+	if bigBody.Len() != 0 {
+		t.Fatalf("expected 413 handler to drain <=64KB body to prevent TCP RST, remaining=%d", bigBody.Len())
+	}
+}

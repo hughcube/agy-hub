@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -40,6 +41,42 @@ type Supervisor struct {
 
 	cancel context.CancelFunc
 	doneCh chan struct{}
+}
+
+// activityConn wraps a net.Conn and records monotonic read offsets relative to creation time
+// so SSH keepalive honors real traffic activity and is immune to backward wall-clock/NTP jumps.
+type activityConn struct {
+	net.Conn
+	base           time.Time
+	lastReadOffset atomic.Int64
+}
+
+func newActivityConn(c net.Conn) *activityConn {
+	return &activityConn{
+		Conn: c,
+		base: time.Now(), // carries monotonic clock reading in Go
+	}
+}
+
+func (a *activityConn) Read(p []byte) (int, error) {
+	n, err := a.Conn.Read(p)
+	if n > 0 {
+		off := int64(time.Since(a.base))
+		if off < 0 {
+			off = 0
+		}
+		a.lastReadOffset.Store(off)
+	}
+	return n, err
+}
+
+func (a *activityConn) lastReadAge() time.Duration {
+	nowOff := int64(time.Since(a.base))
+	lastOff := a.lastReadOffset.Load()
+	if nowOff <= lastOff {
+		return 0
+	}
+	return time.Duration(nowOff - lastOff)
 }
 
 // NewSupervisor creates a pure-Go SSH reverse tunnel supervisor.
@@ -261,11 +298,11 @@ func (s *Supervisor) runGoSSHOnce(ctx context.Context) (int, time.Duration, bool
 	rawConn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		if ctx.Err() != nil {
-			return 0, time.Since(started), false
+			return 0, 0, false
 		}
 		s.setLastError("dial failed: " + err.Error())
 		slog.Warn("gossh dial failed", "error", config.RedactSecrets(err.Error()))
-		return -1, time.Since(started), false
+		return -1, 0, false
 	}
 	if tc, ok := rawConn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
@@ -282,17 +319,18 @@ func (s *Supervisor) runGoSSHOnce(ctx context.Context) (int, time.Duration, bool
 		}
 	}()
 
-	cconn, chans, reqs, err := ssh.NewClientConn(rawConn, addr, sshCfg)
+	actConn := newActivityConn(rawConn)
+	cconn, chans, reqs, err := ssh.NewClientConn(actConn, addr, sshCfg)
 	if err != nil {
 		close(preConnDone)
 		_ = rawConn.Close()
 		if ctx.Err() != nil {
-			return 0, time.Since(started), false
+			return 0, 0, false
 		}
 		perm := isPermanentHandshakeError(err)
 		s.setLastError("handshake failed: " + err.Error())
 		slog.Warn("gossh handshake failed", "permanent", perm, "error", config.RedactSecrets(err.Error()))
-		return -1, time.Since(started), perm
+		return -1, 0, perm
 	}
 	client := ssh.NewClient(cconn, chans, reqs)
 	defer client.Close()
@@ -301,11 +339,11 @@ func (s *Supervisor) runGoSSHOnce(ctx context.Context) (int, time.Duration, bool
 	close(preConnDone)
 	if err != nil {
 		if ctx.Err() != nil {
-			return 0, time.Since(started), false
+			return 0, 0, false
 		}
 		s.setLastError(fmt.Sprintf("remote port forward failed (port %d): %v", sc.RemotePort, err))
 		slog.Warn("gossh remote port forward failed", "remote_port", sc.RemotePort, "error", config.RedactSecrets(err.Error()))
-		return -1, time.Since(started), false
+		return -1, 0, false
 	}
 	defer func() {
 		// Close client before ln so ln.Close never blocks waiting for a cancel-tcpip-forward reply on a dead peer.
@@ -313,6 +351,7 @@ func (s *Supervisor) runGoSSHOnce(ctx context.Context) (int, time.Duration, bool
 		_ = ln.Close()
 	}()
 
+	connectedAt := time.Now()
 	s.setLastError("")
 	s.setState("connected")
 	localTarget := config.FormatHostPort(config.DialHost(s.cfg.ProxyHost), s.cfg.ProxyPort)
@@ -320,7 +359,9 @@ func (s *Supervisor) runGoSSHOnce(ctx context.Context) (int, time.Duration, bool
 	connCtx, connCancel := context.WithCancel(ctx)
 	defer connCancel()
 
-	// Keepalive loop mirroring OpenSSH ServerAliveInterval * ServerAliveCountMax, reusing a single timer.
+	// Keepalive loop mirroring OpenSSH ServerAliveInterval * ServerAliveCountMax:
+	// - Recent inbound SSH/data traffic resets misses and skips redundant probes.
+	// - At most one keepalive probe is in flight at a time, and late replies are never discarded.
 	go func() {
 		interval := time.Duration(sc.KeepaliveInterval) * time.Second
 		if interval < time.Second {
@@ -331,58 +372,64 @@ func (s *Supervisor) runGoSSHOnce(ctx context.Context) (int, time.Duration, bool
 			maxMiss = 3
 		}
 		misses := 0
+		var probeCh chan error
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
-
-		respTimer := time.NewTimer(interval)
-		if !respTimer.Stop() {
-			select {
-			case <-respTimer.C:
-			default:
-			}
-		}
-		defer respTimer.Stop()
 
 		for {
 			select {
 			case <-connCtx.Done():
 				return
-			case <-ticker.C:
-				done := make(chan error, 1)
-				go func() {
-					_, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
-					done <- err
-				}()
-				respTimer.Reset(interval)
-				select {
-				case err := <-done:
-					if !respTimer.Stop() {
-						select {
-						case <-respTimer.C:
-						default:
-						}
-					}
-					if err != nil {
-						misses++
-					} else {
-						misses = 0
-					}
-				case <-respTimer.C:
-					misses++
-				case <-connCtx.Done():
-					if !respTimer.Stop() {
-						select {
-						case <-respTimer.C:
-						default:
-						}
-					}
-					return
+			case err := <-probeCh:
+				probeCh = nil
+				if err == nil {
+					misses = 0
+					continue
 				}
+				misses++
 				if misses >= maxMiss {
-					slog.Warn("gossh keepalive timeout; closing connection", "misses", misses)
+					slog.Warn("gossh keepalive request failed; closing connection", "misses", misses, "error", config.RedactSecrets(err.Error()))
 					_ = client.Close()
 					return
 				}
+			case <-ticker.C:
+				if actConn.lastReadAge() < interval {
+					misses = 0
+					continue
+				}
+				if probeCh != nil {
+					// Drain an already-ready probe reply before counting a miss so a boundary race
+					// between ticker.C and a valid reply never disconnects a healthy tunnel.
+					select {
+					case err := <-probeCh:
+						probeCh = nil
+						if err == nil {
+							misses = 0
+							continue
+						}
+						misses++
+						if misses >= maxMiss {
+							slog.Warn("gossh keepalive request failed; closing connection", "misses", misses, "error", config.RedactSecrets(err.Error()))
+							_ = client.Close()
+							return
+						}
+						continue
+					default:
+					}
+					misses++
+					if misses >= maxMiss {
+						slog.Warn("gossh keepalive timeout; closing connection", "misses", misses)
+						_ = client.Close()
+						return
+					}
+					continue
+				}
+				ch := make(chan error, 1)
+				probeCh = ch
+				go func() {
+					_, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
+					ch <- err
+				}()
 			}
 		}
 	}()
@@ -403,11 +450,11 @@ func (s *Supervisor) runGoSSHOnce(ctx context.Context) (int, time.Duration, bool
 		remConn, err := ln.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
-				return 0, time.Since(started), false
+				return 0, time.Since(connectedAt), false
 			}
 			s.setLastError("listener closed: " + err.Error())
 			slog.Warn("gossh listener closed", "error", config.RedactSecrets(err.Error()))
-			return 1, time.Since(started), false
+			return 1, time.Since(connectedAt), false
 		}
 		go func(rc net.Conn) {
 			defer rc.Close()
@@ -419,6 +466,16 @@ func (s *Supervisor) runGoSSHOnce(ctx context.Context) (int, time.Duration, bool
 			if tc, ok := lc.(*net.TCPConn); ok {
 				_ = tc.SetNoDelay(true)
 			}
+			streamDone := make(chan struct{})
+			defer close(streamDone)
+			go func() {
+				select {
+				case <-connCtx.Done():
+					_ = rc.Close()
+					_ = lc.Close()
+				case <-streamDone:
+				}
+			}()
 			var wg sync.WaitGroup
 			wg.Add(2)
 			go func() {

@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -181,10 +182,12 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 
 	// ---- config ----
 	var showSecrets bool
+	var cfgMode string
 	cmdConfig := &cobra.Command{
 		Use:   "config",
 		Short: "Display effective configuration and resolved paths",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			ov.LaunchMode = cfgMode
 			cfg, paths, err := loadCfg(false)
 			if err != nil {
 				return err
@@ -203,13 +206,16 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 		},
 	}
 	cmdConfig.Flags().BoolVar(&showSecrets, "show-secrets", false, "Show unredacted sensitive fields")
+	cmdConfig.Flags().StringVar(&cfgMode, "launch-mode", "", "Override launch_mode: local|tunnel|direct")
 
 	// ---- validate ----
+	var valMode string
 	cmdValidate := &cobra.Command{
 		Use:   "validate",
 		Short: "Validate configuration file, executables, SSH key, and resolved paths",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			curOv := ov
+			curOv.LaunchMode = valMode
 			if debugFlag && curOv.LogLevel == "" {
 				curOv.LogLevel = "debug"
 			}
@@ -277,6 +283,7 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 			return nil
 		},
 	}
+	cmdValidate.Flags().StringVar(&valMode, "launch-mode", "", "Override launch_mode: local|tunnel|direct")
 
 	// ---- probe ----
 	var probeOnce bool
@@ -418,7 +425,7 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			rep := NewReporter(stopQuiet, stopJSON)
 			_, paths, _ := loadCfgOrFallback()
-			res := service.StopDaemon(paths, 12*time.Second, rep.OnProgress)
+			res := service.StopDaemon(paths, 20*time.Second, rep.OnProgress)
 			rep.RenderStopSummary(res)
 			if !res.OK {
 				if !stopQuiet && !stopJSON {
@@ -500,14 +507,16 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 				}
 				return nil
 			}
-			stopRes := service.StopDaemon(paths, 12*time.Second, rep.OnProgress)
-			if !rsJSON {
-				rep.RenderStopSummary(stopRes)
-			}
+			stopRes := service.StopDaemon(paths, 20*time.Second, rep.OnProgress)
 			if !stopRes.OK {
 				rep.RenderRestartSummary(cfg, paths, stopRes, nil)
 				return &ExitCodeError{Code: 1}
 			}
+			if !rsJSON {
+				rep.RenderStopSummary(stopRes)
+			}
+			// Give OS sockets and file locks a brief cooldown before spawning the replacement daemon.
+			time.Sleep(500 * time.Millisecond)
 			rArgs := buildRunArgs(paths, rsMode, rsNoProbe, rsHubPort, rsProxyPort, rsProxyHost)
 			startRes := service.StartDaemon(cfg, paths, rArgs, true, rep.OnProgress)
 			rep.RenderRestartSummary(cfg, paths, stopRes, startRes)
@@ -605,8 +614,13 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 				hubMode = "default"
 			}
 			sandbox := cfg.Hub.Sandbox || cfg.Hub.PermissionMode == "sandbox"
-			fmt.Printf("Mode:      %s (profile=%s, platform=%s/%s, hub_mode=%s, perm=%s, sandbox=%v)\n",
-				cfg.LaunchMode, paths.ProfileID, runtime.GOOS, runtime.GOARCH, hubMode, cfg.Hub.PermissionMode, sandbox)
+			envKeys := make([]string, 0, len(cfg.Hub.Env))
+			for k := range cfg.Hub.Env {
+				envKeys = append(envKeys, k)
+			}
+			sort.Strings(envKeys)
+			fmt.Printf("Mode:      %s (profile=%s, platform=%s/%s, hub_mode=%s, perm=%s, sandbox=%v, env_keys=%v)\n",
+				cfg.LaunchMode, paths.ProfileID, runtime.GOOS, runtime.GOARCH, hubMode, cfg.Hub.PermissionMode, sandbox, envKeys)
 			fmt.Printf("Hub:       http://%s/ (port_open=%v", config.FormatHostPort(cfg.HubHost, cfg.HubPort), hubPortUp)
 			if st != nil && running {
 				fmt.Printf(", pid=%d, state=%s, restarts=%d, bootstrap_ready=%v, session_ready=%v",
@@ -642,18 +656,25 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 					keyOrigin = "explicit"
 				}
 				if st != nil && running {
-					fmt.Printf("Tunnel:    gossh -> %s:%d (state=%s, reconnects=%d)\n", cfg.SSH.Host, cfg.SSH.RemotePort, st.SSHState, st.SSHReconnects)
+					errSuffix := ""
+					if st.SSHLastError != "" {
+						errSuffix = fmt.Sprintf(", last_error=%q", config.RedactSecrets(st.SSHLastError))
+					}
+					fmt.Printf("Tunnel:    gossh %s@%s:%d -> remote:%d (state=%s, reconnects=%d%s)\n",
+						cfg.SSH.User, cfg.SSH.Host, cfg.SSH.Port, cfg.SSH.RemotePort, st.SSHState, st.SSHReconnects, errSuffix)
 				} else {
-					fmt.Printf("Tunnel:    gossh -> %s:%d (state=stopped, reconnects=0)\n", cfg.SSH.Host, cfg.SSH.RemotePort)
+					fmt.Printf("Tunnel:    gossh %s@%s:%d -> remote:%d (state=stopped, reconnects=0)\n",
+						cfg.SSH.User, cfg.SSH.Host, cfg.SSH.Port, cfg.SSH.RemotePort)
 				}
 				fmt.Printf("SSH Key:   %s (%s, ready=%v)\n", paths.SSHKeyPath, keyOrigin, keyReady)
 			}
 			syncEnabled := cfg.Sync.Enabled && cfg.Sync.IntervalSecs > 0
 			if st != nil && running {
-				fmt.Printf("Sync:      enabled=%v, interval=%.1fs, loaded=%d, stale=%d, err=%q\n",
-					syncEnabled, cfg.Sync.IntervalSecs, st.SyncLoaded, st.SyncStaleCount, st.SyncLastError)
+				fmt.Printf("Sync:      enabled=%v, interval=%.1fs, lookback=%dd, default_cli=%v, loaded=%d, stale=%d, err=%q\n",
+					syncEnabled, cfg.Sync.IntervalSecs, cfg.Sync.LookbackDays, cfg.Sync.IncludeDefaultCLI, st.SyncLoaded, st.SyncStaleCount, st.SyncLastError)
 			} else {
-				fmt.Printf("Sync:      enabled=%v, interval=%.1fs\n", syncEnabled, cfg.Sync.IntervalSecs)
+				fmt.Printf("Sync:      enabled=%v, interval=%.1fs, lookback=%dd, default_cli=%v\n",
+					syncEnabled, cfg.Sync.IntervalSecs, cfg.Sync.LookbackDays, cfg.Sync.IncludeDefaultCLI)
 			}
 			fmt.Printf("Autostart: %v", autoEnabled)
 			if autoTarget != "" {
@@ -668,7 +689,7 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 					fmt.Printf("  %s\n", ln)
 				}
 			}
-			if !running && len(recentErrLogs) > 0 {
+			if len(recentErrLogs) > 0 {
 				fmt.Println("Recent Err:")
 				for _, ln := range recentErrLogs {
 					fmt.Printf("  %s\n", ln)
@@ -780,13 +801,19 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 						restartErr = fmt.Sprintf("binary upgraded, but skipped daemon restart because config validation failed: %v", verr)
 					} else {
 						rep := NewReporter(upJSON, upJSON)
-						_ = service.StopDaemon(paths, 12*time.Second, rep.OnProgress)
-						rArgs := buildRunArgs(paths, "", false, 0, 0, "")
-						sres := service.StartDaemon(cfg, paths, rArgs, true, rep.OnProgress)
-						if sres.OK {
-							restarted = true
+						stopRes := service.StopDaemon(paths, 20*time.Second, rep.OnProgress)
+						if !stopRes.OK {
+							restartErr = fmt.Sprintf("binary upgraded, but stopping previous daemon failed (%s); restart manually via `agy-hub restart`", stopRes.Error)
 						} else {
-							restartErr = fmt.Sprintf("binary upgraded, but restarting daemon failed (%s); run `agy-hub start` manually", sres.Error)
+							rArgs := buildRunArgs(paths, "", false, 0, 0, "")
+							sres := service.StartDaemon(cfg, paths, rArgs, true, rep.OnProgress)
+							if sres.OK && !sres.Already {
+								restarted = true
+							} else if sres.Already {
+								restartErr = "binary upgraded, but previous daemon is still holding the instance lock; restart manually via `agy-hub restart`"
+							} else {
+								restartErr = fmt.Sprintf("binary upgraded, but restarting daemon failed (%s); run `agy-hub start` manually", sres.Error)
+							}
 						}
 					}
 				}
@@ -949,7 +976,7 @@ func tailLogFileTo(ctx context.Context, path string, lines int, follow bool, out
 	if err != nil {
 		return fmt.Errorf("log file not found: %s", path)
 	}
-	if lfi.Mode()&os.ModeSymlink != 0 || !lfi.Mode().IsRegular() {
+	if service.IsUnsafeLink(path) || !lfi.Mode().IsRegular() {
 		return fmt.Errorf("refusing to follow symlink or non-regular log file: %s", path)
 	}
 	tail := service.ReadTailLines(path, lines, 256*1024)
@@ -999,7 +1026,7 @@ func tailLogFileTo(ctx context.Context, path string, lines int, follow bool, out
 		default:
 		}
 		// Detect rotation via os.SameFile (rename-based rotation like lumberjack) OR truncation (size < offset).
-		if st, serr := os.Lstat(path); serr == nil && st.Mode()&os.ModeSymlink == 0 && st.Mode().IsRegular() {
+		if st, serr := os.Lstat(path); serr == nil && !service.IsUnsafeLink(path) && st.Mode().IsRegular() {
 			rotated := (curFI != nil && !os.SameFile(curFI, st)) || st.Size() < offset
 			if rotated {
 				if nf, oerr := service.OpenReadOnlyShareDelete(path); oerr == nil {

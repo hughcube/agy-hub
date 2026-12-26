@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1220,5 +1221,133 @@ func TestExecuteInvalidatesL1BeforeRefreshAndPopulates503Details(t *testing.T) {
 	code503, body503 := coord2.Execute(context.Background(), cid, "tk_503", false, true)
 	if code503 != 503 || body503["detail"] == nil || body503["detail"] == "" {
 		t.Fatalf("expected 503 with non-empty detail, got %d %v", code503, body503)
+	}
+
+	// Verify 202 restarting_hub includes stale_count and scanLockedCIDs skips unlocked CIDs lazily.
+	coord3 := NewCoordinator(paths, Callbacks{
+		GetHubPID: func() int { return 100 },
+		HubState:  func() string { return "running" },
+		RefreshAndInspect: func(context.Context) map[string]any {
+			return map[string]any{"ok": true, "synced": 0, "stale_count": 3, "hub_busy_count": 0}
+		},
+		RequestHubRestart: func() (bool, string, float64) {
+			return true, "", 0
+		},
+	})
+	coord3.isPresenceLockedFn = func(string) bool { return false }
+	if locked := coord3.scanLockedCIDs([]string{cid}); len(locked) != 0 {
+		t.Fatalf("expected 0 locked CIDs, got %v", locked)
+	}
+	coord3.tokenMu.Lock()
+	coord3.tokens["tk_202"] = &confirmEntry{
+		CID: cid, PID: 200, CreateTime: "win:1", Status: "CASCADE_RUN_STATUS_IDLE",
+		CreatedAt: time.Now(), ExpiresAt: time.Now().Add(ConfirmTokenTTL),
+	}
+	coord3.tokenMu.Unlock()
+	code202, body202 := coord3.Execute(context.Background(), cid, "tk_202", false, true)
+	if code202 != 202 || body202["stale_count"] != 3 {
+		t.Fatalf("expected 202 with stale_count=3, got %d %v", code202, body202)
+	}
+}
+
+func TestTakeoverAuditRegressions(t *testing.T) {
+	// 1. cmdlineHasSubcommand fails closed on unknown flags before `server`, while keeping knownValueFlags & positional subcommands accurate.
+	cases := []struct {
+		cmd  string
+		want bool
+	}{
+		{`agy --workspace-id foo server`, true},
+		{`agy --new-bool-flag server`, true},
+		{`agy --project server`, false},
+		{`agy chat server`, false},
+	}
+	for _, tc := range cases {
+		if got := cmdlineHasSubcommand(tc.cmd, "server"); got != tc.want {
+			t.Fatalf("cmdlineHasSubcommand(%q, server) = %v, want %v", tc.cmd, got, tc.want)
+		}
+	}
+
+	// 2. finalVerifyAndQuiesce detects proto3-omitted 0 -> 1 step drift during post-cancel quiet window.
+	cid := "11111111-2222-3333-4444-555555555555"
+	var rpcCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories":
+			n := rpcCalls.Add(1)
+			switch n {
+			case 1:
+				_, _ = w.Write([]byte(`{"trajectorySummaries":{"` + cid + `":{"status":"CASCADE_RUN_STATUS_RUNNING"}}}`))
+			case 2:
+				// Idle reached with proto3-omitted stepCount (0).
+				_, _ = w.Write([]byte(`{"trajectorySummaries":{"` + cid + `":{"status":"CASCADE_RUN_STATUS_IDLE"}}}`))
+			default:
+				// Quiet window sees stepCount jump from omitted 0 to 1 -> must fail closed as state_drifted.
+				_, _ = w.Write([]byte(`{"trajectorySummaries":{"` + cid + `":{"status":"CASCADE_RUN_STATUS_IDLE","stepCount":1}}}`))
+			}
+		case "/exa.language_server_pb.LanguageServerService/CancelCascadeInvocation":
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	port, _ := strconv.Atoi(u.Port())
+
+	tmp := t.TempDir()
+	paths := &config.ResolvedPaths{
+		ConversationsDir:  filepath.Join(tmp, "conversations"),
+		PresenceDir:       filepath.Join(tmp, "presence"),
+		TakeoverEventsDir: filepath.Join(tmp, "takeover_events"),
+	}
+	coord := NewCoordinator(paths, Callbacks{})
+	entry := &confirmEntry{
+		CID:        cid,
+		PID:        1234,
+		HTTPPort:   port,
+		CSRFToken:  "tok",
+		Status:     "CASCADE_RUN_STATUS_RUNNING",
+		StepCount:  nil,
+		CreateTime: "win:1",
+	}
+	ok, reason, _ := coord.finalVerifyAndQuiesce(context.Background(), entry, true)
+	if ok || reason != "state_drifted" {
+		t.Fatalf("expected state_drifted on proto3 0->1 quiet drift, got ok=%v reason=%q", ok, reason)
+	}
+
+	// 3. pruneL1CurCacheLocked preserves fresh entries instead of wiping the whole map.
+	now := time.Now()
+	coord.l1Mu.Lock()
+	for i := 0; i < 270; i++ {
+		id := fmt.Sprintf("00000000-0000-0000-0000-%012d", i)
+		ts := now.Add(-10 * time.Second)
+		if i >= 260 {
+			ts = now
+		}
+		coord.l1CurCache[id] = l1CurEntry{ts: ts, locked: true}
+	}
+	coord.pruneL1CurCacheLocked(now, 256)
+	keptFresh := coord.l1CurCache["00000000-0000-0000-0000-000000000269"]
+	sizeAfter := len(coord.l1CurCache)
+	coord.l1Mu.Unlock()
+	if !keptFresh.locked || sizeAfter > 256 {
+		t.Fatalf("expected fresh entry kept and size<=256, got kept=%+v size=%d", keptFresh, sizeAfter)
+	}
+
+	// 4. Execute guarantees a fallback detail string on error/abort without explicit extra["detail"].
+	coord.isPresenceLockedFn = func(string) bool { return true }
+	coord.findLockOwnersFn = func(string, []int) (bool, []int) { return true, []int{200} }
+	coord.pidMatchesCTimeFn = func(int, string) bool { return true }
+	coord.terminatePIDFn = func(int, string, func() (bool, string, map[string]any)) (bool, string, map[string]any) {
+		return false, "terminate_failed", nil
+	}
+	coord.tokenMu.Lock()
+	coord.tokens["tk_detail"] = &confirmEntry{
+		CID: cid, PID: 200, CreateTime: "win:1", Status: "CASCADE_RUN_STATUS_IDLE",
+		CreatedAt: time.Now(), ExpiresAt: time.Now().Add(ConfirmTokenTTL),
+	}
+	coord.tokenMu.Unlock()
+	code, body := coord.Execute(context.Background(), cid, "tk_detail", false, false)
+	if code != 503 || body["detail"] == nil || body["detail"] == "" {
+		t.Fatalf("expected 503 with fallback detail, got %d %v", code, body)
 	}
 }

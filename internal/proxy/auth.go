@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -24,7 +25,7 @@ type AuthStore struct {
 	localClient *http.Client
 
 	mu               sync.Mutex
-	exchangeMu       sync.Mutex
+	exchangeSem      chan struct{}
 	bootstrapToken   string
 	sessionToken     string
 	updatedAt        float64
@@ -42,6 +43,7 @@ func NewAuthStore(hubHost string, hubPort int) *AuthStore {
 			},
 			Timeout: 5 * time.Second,
 		},
+		exchangeSem: make(chan struct{}, 1),
 	}
 }
 
@@ -114,10 +116,25 @@ func (a *AuthStore) Snapshot() (bootstrapReady, sessionReady bool, updatedAt flo
 
 // EnsureSessionToken exchanges bootstrapToken -> sessionToken via POST /auth (singleflight + 5s force cooldown).
 func (a *AuthStore) EnsureSessionToken(forceRefresh bool) string {
-	return a.EnsureSessionTokenEx(forceRefresh, true)
+	return a.EnsureSessionTokenCtx(context.Background(), forceRefresh, true)
 }
 
 func (a *AuthStore) EnsureSessionTokenEx(forceRefresh, respectCooldown bool) string {
+	return a.EnsureSessionTokenCtx(context.Background(), forceRefresh, respectCooldown)
+}
+
+// EnsureSessionTokenCtx exchanges bootstrapToken -> sessionToken honoring ctx cancellation both while waiting
+// for the singleflight exchange lock and during the loopback POST /auth request.
+func (a *AuthStore) EnsureSessionTokenCtx(ctx context.Context, forceRefresh, respectCooldown bool) string {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		if forceRefresh {
+			return ""
+		}
+		return a.GetSession()
+	}
 	a.mu.Lock()
 	if !forceRefresh && a.sessionToken != "" {
 		s := a.sessionToken
@@ -134,10 +151,41 @@ func (a *AuthStore) EnsureSessionTokenEx(forceRefresh, respectCooldown bool) str
 		a.mu.Unlock()
 		return ""
 	}
+	sem := a.exchangeSem
+	if sem == nil {
+		sem = make(chan struct{}, 1)
+		a.exchangeSem = sem
+	}
+	cli := a.localClient
+	if cli == nil {
+		cli = &http.Client{
+			Transport: &http.Transport{
+				Proxy:             nil,
+				DisableKeepAlives: true,
+			},
+			Timeout: 5 * time.Second,
+		}
+		a.localClient = cli
+	}
 	a.mu.Unlock()
 
-	a.exchangeMu.Lock()
-	defer a.exchangeMu.Unlock()
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	case <-ctx.Done():
+		if forceRefresh {
+			return ""
+		}
+		return a.GetSession()
+	}
+
+	// Re-check ctx after acquiring sem so a pre-canceled caller can never poison lastForceRefresh.
+	if ctx.Err() != nil {
+		if forceRefresh {
+			return ""
+		}
+		return a.GetSession()
+	}
 
 	a.mu.Lock()
 	if !forceRefresh && a.sessionToken != "" {
@@ -155,24 +203,38 @@ func (a *AuthStore) EnsureSessionTokenEx(forceRefresh, respectCooldown bool) str
 		a.mu.Unlock()
 		return ""
 	}
+	prevForceRefresh := a.lastForceRefresh
 	if forceRefresh {
 		a.lastForceRefresh = time.Now()
 	}
 	a.mu.Unlock()
 
+	rollbackForceCooldown := func() {
+		if forceRefresh && ctx.Err() != nil {
+			a.mu.Lock()
+			if a.bootstrapToken == boot {
+				a.lastForceRefresh = prevForceRefresh
+			}
+			a.mu.Unlock()
+		}
+	}
+
 	hp := config.FormatHostPort(config.DialHost(a.hubHost), a.hubPort)
 	urlStr := fmt.Sprintf("http://%s/auth", hp)
 	payload, _ := json.Marshal(map[string]string{"bootstrapToken": boot})
-	req, err := http.NewRequest(http.MethodPost, urlStr, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, urlStr, bytes.NewReader(payload))
 	if err != nil {
+		rollbackForceCooldown()
 		return ""
 	}
 	req.Host = fmt.Sprintf("localhost:%d", a.hubPort)
 	req.Header.Set("Origin", fmt.Sprintf("http://localhost:%d", a.hubPort))
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := a.localClient.Do(req)
+	resp, err := cli.Do(req)
 	if err != nil {
+		// If the caller canceled locally before /auth responded, roll back cooldown so healthy callers are not starved.
+		rollbackForceCooldown()
 		return ""
 	}
 	defer resp.Body.Close()
@@ -181,6 +243,7 @@ func (a *AuthStore) EnsureSessionTokenEx(forceRefresh, respectCooldown bool) str
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 65536))
 	if err != nil {
+		rollbackForceCooldown()
 		return ""
 	}
 	var parsed struct {

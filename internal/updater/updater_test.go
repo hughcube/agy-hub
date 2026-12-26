@@ -423,3 +423,117 @@ func TestUpgradeRateLimitDiagnosticAndWebRedirectGuards(t *testing.T) {
 		t.Fatal("expected cross-repo redirect spoof to be rejected")
 	}
 }
+
+func TestUpgradeAtomFallbackTransient429RetryAnd404NoAPIFallback(t *testing.T) {
+	// 1. Web /releases/latest returns 429 once then succeeds on retry with 0 API hits.
+	var apiHits atomic.Int32
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiHits.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer apiSrv.Close()
+
+	var latestAttempts atomic.Int32
+	var retryWeb *httptest.Server
+	retryWeb = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/test/retry-repo/releases/latest" {
+			if latestAttempts.Add(1) == 1 {
+				w.Header().Set("Retry-After", "0")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			w.Header().Set("Location", retryWeb.URL+"/test/retry-repo/releases/tag/v1.4.0")
+			w.WriteHeader(http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer retryWeb.Close()
+
+	res, err := Run(context.Background(), Options{
+		CurrentVersion: "v1.2.0",
+		Repo:           "test/retry-repo",
+		APIBase:        apiSrv.URL,
+		WebBase:        retryWeb.URL,
+		CheckOnly:      true,
+		Env:            map[string]string{},
+	})
+	if err != nil || res.LatestVersion != "v1.4.0" || apiHits.Load() != 0 || latestAttempts.Load() < 2 {
+		t.Fatalf("expected 429 retry to resolve v1.4.0 with 0 API hits, got res=%+v err=%v apiHits=%d attempts=%d", res, err, apiHits.Load(), latestAttempts.Load())
+	}
+
+	// 2. Web /releases/latest persistently fails (502), falls back to releases.atom with 0 API hits.
+	var atomWeb *httptest.Server
+	atomWeb = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/test/atom-repo/releases/latest":
+			w.WriteHeader(http.StatusBadGateway)
+		case "/test/atom-repo/releases.atom":
+			w.Header().Set("Content-Type", "application/atom+xml")
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v1.5.0</id>
+    <link rel="alternate" type="text/html" href="` + atomWeb.URL + `/test/atom-repo/releases/tag/v1.5.0"/>
+    <title>v1.5.0</title>
+  </entry>
+</feed>`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer atomWeb.Close()
+
+	resAtom, err := Run(context.Background(), Options{
+		CurrentVersion: "v1.2.0",
+		Repo:           "test/atom-repo",
+		APIBase:        apiSrv.URL,
+		WebBase:        atomWeb.URL,
+		CheckOnly:      true,
+		Env:            map[string]string{},
+	})
+	if err != nil || resAtom.LatestVersion != "v1.5.0" || apiHits.Load() != 0 {
+		t.Fatalf("expected releases.atom fallback to resolve v1.5.0 with 0 API hits, got res=%+v err=%v apiHits=%d", resAtom, err, apiHits.Load())
+	}
+
+	// 3. Web 404 on nonexistent repo with no token stops cleanly without calling rate-limited API.
+	notFoundWeb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer notFoundWeb.Close()
+
+	_, err = Run(context.Background(), Options{
+		CurrentVersion: "v1.2.0",
+		Repo:           "test/does-not-exist",
+		APIBase:        apiSrv.URL,
+		WebBase:        notFoundWeb.URL,
+		CheckOnly:      true,
+		Env:            map[string]string{},
+	})
+	if err == nil || !strings.Contains(err.Error(), "not found") || apiHits.Load() != 0 {
+		t.Fatalf("expected clean 404 without API fallback, got err=%v apiHits=%d", err, apiHits.Load())
+	}
+
+	// 4. Pinned older version check message accurately reports downgrade rather than "already up to date".
+	tagWeb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/test/pin-repo/releases/tag/v1.2.0" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer tagWeb.Close()
+
+	resDown, err := Run(context.Background(), Options{
+		CurrentVersion: "v1.2.1",
+		TargetVersion:  "v1.2.0",
+		Repo:           "test/pin-repo",
+		APIBase:        apiSrv.URL,
+		WebBase:        tagWeb.URL,
+		CheckOnly:      true,
+		Env:            map[string]string{},
+	})
+	if err != nil || !strings.Contains(resDown.Message, "older than current") || apiHits.Load() != 0 {
+		t.Fatalf("expected downgrade check message with 0 API hits, got res=%+v err=%v apiHits=%d", resDown, err, apiHits.Load())
+	}
+}

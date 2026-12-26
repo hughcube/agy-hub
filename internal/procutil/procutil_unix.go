@@ -5,7 +5,6 @@ package procutil
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -46,11 +45,10 @@ func IsPIDAlive(pid int) bool {
 	} else if runtime.GOOS == "darwin" {
 		out, err := runPS("-o", "stat=", "-p", strconv.Itoa(pid))
 		if err != nil {
-			if errors.Is(err, exec.ErrNotFound) {
-				kerr := unix.Kill(pid, 0)
-				return kerr == nil || kerr == unix.EPERM
-			}
-			return false
+			// Fall back to kill(pid, 0) on any ps error (e.g., timeout under load or missing ps)
+			// so a transient ps failure never misreports a live process as exited.
+			kerr := unix.Kill(pid, 0)
+			return kerr == nil || kerr == unix.EPERM
 		}
 		st := strings.TrimSpace(out)
 		if st == "" || strings.HasPrefix(st, "Z") {
