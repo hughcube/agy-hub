@@ -20,8 +20,16 @@ func runPS(args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "ps", args...)
-	// Force UTF-8 locale so Darwin BSD ps does not escape non-ASCII UTF-8 bytes via strvis.
-	cmd.Env = append(os.Environ(), "LC_ALL=en_US.UTF-8", "LC_CTYPE=UTF-8")
+	// Strip inherited LC_ALL/LC_CTYPE before setting UTF-8 so libc getenv() does not match an earlier non-UTF-8 entry.
+	baseEnv := os.Environ()
+	filtered := make([]string, 0, len(baseEnv)+2)
+	for _, kv := range baseEnv {
+		if strings.HasPrefix(kv, "LC_ALL=") || strings.HasPrefix(kv, "LC_CTYPE=") {
+			continue
+		}
+		filtered = append(filtered, kv)
+	}
+	cmd.Env = append(filtered, "LC_ALL=en_US.UTF-8", "LC_CTYPE=UTF-8")
 	out, err := cmd.Output()
 	if err != nil {
 		return "", err

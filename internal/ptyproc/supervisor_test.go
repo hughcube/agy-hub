@@ -547,3 +547,20 @@ func TestStripANSIPreservesCursorRightAndBannerRegexMatchesSpace(t *testing.T) {
 		t.Fatalf("expected banner regex to match with space after colon, line=%q match=%v", line, bm)
 	}
 }
+
+func TestCompactPTYLogLineAndNoisyFilter(t *testing.T) {
+	padded := "Server version:  2.43.0" + strings.Repeat(" ", 120) + "CLI version:  1.6.4"
+	got := compactPTYLogLine(padded)
+	if got != "Server version: 2.43.0 CLI version: 1.6.4" {
+		t.Fatalf("unexpected compacted line: %q", got)
+	}
+	if !isNoisyPTYProgressLine("Reading web response") {
+		t.Fatal("expected Reading web response to be classified as noisy")
+	}
+	if !isNoisyPTYProgressLine("Reading web response Reading response stream... (Number of bytes read: 3321)") {
+		t.Fatal("expected Reading response stream line to be classified as noisy")
+	}
+	if isNoisyPTYProgressLine("Open in your browser: http://localhost:4400/#t=abc Reading response stream... (Number of bytes read: 0)") {
+		t.Fatal("banner line must never be classified as noisy")
+	}
+}

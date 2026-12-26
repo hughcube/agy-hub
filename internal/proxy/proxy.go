@@ -1004,9 +1004,7 @@ func (s *Server) handleProjects(w http.ResponseWriter, r *http.Request) {
 		writePlain(w, http.StatusMethodNotAllowed, "Method Not Allowed")
 		return
 	}
-	if s.auth.GetSession() == "" {
-		s.auth.EnsureSessionTokenCtx(r.Context(), false, true)
-	}
+	// Verify CSRF before any upstream work so unauthenticated callers cannot trigger /auth exchanges.
 	if !s.auth.VerifyCSRF(r.Header.Get("X-Codeium-Csrf-Token")) {
 		writePlain(w, http.StatusForbidden, "Forbidden")
 		return
@@ -1804,7 +1802,7 @@ func (s *Server) patchAndLogMainJS(reqPath, cacheKey string, raw []byte) []byte 
 }
 
 func (s *Server) proxyToHub(w http.ResponseWriter, r *http.Request, reqHost, reqPort string) {
-	// Fast gate: if Hub is soft restarting, return 503 immediately.
+	// Fast gate: if Hub is soft restarting, return 503 immediately (loopback port may still be closing).
 	if s.hooks.ReadinessProvider != nil {
 		if st, _ := s.hooks.ReadinessProvider(); st == "soft_restarting" {
 			s.writeWaitingPage(w, r, reqHost, reqPort)
@@ -1814,10 +1812,11 @@ func (s *Server) proxyToHub(w http.ResponseWriter, r *http.Request, reqHost, req
 
 	acceptGzip := ClientAcceptsGzip(r.Header.Get("Accept-Encoding"))
 
-	// 1. Check patched /main.js and /prism_bundle.js cache
-	isPatchedJS := (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
-		(r.URL.Path == "/main.js" || r.URL.Path == "/prism_bundle.js") &&
-		strings.TrimSpace(r.URL.Query().Get("v")) != ""
+	// 1. Check patched /main.js and /prism_bundle.js cache.
+	// Decouple JS patching (always enforced for these paths) from immutable caching (requires non-empty ?v=).
+	isJSBundlePath := (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+		(r.URL.Path == "/main.js" || r.URL.Path == "/prism_bundle.js")
+	isPatchedJS := isJSBundlePath && strings.TrimSpace(r.URL.Query().Get("v")) != ""
 	var jsCacheKey, jsMemKey, hubVer string
 	if isPatchedJS {
 		vVal := r.URL.Query().Get("v")
@@ -2013,9 +2012,11 @@ func (s *Server) proxyToHub(w http.ResponseWriter, r *http.Request, reqHost, req
 	copyUpstreamRequestHeaders(upReq.Header, r.Header, stripCE, false)
 	upReq.Header.Set("Origin", fmt.Sprintf("http://localhost:%d", s.cfg.HubPort))
 	upReq.Header.Set("Accept-Language", "en-US,en;q=0.9")
-	if isPatchedJS || isCacheableStatic || r.URL.Path == "/exa.language_server_pb.LanguageServerService/GetUserStatus" {
+	// Only request gzip unconditionally when this handler will decode and re-encode the body (Branch A/D).
+	// For HEAD or Branch E passthrough, match the downstream client's Accept-Encoding so non-gzip clients never receive raw gzip.
+	if (isJSBundlePath && r.Method == http.MethodGet) || r.URL.Path == "/exa.language_server_pb.LanguageServerService/GetUserStatus" {
 		upReq.Header.Set("Accept-Encoding", "gzip")
-	} else if r.Method == http.MethodGet {
+	} else if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		if acceptGzip {
 			upReq.Header.Set("Accept-Encoding", "gzip")
 		} else {
@@ -2043,14 +2044,19 @@ func (s *Server) proxyToHub(w http.ResponseWriter, r *http.Request, reqHost, req
 		return readDecodedLimit(upResp.Body, upCE, limit)
 	}
 
-	// Branch A: Patched /main.js & /prism_bundle.js fallback when singleflight bypassed cache (serve without polluting cache with non-canonical query).
-	if isPatchedJS && r.Method == http.MethodGet && upResp.StatusCode == http.StatusOK && canDecodeUpCE && (pm == "text/javascript" || pm == "application/javascript" || pm == "application/x-javascript") {
+	// Branch A: Patched /main.js & /prism_bundle.js fallback (including unversioned requests or singleflight cache bypass).
+	// Always patch and serve with no-store so unpatched Google URLs never reach the browser or edge cache.
+	if isJSBundlePath && r.Method == http.MethodGet && upResp.StatusCode == http.StatusOK && canDecodeUpCE && (pm == "text/javascript" || pm == "application/javascript" || pm == "application/x-javascript") {
 		raw, err := readDecodedUpstream(MaxRewriteBodyBytes)
 		if err != nil {
 			writePlain(w, http.StatusBadGateway, "Upstream JS Decode Failed")
 			return
 		}
-		patched := s.patchAndLogMainJS(r.URL.Path, jsCacheKey, raw)
+		patchKey := jsCacheKey
+		if patchKey == "" {
+			patchKey = r.URL.Path
+		}
+		patched := s.patchAndLogMainJS(r.URL.Path, patchKey, raw)
 		gz := assets.GzipBest(patched)
 		s.serveStaticBytes(w, r, ct, "no-store", patched, gz, false)
 		return
@@ -2162,8 +2168,8 @@ func (s *Server) proxyToHub(w http.ResponseWriter, r *http.Request, reqHost, req
 	if normCT != "" {
 		w.Header().Set("Content-Type", normCT)
 	}
-	if isPatchedJS {
-		// Patched JS fell through unpatched; never allow immutable caching.
+	if isJSBundlePath {
+		// Patched JS fell through (e.g. HEAD or non-200); never allow immutable caching.
 		w.Header().Set("Cache-Control", "no-store")
 	} else if !isHTML && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
 		liveHubVer := ""
@@ -2192,7 +2198,7 @@ func (s *Server) proxyToHub(w http.ResponseWriter, r *http.Request, reqHost, req
 		upResp.Header.Get("Content-Range") == "" &&
 		(upCE == "" || upCE == "identity") &&
 		IsCompressibleContentType(ct)
-	if isEligibleCompressible && r.Method != http.MethodHead {
+	if isEligibleCompressible {
 		appendVaryHeader(w.Header(), "Accept-Encoding")
 	}
 	canGzip := acceptGzip && r.Method != http.MethodHead && isEligibleCompressible
@@ -2207,7 +2213,7 @@ func (s *Server) proxyToHub(w http.ResponseWriter, r *http.Request, reqHost, req
 		}
 		bodyOut, compressed := MaybeGzipResponseBody(raw, ct, true)
 		if compressed {
-			w.Header().Del("ETag")
+			weakenETagForGzip(w.Header())
 			w.Header().Del("Accept-Ranges")
 			w.Header().Set("Content-Encoding", "gzip")
 			appendVaryHeader(w.Header(), "Accept-Encoding")
@@ -2229,7 +2235,7 @@ func (s *Server) proxyToHub(w http.ResponseWriter, r *http.Request, reqHost, req
 		if complete {
 			bodyOut, compressed := MaybeGzipResponseBody(probed, ct, true)
 			if compressed {
-				w.Header().Del("ETag")
+				weakenETagForGzip(w.Header())
 				w.Header().Del("Accept-Ranges")
 				w.Header().Set("Content-Encoding", "gzip")
 				appendVaryHeader(w.Header(), "Accept-Encoding")
@@ -2431,4 +2437,22 @@ func rewriteUpstreamLocation(loc string, hubPort int) string {
 		}
 	}
 	return s
+}
+
+// weakenETagForGzip converts a valid strong ETag ("tag") to a weak ETag (W/"tag") when downstream gzip
+// transforms the byte representation, preserving RFC 9110 weak comparison for edge 304 revalidation.
+func weakenETagForGzip(h http.Header) {
+	et := strings.TrimSpace(h.Get("ETag"))
+	if et == "" {
+		return
+	}
+	tag := et
+	if strings.HasPrefix(et, "W/") || strings.HasPrefix(et, "w/") {
+		tag = et[2:]
+	}
+	if len(tag) >= 2 && strings.HasPrefix(tag, `"`) && strings.HasSuffix(tag, `"`) {
+		h.Set("ETag", "W/"+tag)
+		return
+	}
+	h.Del("ETag")
 }

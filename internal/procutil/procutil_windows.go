@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ const (
 	processQueryLimitedInformation = 0x1000
 	processSynchronize             = 0x00100000
 	stillActive                    = 259
+	processCommandLineInformation  = 60
 )
 
 var (
@@ -78,9 +80,22 @@ func GetProcessIdentity(pid int) *ProcessIdentity {
 	if pid <= 0 {
 		return nil
 	}
-	h, err := windows.OpenProcess(processQueryLimitedInformation, false, uint32(pid))
-	if err != nil {
-		return nil
+	// Open once with SYNCHRONIZE when permitted so liveness and identity come from the same kernel handle.
+	h, err := windows.OpenProcess(processQueryLimitedInformation|processSynchronize, false, uint32(pid))
+	if err == nil {
+		ev, _ := windows.WaitForSingleObject(h, 0)
+		if ev != uint32(windows.WAIT_TIMEOUT) {
+			_ = windows.CloseHandle(h)
+			return nil
+		}
+	} else {
+		if !IsPIDAlive(pid) {
+			return nil
+		}
+		h, err = windows.OpenProcess(processQueryLimitedInformation, false, uint32(pid))
+		if err != nil {
+			return nil
+		}
 	}
 	defer windows.CloseHandle(h)
 
@@ -100,7 +115,7 @@ func GetProcessIdentity(pid int) *ProcessIdentity {
 		exePath = windows.UTF16ToString(buf[:sz])
 	}
 	exeName := normalizeExeName(exePath)
-	cmdline := queryWindowsCmdline(pid, ctime)
+	cmdline := queryWindowsCmdlineWithHandle(h, pid, ctime)
 
 	return &ProcessIdentity{
 		PID:        pid,
@@ -111,7 +126,58 @@ func GetProcessIdentity(pid int) *ProcessIdentity {
 	}
 }
 
+// queryWindowsCmdlineNative reads ProcessCommandLineInformation directly via ntdll in microseconds
+// without spawning powershell.exe. Requires only PROCESS_QUERY_LIMITED_INFORMATION on Win8.1+.
+func queryWindowsCmdlineNative(h windows.Handle) (string, bool) {
+	// Use 8-byte aligned []uint64 backing storage so casting to *windows.NTUnicodeString satisfies checkptr & Win64 alignment.
+	buf := make([]uint64, 4096/8)
+	bufBytes := uint32(len(buf) * 8)
+	var retLen uint32
+	err := windows.NtQueryInformationProcess(h, processCommandLineInformation, unsafe.Pointer(&buf[0]), bufBytes, &retLen)
+	if err != nil && retLen > bufBytes && retLen <= 128*1024 {
+		buf = make([]uint64, (retLen+7)/8)
+		bufBytes = uint32(len(buf) * 8)
+		err = windows.NtQueryInformationProcess(h, processCommandLineInformation, unsafe.Pointer(&buf[0]), bufBytes, &retLen)
+	}
+	if err != nil || int(unsafe.Sizeof(windows.NTUnicodeString{})) > int(bufBytes) {
+		return "", false
+	}
+	basePtr := uintptr(unsafe.Pointer(&buf[0]))
+	endPtr := basePtr + uintptr(bufBytes)
+	us := (*windows.NTUnicodeString)(unsafe.Pointer(&buf[0]))
+	if us.Length == 0 || us.Buffer == nil {
+		runtime.KeepAlive(buf)
+		return "", true
+	}
+	if us.Length%2 != 0 {
+		runtime.KeepAlive(buf)
+		return "", false
+	}
+	strPtr := uintptr(unsafe.Pointer(us.Buffer))
+	strBytes := uintptr(us.Length)
+	if strPtr < basePtr || strPtr >= endPtr || strPtr%2 != 0 || strBytes > endPtr-strPtr {
+		runtime.KeepAlive(buf)
+		return "", false
+	}
+	charCount := int(us.Length / 2)
+	u16 := unsafe.Slice(us.Buffer, charCount)
+	res := strings.TrimSpace(windows.UTF16ToString(u16))
+	runtime.KeepAlive(buf)
+	return res, true
+}
+
 func queryWindowsCmdline(pid int, ctime string) string {
+	var h windows.Handle
+	if pid > 0 {
+		if opened, err := windows.OpenProcess(processQueryLimitedInformation, false, uint32(pid)); err == nil {
+			h = opened
+			defer windows.CloseHandle(h)
+		}
+	}
+	return queryWindowsCmdlineWithHandle(h, pid, ctime)
+}
+
+func queryWindowsCmdlineWithHandle(h windows.Handle, pid int, ctime string) string {
 	cacheKey := ""
 	if ctime != "" {
 		cacheKey = fmt.Sprintf("%d|%s", pid, ctime)
@@ -121,6 +187,20 @@ func queryWindowsCmdline(pid int, ctime string) string {
 			return v
 		}
 		cmdlineCacheMu.Unlock()
+	}
+
+	if h != 0 {
+		if res, ok := queryWindowsCmdlineNative(h); ok {
+			if cacheKey != "" {
+				cmdlineCacheMu.Lock()
+				if len(cmdlineCache) >= 256 {
+					cmdlineCache = map[string]string{}
+				}
+				cmdlineCache[cacheKey] = res
+				cmdlineCacheMu.Unlock()
+			}
+			return res
+		}
 	}
 
 	psExe := ""
@@ -157,9 +237,9 @@ func queryWindowsCmdline(pid int, ctime string) string {
 		return ""
 	}
 	res := strings.TrimSpace(string(out))
-	if res != "" && cacheKey != "" {
+	if cacheKey != "" {
 		cmdlineCacheMu.Lock()
-		if len(cmdlineCache) >= 128 {
+		if len(cmdlineCache) >= 256 {
 			cmdlineCache = map[string]string{}
 		}
 		cmdlineCache[cacheKey] = res

@@ -53,6 +53,36 @@ func StripANSI(s string) string {
 	return ansiCSIRe.ReplaceAllString(s, "")
 }
 
+// compactPTYLogLine collapses runs of ConPTY screen-padding spaces into a single space for clean logs.
+func compactPTYLogLine(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	inSpace := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == ' ' || c == '\t' {
+			if !inSpace {
+				b.WriteByte(' ')
+				inSpace = true
+			}
+			continue
+		}
+		inSpace = false
+		b.WriteByte(c)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// isNoisyPTYProgressLine identifies repetitive high-frequency ConPTY stream redraw lines
+// that should be demoted to DEBUG to preserve log rotation quota.
+func isNoisyPTYProgressLine(s string) bool {
+	if s == "Reading web response" {
+		return true
+	}
+	return strings.Contains(s, "Reading response stream... (Number of bytes read:") &&
+		!strings.Contains(s, "Open in your browser:")
+}
+
 // ResolveAgyExecutable finds the native `agy` binary across Windows/macOS/Linux.
 func ResolveAgyExecutable(configuredBin, baseDir string) (string, error) {
 	if strings.TrimSpace(configuredBin) != "" {
@@ -376,19 +406,32 @@ func (s *Supervisor) exchangeAsync(expectedBootstrap string, runCtx context.Cont
 	go func() {
 		delays := []time.Duration{
 			100 * time.Millisecond, 300 * time.Millisecond, 800 * time.Millisecond,
-			1500 * time.Millisecond, 3 * time.Second, 5 * time.Second, 5 * time.Second, 5 * time.Second,
+			1500 * time.Millisecond, 2 * time.Second, 3 * time.Second,
 		}
-		for _, d := range delays {
+		type ctxExchanger interface {
+			EnsureSessionTokenCtx(ctx context.Context, forceRefresh, respectCooldown bool) string
+		}
+		for attempt := 0; ; attempt++ {
 			if runCtx.Err() != nil {
 				return
 			}
 			if expectedBootstrap != "" && !s.auth.MatchesBootstrap(expectedBootstrap) {
 				return
 			}
-			if sess := s.auth.EnsureSessionToken(false); sess != "" {
+			var sess string
+			if ce, ok := s.auth.(ctxExchanger); ok {
+				sess = ce.EnsureSessionTokenCtx(runCtx, false, true)
+			} else {
+				sess = s.auth.EnsureSessionToken(false)
+			}
+			if sess != "" {
 				slog.Info("exchanged hub bootstrapToken -> sessionToken (kept in memory only)")
 				s.markSessionReady(runCtx)
 				return
+			}
+			d := delays[len(delays)-1]
+			if attempt < len(delays) {
+				d = delays[attempt]
 			}
 			t := time.NewTimer(d)
 			select {
@@ -482,7 +525,12 @@ func (s *Supervisor) runOnce(ctx context.Context, exe string, env []string) (int
 				}
 			}
 		}
-		slog.Info("[agy:pty] " + config.RedactSecrets(line))
+		logLine := compactPTYLogLine(config.RedactSecrets(line))
+		if isNoisyPTYProgressLine(logLine) {
+			slog.Debug("[agy:pty] " + logLine)
+		} else {
+			slog.Info("[agy:pty] " + logLine)
+		}
 	}
 
 	s.setState("starting")

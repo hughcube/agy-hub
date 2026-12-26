@@ -210,7 +210,7 @@ func (a *AuthStore) EnsureSessionTokenCtx(ctx context.Context, forceRefresh, res
 	a.mu.Unlock()
 
 	rollbackForceCooldown := func() {
-		if forceRefresh && ctx.Err() != nil {
+		if forceRefresh {
 			a.mu.Lock()
 			if a.bootstrapToken == boot {
 				a.lastForceRefresh = prevForceRefresh
@@ -233,12 +233,13 @@ func (a *AuthStore) EnsureSessionTokenCtx(ctx context.Context, forceRefresh, res
 
 	resp, err := cli.Do(req)
 	if err != nil {
-		// If the caller canceled locally before /auth responded, roll back cooldown so healthy callers are not starved.
+		// Roll back cooldown on transport/timeout/cancel failures so subsequent retries are not stuck on stale tokens.
 		rollbackForceCooldown()
 		return ""
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		rollbackForceCooldown()
 		return ""
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 65536))
@@ -250,6 +251,7 @@ func (a *AuthStore) EnsureSessionTokenCtx(ctx context.Context, forceRefresh, res
 		SessionToken string `json:"sessionToken"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil || parsed.SessionToken == "" {
+		rollbackForceCooldown()
 		return ""
 	}
 

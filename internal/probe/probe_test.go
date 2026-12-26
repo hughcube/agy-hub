@@ -706,3 +706,19 @@ func TestNoProxyWildcardDotAndMaxWaitDeadline(t *testing.T) {
 		t.Fatalf("expected fast-fail sleep to be bounded by max_wait_secs, ok=%v elapsed=%v", ok2, elapsed2)
 	}
 }
+
+func TestResolveEffectiveProxyEmptyAllProxyAndSocks5DefaultPort(t *testing.T) {
+	got := ResolveEffectiveProxy("https://example.com/", map[string]string{
+		"all_proxy":   "",
+		"socks_proxy": "socks5://127.0.0.1:1080",
+	})
+	if got != "" {
+		t.Fatalf("explicit empty all_proxy must short-circuit to direct, got %q", got)
+	}
+	cli, eff, err := BuildExternalHTTPClient("https://example.com/", map[string]string{
+		"all_proxy": "socks5://127.0.0.1",
+	}, 2*time.Second, false)
+	if err != nil || cli == nil || eff != "socks5://127.0.0.1" {
+		t.Fatalf("expected socks5 URL without explicit port to default to 1080, eff=%q err=%v", eff, err)
+	}
+}

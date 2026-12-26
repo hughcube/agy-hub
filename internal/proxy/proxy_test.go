@@ -2543,3 +2543,107 @@ func TestStaticCacheKeyIncludesHubVersionAndStripsSetCookie(t *testing.T) {
 		t.Fatalf("expected Set-Cookie stripped on passthrough, code=%d set-cookie=%q", r4.Code, r4.Header().Get("Set-Cookie"))
 	}
 }
+
+func TestUnversionedMainJSAlwaysPatchedAndNoStore(t *testing.T) {
+	srv, _, _ := newTestProxyServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/main.js" || r.URL.Path == "/prism_bundle.js" {
+			w.Header().Set("Content-Type", "application/javascript")
+			_, _ = w.Write([]byte(`const x={REPORTING_ENABLED:!0,u:"https://csp.withgoogle.com/csp/lcreport/foo"};`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	})
+	for _, p := range []string{"/main.js", "/prism_bundle.js", "/main.js?v="} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4401"+p, nil)
+		req.Host = "127.0.0.1:4401"
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: expected 200, got %d", p, rec.Code)
+		}
+		if strings.Contains(rec.Body.String(), "REPORTING_ENABLED:!0") || strings.Contains(rec.Body.String(), "csp.withgoogle.com") {
+			t.Fatalf("%s: unversioned JS bypassed PatchMainJS: %s", p, rec.Body.String())
+		}
+		if rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("%s: expected Cache-Control=no-store, got %q", p, rec.Header().Get("Cache-Control"))
+		}
+	}
+}
+
+func TestBranchEGzipWeakensETagForRevalidation(t *testing.T) {
+	payload := strings.Repeat("svg-revalidation-content-", 80)
+	srv, _, _ := newTestProxyServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/svg+xml")
+		w.Header().Set("ETag", `"tier3-etag-1"`)
+		_, _ = w.Write([]byte(payload))
+	})
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4401/symbols-icons/test.svg", nil)
+	req.Host = "127.0.0.1:4401"
+	req.Header.Set("Accept-Encoding", "gzip")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	if rec.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected gzip response, got %q", rec.Header().Get("Content-Encoding"))
+	}
+	if got := rec.Header().Get("ETag"); got != `W/"tier3-etag-1"` {
+		t.Fatalf("expected weak ETag W/\"tier3-etag-1\" to preserve edge 304 revalidation, got %q", got)
+	}
+}
+
+func TestHandleProjectsVerifiesCSRFBeforeAuthExchange(t *testing.T) {
+	var authCalls atomic.Int32
+	srv, _, auth := newTestProxyServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/auth" {
+			authCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]string{"sessionToken": "secret-sess"})
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	auth.SetBootstrap("boot-only")
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4401/__agy_projects", nil)
+	req.Host = "127.0.0.1:4401"
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 without CSRF, got %d", rec.Code)
+	}
+	if authCalls.Load() != 0 {
+		t.Fatalf("unauthenticated /__agy_projects must not trigger POST /auth, got %d calls", authCalls.Load())
+	}
+}
+
+func TestAuthStoreRollbackCooldownOnUpstream500(t *testing.T) {
+	var calls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		if n == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]string{"sessionToken": "tok-1"})
+			return
+		}
+		if n == 2 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"sessionToken": "tok-2"})
+	}))
+	defer up.Close()
+	u, _ := url.Parse(up.URL)
+	port, _ := strconv.Atoi(u.Port())
+
+	auth := NewAuthStore("127.0.0.1", port)
+	auth.SetBootstrap("boot-1")
+	if got := auth.EnsureSessionToken(false); got != "tok-1" {
+		t.Fatalf("expected initial tok-1, got %q", got)
+	}
+	// Force refresh hits 500 -> must roll back cooldown so an immediate retry succeeds.
+	if got := auth.EnsureSessionTokenCtx(context.Background(), true, true); got != "" {
+		t.Fatalf("expected empty token on 500, got %q", got)
+	}
+	if got := auth.EnsureSessionTokenCtx(context.Background(), true, true); got != "tok-2" {
+		t.Fatalf("expected cooldown rollback to allow immediate retry and return tok-2, got %q", got)
+	}
+}

@@ -209,7 +209,11 @@ func ResolveEffectiveProxy(targetURL string, env map[string]string) string {
 			}
 			return normalizeProxyScheme(trimmed, "http")
 		}
-		if ap := strings.TrimSpace(lowered["all_proxy"]); ap != "" {
+		if val, present := lowered["all_proxy"]; present {
+			ap := strings.TrimSpace(val)
+			if ap == "" {
+				return ""
+			}
 			return normalizeProxyScheme(ap, "http")
 		}
 		for _, sk := range []string{"socks_proxy", "socks5h_proxy", "socks5_proxy", "socks4a_proxy", "socks4_proxy"} {
@@ -274,6 +278,9 @@ func BuildExternalHTTPClient(targetURL string, env map[string]string, timeout ti
 				puCopy := *pu
 				if schemeLow == "socks" || schemeLow == "socks5h" {
 					puCopy.Scheme = "socks5"
+				}
+				if puCopy.Port() == "" && puCopy.Hostname() != "" {
+					puCopy.Host = net.JoinHostPort(puCopy.Hostname(), "1080")
 				}
 				d, err := xproxy.FromURL(&puCopy, dialer)
 				if err != nil {

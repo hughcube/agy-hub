@@ -84,9 +84,10 @@ func SetupLogger(cfg *config.Config, paths *config.ResolvedPaths, foreground boo
 			MaxBackups: cfg.Logging.MaxBackups,
 			Compress:   false,
 		}
-		out = &redactingWriter{dst: lj}
 		if foreground {
-			out = io.MultiWriter(out, &redactingWriter{dst: os.Stderr})
+			out = &redactingWriter{dst: io.MultiWriter(lj, os.Stderr)}
+		} else {
+			out = &redactingWriter{dst: lj}
 		}
 	}
 
@@ -606,6 +607,14 @@ func waitHubReadyWithCTime(cfg *config.Config, paths *config.ResolvedPaths, daem
 					}
 					emit("probe_passed", data)
 					probeDoneEmitted = true
+				} else if (st.Probe.State == "timeout" && cfg.NetworkProbe.OnTimeout == "abort") || st.AgyState == "probe_timeout" {
+					return &StartResult{
+						OK:        false,
+						DaemonPID: daemonPID,
+						State:     st,
+						Error:     "network stability probe timed out (on_timeout=abort)",
+						Elapsed:   time.Since(t0).Seconds(),
+					}
 				} else if st.Probe.Attempts > lastProbeAttempts {
 					lastProbeAttempts = st.Probe.Attempts
 					emit("probe_progress", map[string]any{

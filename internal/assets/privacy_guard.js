@@ -390,8 +390,9 @@
     return Promise.resolve(fallbackCopyText(txt));
   }
 
-  function showDraftRotatedBanner() {
-    showBanner('连接已重置，无法直接发送 — 可复制草稿后刷新', 'warn', {
+  function showDraftRotatedBanner(customMsg) {
+    var msg = customMsg || '连接已重置，无法直接发送 — 可复制草稿后刷新';
+    showBanner(msg, 'warn', {
       kind: 'draft_rotated',
       btnText: '复制草稿并刷新',
       onAction: function () {
@@ -1711,7 +1712,7 @@
           if (panelEl) panelEl.style.display = 'none';
           hideSyncModal();
           if (hasDraft()) {
-            showDraftRotatedBanner();
+            showDraftRotatedBanner('已成功接管 CLI 会话，刷新即可查看最新内容（可先复制草稿）');
             return;
           }
           showBanner('已成功接管 CLI 会话，正在刷新视图…', 'ok', {
@@ -2042,7 +2043,7 @@
           if (d.action === 'synced') {
             if (panelEl) panelEl.style.display = 'none';
             if (hasDraft()) {
-              showDraftRotatedBanner();
+              showDraftRotatedBanner('已同步最新 CLI 会话，刷新即可查看（可先复制草稿）');
               return;
             }
             showBanner('已无感同步新 CLI 会话（无需重启 Hub），正在刷新视图…', 'ok', {
@@ -2233,10 +2234,10 @@
                 if (fabEl) fabEl.classList.remove('spin');
                 updateSyncIndicators();
                 stopPlannedRestartPoll();
-                stopRecoveryPoll(false, wasPlanned);
                 if (allowBypass) {
                   reloadDismissedForHash = '';
                 } else if (reloadDismissedForHash && reloadDismissedForHash === (nextHash || '__any__')) {
+                  stopRecoveryPoll(false, false);
                   var dismissedMsg =
                     'Status: Session rotated (dismissed by user)' +
                     dispLine() +
@@ -2253,6 +2254,9 @@
                       : 'Server restarted — session refreshed',
                   { bypassThrottle: allowBypass }
                 );
+                // Only silently drop queued waiters when the page is actually reloading;
+                // otherwise settle them with 503 so pending fetch() promises never hang forever.
+                stopRecoveryPoll(false, wasPlanned && willReload);
                 return willReload
                   ? 'Status: Session rotated — reloading…'
                   : 'Status: Session rotated — tap Reload';

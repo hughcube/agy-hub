@@ -753,3 +753,47 @@ func TestKnownHostsAlgorithmsNon22ExcludesBareHost(t *testing.T) {
 		t.Fatalf("port 2222 must not inherit bare port-22 host algorithm, got %v", algos)
 	}
 }
+
+func TestKnownHostsAlgorithmsMixedCaseHashedAndSkipsCertAuthority(t *testing.T) {
+	tmp := t.TempDir()
+	khPath := filepath.Join(tmp, "known_hosts")
+
+	_, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edPub, err := ssh.NewPublicKey(edPriv.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecdsaPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecdsaPub, err := ssh.NewPublicKey(&ecdsaPriv.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	salt := []byte("0123456789abcdef0123")
+	mac := hmac.New(sha1.New, salt)
+	_, _ = mac.Write([]byte("[tunnel.example.com]:2222"))
+	hashedHost := fmt.Sprintf("|1|%s|%s", base64.StdEncoding.EncodeToString(salt), base64.StdEncoding.EncodeToString(mac.Sum(nil)))
+
+	content := fmt.Sprintf("@cert-authority [tunnel.example.com]:2222 %s%s %s",
+		string(ssh.MarshalAuthorizedKey(ecdsaPub)),
+		hashedHost,
+		string(ssh.MarshalAuthorizedKey(edPub)),
+	)
+	if err := os.WriteFile(khPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	algos := knownHostsAlgorithms(khPath, "Tunnel.Example.COM", 2222)
+	if !slices.Contains(algos, ssh.KeyAlgoED25519) {
+		t.Fatalf("expected mixed-case host to match lowercase hashed entry, got %v", algos)
+	}
+	if slices.Contains(algos, ssh.KeyAlgoECDSA256) {
+		t.Fatalf("@cert-authority entry must not be included in host key algorithms, got %v", algos)
+	}
+}

@@ -155,12 +155,12 @@ func knownHostsAlgorithms(knownHostsPath, dialHost string, port int) []string {
 	if err != nil || len(data) == 0 {
 		return nil
 	}
-	cleanHost := strings.Trim(strings.TrimSpace(dialHost), "[]")
+	cleanHost := strings.ToLower(strings.Trim(strings.TrimSpace(dialHost), "[]"))
 	if cleanHost == "" {
 		return nil
 	}
 	bracketed := fmt.Sprintf("[%s]:%d", cleanHost, port)
-	normalized := knownhosts.Normalize(net.JoinHostPort(cleanHost, strconv.Itoa(port)))
+	normalized := strings.ToLower(knownhosts.Normalize(net.JoinHostPort(cleanHost, strconv.Itoa(port))))
 	candidates := []string{bracketed, normalized}
 	if port == 22 {
 		candidates = append(candidates, cleanHost)
@@ -189,7 +189,7 @@ func knownHostsAlgorithms(knownHostsPath, dialHost string, port int) []string {
 			break
 		}
 		rest = next
-		if marker == "revoked" || marker == "@revoked" || pubKey == nil {
+		if marker == "revoked" || marker == "@revoked" || marker == "cert-authority" || marker == "@cert-authority" || pubKey == nil {
 			continue
 		}
 		matched := false
@@ -338,7 +338,16 @@ func (s *Supervisor) runGoSSHOnce(ctx context.Context) (int, time.Duration, bool
 	client := ssh.NewClient(cconn, chans, reqs)
 	defer client.Close()
 
+	// Bound client.Listen ("tcpip-forward") with ConnectTimeout so a stalled server cannot hang forever before keepalive starts.
+	listenTimeout := time.Duration(sc.ConnectTimeout) * time.Second
+	if listenTimeout < 5*time.Second {
+		listenTimeout = 10 * time.Second
+	}
+	listenTimer := time.AfterFunc(listenTimeout, func() {
+		_ = rawConn.Close()
+	})
 	ln, err := client.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", sc.RemotePort))
+	listenTimer.Stop()
 	close(preConnDone)
 	if err != nil {
 		if ctx.Err() != nil {

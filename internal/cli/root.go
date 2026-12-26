@@ -671,7 +671,7 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 			syncEnabled := cfg.Sync.Enabled && cfg.Sync.IntervalSecs > 0
 			if st != nil && running {
 				fmt.Printf("Sync:      enabled=%v, interval=%.1fs, lookback=%dd, default_cli=%v, loaded=%d, stale=%d, err=%q\n",
-					syncEnabled, cfg.Sync.IntervalSecs, cfg.Sync.LookbackDays, cfg.Sync.IncludeDefaultCLI, st.SyncLoaded, st.SyncStaleCount, st.SyncLastError)
+					syncEnabled, cfg.Sync.IntervalSecs, cfg.Sync.LookbackDays, cfg.Sync.IncludeDefaultCLI, st.SyncLoaded, st.SyncStaleCount, config.RedactSecrets(st.SyncLastError))
 			} else {
 				fmt.Printf("Sync:      enabled=%v, interval=%.1fs, lookback=%dd, default_cli=%v\n",
 					syncEnabled, cfg.Sync.IntervalSecs, cfg.Sync.LookbackDays, cfg.Sync.IncludeDefaultCLI)
@@ -791,22 +791,23 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 			restartErr := ""
 			if res.Upgraded && !upNoRestart {
 				if pid, _ := service.GetRunningPID(paths); pid > 0 && service.IsLockHeld(paths.LockFile) {
-					if service.IsInsideDaemonTree(paths) {
-						if rerr := service.RequestSelfRestart(paths, service.RestartRequest{}); rerr != nil {
+					validCfg, validPaths, verr := loadCfg(true)
+					if verr != nil {
+						restartErr = fmt.Sprintf("binary upgraded, but skipped daemon restart because config validation failed: %v", verr)
+					} else if service.IsInsideDaemonTree(validPaths) {
+						if rerr := service.RequestSelfRestart(validPaths, service.RestartRequest{}); rerr != nil {
 							restartErr = fmt.Sprintf("failed to queue in-tree self-restart: %v", rerr)
 						} else {
 							restartQueued = true
 						}
-					} else if _, _, verr := loadCfg(true); verr != nil {
-						restartErr = fmt.Sprintf("binary upgraded, but skipped daemon restart because config validation failed: %v", verr)
 					} else {
 						rep := NewReporter(upJSON, upJSON)
-						stopRes := service.StopDaemon(paths, 20*time.Second, rep.OnProgress)
+						stopRes := service.StopDaemon(validPaths, 20*time.Second, rep.OnProgress)
 						if !stopRes.OK {
 							restartErr = fmt.Sprintf("binary upgraded, but stopping previous daemon failed (%s); restart manually via `agy-hub restart`", stopRes.Error)
 						} else {
-							rArgs := buildRunArgs(paths, "", false, 0, 0, "")
-							sres := service.StartDaemon(cfg, paths, rArgs, true, rep.OnProgress)
+							rArgs := buildRunArgs(validPaths, "", false, 0, 0, "")
+							sres := service.StartDaemon(validCfg, validPaths, rArgs, true, rep.OnProgress)
 							if sres.OK && !sres.Already {
 								restarted = true
 							} else if sres.Already {
@@ -922,10 +923,10 @@ func buildDaemonRunArgs(ov config.Overrides, debugFlag bool, paths *config.Resol
 	}
 	if effLogLevel := strings.TrimSpace(ov.LogLevel); effLogLevel != "" {
 		args = append(args, "--log-level", effLogLevel)
-	} else if envLogLevel := strings.TrimSpace(os.Getenv("AGY_HUB_LOG_LEVEL")); envLogLevel != "" {
-		args = append(args, "--log-level", envLogLevel)
 	} else if debugFlag {
 		args = append(args, "--debug")
+	} else if envLogLevel := strings.TrimSpace(os.Getenv("AGY_HUB_LOG_LEVEL")); envLogLevel != "" {
+		args = append(args, "--log-level", envLogLevel)
 	}
 	if strings.TrimSpace(ov.RunDir) != "" || strings.TrimSpace(os.Getenv("AGY_HUB_RUN_DIR")) != "" {
 		args = append(args, "--run-dir", paths.RunDir)
