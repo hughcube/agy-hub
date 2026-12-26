@@ -627,9 +627,12 @@
       '#__agy_sync_modal.danger .sm-title{color:#d9a441}',
       '#__agy_sync_modal .sm-meta{display:none;margin:0 0 10px;padding:9px 11px;background:var(--muted,rgba(255,255,255,.042));border:1px solid var(--border,rgba(255,255,255,.06));border-radius:9px;font:11.5px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--secondary-foreground,#bcbdc6);white-space:pre-line}',
       '#__agy_sync_modal .sm-msg{margin:0 0 14px;font-size:12.5px;line-height:1.58;color:var(--secondary-foreground,#bcbdc6);white-space:pre-line}',
-      '#__agy_sync_modal .sm-acts{display:flex;justify-content:flex-end;gap:8px}',
+      '#__agy_sync_modal .sm-acts{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px}',
       '#__agy_sync_modal .sm-acts button{border:1px solid var(--border,rgba(255,255,255,.1));background:var(--secondary,rgba(255,255,255,.075));color:var(--foreground,#fff);border-radius:9px;padding:7px 14px;font-size:12.5px;font-weight:500;cursor:pointer;transition:background .15s,filter .15s}',
       '#__agy_sync_modal .sm-acts button:hover{background:rgba(255,255,255,.12)}',
+      '#__agy_sync_modal .sm-acts button:disabled{opacity:.6;cursor:default}',
+      '#__agy_sync_modal .sm-acts button.sm-sec{background:rgba(96,165,250,.14);border-color:rgba(96,165,250,.34);color:#60a5fa}',
+      '#__agy_sync_modal .sm-acts button.sm-sec:hover{background:rgba(96,165,250,.22);color:#93c5fd}',
       '#__agy_sync_modal .sm-acts button.sm-ok{background:var(--primary,#2f71e3);border-color:transparent;color:#fff}',
       '#__agy_sync_modal .sm-acts button.sm-ok:hover{filter:brightness(1.08)}',
       '#__agy_sync_modal.danger .sm-acts button.sm-ok{background:#c27803}',
@@ -745,14 +748,14 @@
     syncModalEl.setAttribute('role', 'dialog');
     syncModalEl.setAttribute('aria-modal', 'true');
     syncModalEl.innerHTML =
-      '<div class="sm-card"><h4 class="sm-title"></h4><div class="sm-meta"></div><p class="sm-msg"></p><div class="sm-acts"><button type="button" class="sm-cancel">取消</button><button type="button" class="sm-ok">确认</button></div></div>';
+      '<div class="sm-card"><h4 class="sm-title"></h4><div class="sm-meta"></div><p class="sm-msg"></p><div class="sm-acts"><button type="button" class="sm-cancel">取消</button><button type="button" class="sm-sec" style="display:none"></button><button type="button" class="sm-ok">确认</button></div></div>';
     syncModalEl.addEventListener('pointerdown', function (e) {
-      if (e.target === syncModalEl && !takeoverBusy) hideSyncModal();
+      if (e.target === syncModalEl && !takeoverBusy && !syncRefreshBusy) hideSyncModal();
     });
     var smCancelBtn = syncModalEl.querySelector('.sm-cancel');
     if (smCancelBtn) {
       smCancelBtn.onclick = function () {
-        if (!takeoverBusy) hideSyncModal();
+        if (!takeoverBusy && !syncRefreshBusy) hideSyncModal();
       };
     }
     document.body.appendChild(syncModalEl);
@@ -1267,6 +1270,7 @@
     var metaEl = syncModalEl.querySelector('.sm-meta');
     var mEl = syncModalEl.querySelector('.sm-msg');
     var cancelBtn = syncModalEl.querySelector('.sm-cancel');
+    var secBtn = syncModalEl.querySelector('.sm-sec');
     var okBtn = syncModalEl.querySelector('.sm-ok');
     if (tEl) tEl.textContent = o.title || '确认软重启 Hub';
     if (metaEl) {
@@ -1284,6 +1288,29 @@
       cancelBtn.disabled = false;
       cancelBtn.style.display = o.hideCancel ? 'none' : '';
     }
+    if (secBtn) {
+      if (o.secondaryLabel) {
+        secBtn.textContent = o.secondaryLabel;
+        secBtn.disabled = false;
+        secBtn.style.display = '';
+        secBtn.onclick = function () {
+          if (o.secondaryKeepOpen) {
+            secBtn.disabled = true;
+            secBtn.textContent = o.secondaryLoadingLabel || '同步中…';
+            if (cancelBtn) cancelBtn.disabled = true;
+            if (okBtn) okBtn.disabled = true;
+          } else {
+            hideSyncModal();
+          }
+          if (typeof o.onSecondary === 'function') o.onSecondary();
+        };
+      } else {
+        secBtn.textContent = '';
+        secBtn.disabled = false;
+        secBtn.style.display = 'none';
+        secBtn.onclick = null;
+      }
+    }
     if (okBtn) {
       okBtn.textContent = o.okLabel || '确认重启并同步';
       okBtn.disabled = false;
@@ -1292,6 +1319,7 @@
           okBtn.disabled = true;
           okBtn.textContent = o.loadingLabel || '处理中…';
           if (cancelBtn) cancelBtn.disabled = true;
+          if (secBtn) secBtn.disabled = true;
         } else {
           hideSyncModal();
         }
@@ -1986,6 +2014,10 @@
           lines.push('注意：中途取消代码或 Git 操作可能留下未提交改动或 .git/index.lock。');
         }
         var hubBusy = Number(hi.hub_busy_count || 0) || 0;
+        var canSyncOnly = staleSteps > 0 || !!hi.requires_hub_restart;
+        if (canSyncOnly) {
+          lines.push('如果只需在网页端查看最新进度、不退出电脑端 CLI，可点击「仅同步」。');
+        }
         if (hubBusy > 0 && hi.requires_hub_restart) {
           lines.push('\n注意：Hub 当前另有 ' + hubBusy + ' 个运行中任务，重启会中断它们。');
         }
@@ -2000,6 +2032,19 @@
           title: isIdle ? '接管电脑端 CLI 会话' : '停止运行中的 CLI 并接管',
           meta: metaLines.join('\n'),
           message: lines.join('\n'),
+          secondaryLabel: canSyncOnly ? '仅同步' : '',
+          secondaryKeepOpen: true,
+          secondaryLoadingLabel: '同步中…',
+          onSecondary: canSyncOnly
+            ? function () {
+                triggerCliSync({
+                  fromPanel: o.fromPanel,
+                  fromBar: o.fromBar,
+                  confirmRestart: true,
+                  force: false,
+                });
+              }
+            : null,
           okLabel: isIdle ? (hi.requires_hub_restart ? '接管并同步' : '立即接管') : '停止任务并接管',
           onConfirm: function () {
             executeCliTakeover(cid, d.confirm_token, {
@@ -2027,9 +2072,13 @@
   function triggerCliSync(opts) {
     var o = opts || {};
     if (syncRefreshBusy || takeoverBusy) return;
-    if (!rawFetch) return;
+    if (!rawFetch) {
+      hideSyncModal();
+      return;
+    }
     var csrf = (window.__APP_CONFIG__ && window.__APP_CONFIG__.csrfToken) || '';
     if (!csrf) {
+      hideSyncModal();
       runHealthCheck(false, true);
       return;
     }
@@ -2171,9 +2220,11 @@
           return;
         }
         if (st === 401 || st === 403) {
+          hideSyncModal();
           runHealthCheck(false, true);
           return;
         }
+        hideSyncModal();
         showBanner('CLI 同步暂不可用（HTTP ' + st + '），可稍后重试', 'warn', {
           showReload: false,
           autoHideMs: 4000,
@@ -2182,6 +2233,7 @@
       })
       .catch(function () {
         syncRefreshBusy = false;
+        hideSyncModal();
         updateSyncIndicators();
         showBanner('CLI 同步请求失败，请检查网络连接', 'warn', {
           showReload: false,
@@ -3196,7 +3248,7 @@
       if (syncModalEl && syncModalEl.style.display === 'flex') {
         e.preventDefault();
         if (typeof e.stopPropagation === 'function') e.stopPropagation();
-        if (!takeoverBusy) hideSyncModal();
+        if (!takeoverBusy && !syncRefreshBusy) hideSyncModal();
         return;
       }
       if (panelEl && panelEl.style.display === 'flex') {
