@@ -26,6 +26,7 @@ import (
 const (
 	DefaultRepo       = "hughcube/agy-hub"
 	DefaultAPIBase    = "https://api.github.com"
+	DefaultWebBase    = "https://github.com"
 	MaxBinaryBytes    = 128 * 1024 * 1024
 	MaxChecksumsBytes = 1024 * 1024
 )
@@ -55,19 +56,30 @@ func validateTag(tag string) error {
 	return nil
 }
 
-func validateDownloadURL(rawURL, testAPIBase string) error {
+func validateDownloadURL(rawURL, testAPIBase string, extraTestBases ...string) error {
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Host == "" {
 		return fmt.Errorf("invalid download URL: %s", config.RedactSecrets(rawURL))
 	}
-	host := strings.ToLower(u.Hostname())
-	if testAPIBase != "" {
-		bu, err := url.Parse(testAPIBase)
-		if err != nil || !strings.EqualFold(u.Host, bu.Host) || !strings.EqualFold(u.Scheme, bu.Scheme) {
-			return fmt.Errorf("download URL %s escapes configured API base", config.RedactSecrets(rawURL))
-		}
-		return nil
+	var testBases []string
+	if strings.TrimSpace(testAPIBase) != "" {
+		testBases = append(testBases, strings.TrimSpace(testAPIBase))
 	}
+	for _, b := range extraTestBases {
+		if strings.TrimSpace(b) != "" {
+			testBases = append(testBases, strings.TrimSpace(b))
+		}
+	}
+	if len(testBases) > 0 {
+		for _, base := range testBases {
+			bu, err := url.Parse(base)
+			if err == nil && strings.EqualFold(u.Host, bu.Host) && strings.EqualFold(u.Scheme, bu.Scheme) {
+				return nil
+			}
+		}
+		return fmt.Errorf("download URL %s escapes configured base", config.RedactSecrets(rawURL))
+	}
+	host := strings.ToLower(u.Hostname())
 	if !strings.EqualFold(u.Scheme, "https") {
 		return fmt.Errorf("refusing non-HTTPS download URL: %s", config.RedactSecrets(rawURL))
 	}
@@ -83,6 +95,7 @@ type Options struct {
 	TargetVersion  string // empty means latest release
 	Repo           string // default DefaultRepo
 	APIBase        string // overridable for testing
+	WebBase        string // overridable for testing; defaults to DefaultWebBase when APIBase is empty
 	CheckOnly      bool
 	Force          bool
 	TargetPath     string // empty resolves os.Executable() + EvalSymlinks
@@ -111,6 +124,7 @@ type ghRelease struct {
 
 type ghAsset struct {
 	Name               string `json:"name"`
+	URL                string `json:"url,omitempty"`
 	BrowserDownloadURL string `json:"browser_download_url"`
 }
 
@@ -234,6 +248,63 @@ func CleanupOldBinary() {
 		exe = realExe
 	}
 	_ = os.Remove(exe + ".old")
+	if matches, err := filepath.Glob(exe + ".old.*"); err == nil {
+		for _, m := range matches {
+			_ = os.Remove(m)
+		}
+	}
+}
+
+type httpStatusError struct {
+	StatusCode         int
+	URL                string
+	RateLimitRemaining string
+	RateLimitReset     string
+	BodySnippet        string
+}
+
+func (e *httpStatusError) Error() string {
+	redactedURL := config.RedactSecrets(e.URL)
+	if isRateLimitStatus(e.StatusCode, e.RateLimitRemaining, e.BodySnippet) {
+		resetHint := ""
+		if ts, err := strconv.ParseInt(strings.TrimSpace(e.RateLimitReset), 10, 64); err == nil && ts > 0 {
+			resetHint = fmt.Sprintf(", resets at %s", time.Unix(ts, 0).UTC().Format(time.RFC3339))
+		}
+		return fmt.Sprintf("GitHub API rate limit exceeded (HTTP %d from %s%s); set GITHUB_TOKEN or GH_TOKEN to increase quota", e.StatusCode, redactedURL, resetHint)
+	}
+	return fmt.Sprintf("HTTP %d from %s", e.StatusCode, redactedURL)
+}
+
+func isRateLimitStatus(code int, remaining, body string) bool {
+	if code == http.StatusTooManyRequests {
+		return true
+	}
+	if code != http.StatusForbidden {
+		return false
+	}
+	if strings.TrimSpace(remaining) == "0" {
+		return true
+	}
+	low := strings.ToLower(body)
+	return strings.Contains(low, "rate limit")
+}
+
+func resolveGitHubToken(env map[string]string) string {
+	for _, key := range []string{"AGY_HUB_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"} {
+		if v := strings.TrimSpace(env[key]); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func isSameOrigin(rawURL, baseURL string) bool {
+	u, err1 := url.Parse(rawURL)
+	b, err2 := url.Parse(baseURL)
+	if err1 != nil || err2 != nil || u.Host == "" || b.Host == "" {
+		return false
+	}
+	return strings.EqualFold(u.Scheme, b.Scheme) && strings.EqualFold(u.Host, b.Host)
 }
 
 // Run checks GitHub Releases, verifies SHA-256, and atomically replaces the installed binary.
@@ -249,32 +320,37 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		return nil, err
 	}
 	testAPIBase := strings.TrimRight(strings.TrimSpace(opts.APIBase), "/")
+	testWebBase := strings.TrimRight(strings.TrimSpace(opts.WebBase), "/")
 	apiBase := testAPIBase
 	if apiBase == "" {
 		apiBase = DefaultAPIBase
+	}
+	webBase := testWebBase
+	useWebFirst := testWebBase != "" || testAPIBase == ""
+	if useWebFirst && webBase == "" {
+		webBase = DefaultWebBase
 	}
 	env := opts.Env
 	if env == nil {
 		env = config.EnvSliceToMap(os.Environ())
 	}
 
-	relURL := fmt.Sprintf("%s/repos/%s/releases/latest", apiBase, repo)
-	if tv := strings.TrimSpace(opts.TargetVersion); tv != "" {
-		if !strings.HasPrefix(tv, "v") {
-			tv = "v" + tv
+	targetTag := strings.TrimSpace(opts.TargetVersion)
+	if targetTag != "" {
+		if !strings.HasPrefix(targetTag, "v") {
+			targetTag = "v" + targetTag
 		}
-		if err := validateTag(tv); err != nil {
+		if err := validateTag(targetTag); err != nil {
 			return nil, err
 		}
-		relURL = fmt.Sprintf("%s/repos/%s/releases/tags/%s", apiBase, repo, url.PathEscape(tv))
 	}
 
-	rel, err := fetchRelease(ctx, relURL, opts.CurrentVersion, testAPIBase, env)
+	assetName := AssetNameFor(runtime.GOOS, runtime.GOARCH)
+	rel, err := resolveRelease(ctx, repo, targetTag, assetName, opts.CurrentVersion, opts.CheckOnly, useWebFirst, webBase, apiBase, testAPIBase, testWebBase, env)
 	if err != nil {
 		return nil, err
 	}
 
-	assetName := AssetNameFor(runtime.GOOS, runtime.GOARCH)
 	updateAvail := CompareSemver(opts.CurrentVersion, rel.TagName) < 0
 
 	res := &Result{
@@ -295,37 +371,66 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		return res, nil
 	}
 
-	if !updateAvail && !opts.Force && strings.TrimSpace(opts.TargetVersion) == "" {
+	if !updateAvail && !opts.Force && targetTag == "" {
 		res.Message = fmt.Sprintf("already up to date (%s); pass --force to reinstall", opts.CurrentVersion)
 		return res, nil
 	}
 
-	var binURL, sumsURL string
+	var binAsset, sumsAsset ghAsset
 	for _, a := range rel.Assets {
 		switch a.Name {
 		case assetName:
-			binURL = a.BrowserDownloadURL
+			binAsset = a
 		case "SHA256SUMS.txt":
-			sumsURL = a.BrowserDownloadURL
+			sumsAsset = a
 		}
 	}
-	if binURL == "" {
+	if binAsset.BrowserDownloadURL == "" {
 		return nil, fmt.Errorf("release %s does not contain asset %s", rel.TagName, assetName)
 	}
-	if sumsURL == "" {
+	if sumsAsset.BrowserDownloadURL == "" {
 		return nil, fmt.Errorf("release %s is missing SHA256SUMS.txt (refusing unverified upgrade)", rel.TagName)
 	}
 
-	if err := validateDownloadURL(sumsURL, testAPIBase); err != nil {
+	if err := validateDownloadURL(sumsAsset.BrowserDownloadURL, testAPIBase, testWebBase); err != nil {
 		return nil, err
 	}
-	if err := validateDownloadURL(binURL, testAPIBase); err != nil {
+	if err := validateDownloadURL(binAsset.BrowserDownloadURL, testAPIBase, testWebBase); err != nil {
 		return nil, err
 	}
 
-	sumsBytes, err := downloadBytes(ctx, sumsURL, opts.CurrentVersion, testAPIBase, env, MaxChecksumsBytes)
+	sumsBytes, err := downloadAssetBytes(ctx, sumsAsset, opts.CurrentVersion, apiBase, testAPIBase, testWebBase, env, MaxChecksumsBytes)
 	if err != nil {
-		return nil, fmt.Errorf("download SHA256SUMS.txt: %w", err)
+		// If web deterministic download 404ed on a private repo and a GitHub token is available,
+		// re-resolve via the authenticated GitHub API so private release assets still work.
+		var se *httpStatusError
+		if useWebFirst && sumsAsset.URL == "" && resolveGitHubToken(env) != "" && errors.As(err, &se) && se.StatusCode == http.StatusNotFound {
+			apiRelURL := fmt.Sprintf("%s/repos/%s/releases/tags/%s", apiBase, repo, url.PathEscape(rel.TagName))
+			if apiRel, apiErr := fetchReleaseViaAPI(ctx, apiRelURL, opts.CurrentVersion, apiBase, testAPIBase, testWebBase, env); apiErr == nil {
+				var apiBin, apiSums ghAsset
+				for _, a := range apiRel.Assets {
+					switch a.Name {
+					case assetName:
+						apiBin = a
+					case "SHA256SUMS.txt":
+						apiSums = a
+					}
+				}
+				if apiBin.BrowserDownloadURL != "" && apiSums.BrowserDownloadURL != "" &&
+					validateDownloadURL(apiSums.BrowserDownloadURL, testAPIBase, testWebBase) == nil &&
+					validateDownloadURL(apiBin.BrowserDownloadURL, testAPIBase, testWebBase) == nil {
+					if b2, err2 := downloadAssetBytes(ctx, apiSums, opts.CurrentVersion, apiBase, testAPIBase, testWebBase, env, MaxChecksumsBytes); err2 == nil {
+						binAsset = apiBin
+						sumsAsset = apiSums
+						sumsBytes = b2
+						err = nil
+					}
+				}
+			}
+		}
+		if err != nil {
+			return nil, fmt.Errorf("download SHA256SUMS.txt: %w", err)
+		}
 	}
 	expectedSHA, err := ParseChecksumForAsset(sumsBytes, assetName)
 	if err != nil {
@@ -363,7 +468,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		}
 	}()
 
-	actualSHA, err := downloadToFileAndHash(ctx, binURL, opts.CurrentVersion, testAPIBase, env, tmpFile, MaxBinaryBytes)
+	actualSHA, err := downloadAssetToFileAndHash(ctx, binAsset, opts.CurrentVersion, apiBase, testAPIBase, testWebBase, env, tmpFile, MaxBinaryBytes)
 	closeErr := tmpFile.Close()
 	if err != nil {
 		return nil, fmt.Errorf("download %s: %w", assetName, err)
@@ -408,7 +513,12 @@ func replaceBinaryAtomically(targetExe, tmpPath string) error {
 	if _, err := os.Stat(targetExe); err == nil {
 		hadTarget = true
 		if err := os.Rename(targetExe, oldPath); err != nil {
-			return fmt.Errorf("move active binary aside (%s -> %s): %w", targetExe, oldPath, err)
+			// Fall back to a PID-qualified .old name if a prior .old file is still locked.
+			oldPath = fmt.Sprintf("%s.old.%d", targetExe, os.Getpid())
+			_ = os.Remove(oldPath)
+			if err2 := os.Rename(targetExe, oldPath); err2 != nil {
+				return fmt.Errorf("move active binary aside (%s -> %s): %w", targetExe, oldPath, err2)
+			}
 		}
 	}
 	if err := os.Rename(tmpPath, targetExe); err != nil {
@@ -422,8 +532,233 @@ func replaceBinaryAtomically(targetExe, tmpPath string) error {
 	return nil
 }
 
-func fetchRelease(ctx context.Context, rawURL, curVer, testAPIBase string, env map[string]string) (*ghRelease, error) {
-	body, err := downloadBytes(ctx, rawURL, curVer, testAPIBase, env, 2*1024*1024)
+// resolveRelease resolves the target release metadata.
+// For public GitHub repositories, it queries github.com web release redirects first so
+// anonymous callers never consume api.github.com's 60 req/hr per-IP rate limit, falling back
+// to api.github.com (with optional GITHUB_TOKEN/GH_TOKEN Bearer auth) when needed (e.g., private repos).
+func resolveRelease(
+	ctx context.Context,
+	repo, targetTag, assetName, curVer string,
+	checkOnly, useWebFirst bool,
+	webBase, apiBase, testAPIBase, testWebBase string,
+	env map[string]string,
+) (*ghRelease, error) {
+	var webErr error
+	if useWebFirst {
+		rel, definiteNotFound, err := resolveReleaseViaWeb(ctx, repo, targetTag, assetName, curVer, checkOnly, webBase, testAPIBase, testWebBase, env)
+		if err == nil {
+			return rel, nil
+		}
+		if definiteNotFound && resolveGitHubToken(env) == "" {
+			return nil, err
+		}
+		webErr = err
+	}
+
+	relURL := fmt.Sprintf("%s/repos/%s/releases/latest", apiBase, repo)
+	if targetTag != "" {
+		relURL = fmt.Sprintf("%s/repos/%s/releases/tags/%s", apiBase, repo, url.PathEscape(targetTag))
+	}
+	rel, apiErr := fetchReleaseViaAPI(ctx, relURL, curVer, apiBase, testAPIBase, testWebBase, env)
+	if apiErr != nil {
+		if webErr != nil {
+			return nil, fmt.Errorf("%w (web lookup also failed: %v)", apiErr, webErr)
+		}
+		return nil, apiErr
+	}
+	return rel, nil
+}
+
+func resolveReleaseViaWeb(
+	ctx context.Context,
+	repo, targetTag, assetName, curVer string,
+	checkOnly bool,
+	webBase, testAPIBase, testWebBase string,
+	env map[string]string,
+) (*ghRelease, bool, error) {
+	tag := targetTag
+	if tag == "" {
+		resolvedTag, noReleases, err := resolveLatestTagViaWebRedirect(ctx, repo, curVer, webBase, testAPIBase, testWebBase, env)
+		if err != nil {
+			return nil, noReleases, err
+		}
+		tag = resolvedTag
+	} else if checkOnly {
+		exists, notFound, err := checkTagViaWeb(ctx, repo, tag, curVer, webBase, testAPIBase, testWebBase, env)
+		if err != nil {
+			return nil, notFound, err
+		}
+		if !exists {
+			return nil, true, fmt.Errorf("release tag %s not found in %s", tag, repo)
+		}
+	}
+
+	escapedTag := url.PathEscape(tag)
+	return &ghRelease{
+		TagName: tag,
+		HTMLURL: fmt.Sprintf("%s/%s/releases/tag/%s", webBase, repo, escapedTag),
+		Assets: []ghAsset{
+			{
+				Name:               assetName,
+				BrowserDownloadURL: fmt.Sprintf("%s/%s/releases/download/%s/%s", webBase, repo, escapedTag, url.PathEscape(assetName)),
+			},
+			{
+				Name:               "SHA256SUMS.txt",
+				BrowserDownloadURL: fmt.Sprintf("%s/%s/releases/download/%s/SHA256SUMS.txt", webBase, repo, escapedTag),
+			},
+		},
+	}, false, nil
+}
+
+func resolveLatestTagViaWebRedirect(
+	ctx context.Context,
+	repo, curVer, webBase, testAPIBase, testWebBase string,
+	env map[string]string,
+) (string, bool, error) {
+	latestURL := fmt.Sprintf("%s/%s/releases/latest", webBase, repo)
+	if err := validateDownloadURL(latestURL, testAPIBase, testWebBase); err != nil {
+		return "", false, err
+	}
+	client, _, err := probe.BuildExternalHTTPClient(latestURL, env, 20*time.Second, true)
+	if err != nil {
+		return "", false, err
+	}
+	defer client.CloseIdleConnections()
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
+	doReq := func(method string) (*http.Response, error) {
+		req, err := http.NewRequestWithContext(ctx, method, latestURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", "agy-hub/"+curVer)
+		req.Header.Set("Accept", "*/*")
+		return client.Do(req)
+	}
+
+	resp, err := doReq(http.MethodHead)
+	if err != nil {
+		return "", false, err
+	}
+	if resp.StatusCode == http.StatusMethodNotAllowed {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		resp, err = doReq(http.MethodGet)
+		if err != nil {
+			return "", false, err
+		}
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
+
+	if resp.StatusCode < 300 || resp.StatusCode >= 400 {
+		return "", false, fmt.Errorf("unexpected HTTP %d from %s", resp.StatusCode, config.RedactSecrets(latestURL))
+	}
+	loc := strings.TrimSpace(resp.Header.Get("Location"))
+	if loc == "" {
+		return "", false, fmt.Errorf("missing Location header from %s", config.RedactSecrets(latestURL))
+	}
+	baseU, err := url.Parse(latestURL)
+	if err != nil {
+		return "", false, err
+	}
+	locU, err := url.Parse(loc)
+	if err != nil {
+		return "", false, fmt.Errorf("invalid redirect Location from %s", config.RedactSecrets(latestURL))
+	}
+	resolved := baseU.ResolveReference(locU)
+	if err := validateDownloadURL(resolved.String(), testAPIBase, testWebBase); err != nil {
+		return "", false, err
+	}
+	return extractTagFromReleaseURL(resolved, repo)
+}
+
+func extractTagFromReleaseURL(u *url.URL, repo string) (string, bool, error) {
+	// Expected path: /<owner>/<repo>/releases/tag/<tag>
+	trimmed := strings.TrimRight(u.EscapedPath(), "/")
+	prefix := "/" + repo + "/releases/tag/"
+	if len(trimmed) < len(prefix) || !strings.EqualFold(trimmed[:len(prefix)], prefix) {
+		releasesPath := "/" + repo + "/releases"
+		if strings.EqualFold(trimmed, releasesPath) {
+			return "", true, fmt.Errorf("no published releases found for %s", repo)
+		}
+		return "", false, fmt.Errorf("redirect target %s does not point to a release tag", config.RedactSecrets(u.String()))
+	}
+	rawTag := trimmed[len(prefix):]
+	if strings.Contains(rawTag, "/") {
+		return "", false, fmt.Errorf("invalid release tag path in redirect %s", config.RedactSecrets(u.String()))
+	}
+	tag, err := url.PathUnescape(rawTag)
+	if err != nil {
+		return "", false, fmt.Errorf("unescape release tag: %w", err)
+	}
+	if err := validateTag(tag); err != nil {
+		return "", false, err
+	}
+	return tag, false, nil
+}
+
+func checkTagViaWeb(
+	ctx context.Context,
+	repo, tag, curVer, webBase, testAPIBase, testWebBase string,
+	env map[string]string,
+) (exists bool, notFound bool, err error) {
+	tagURL := fmt.Sprintf("%s/%s/releases/tag/%s", webBase, repo, url.PathEscape(tag))
+	if err := validateDownloadURL(tagURL, testAPIBase, testWebBase); err != nil {
+		return false, false, err
+	}
+	client, _, err := probe.BuildExternalHTTPClient(tagURL, env, 20*time.Second, true)
+	if err != nil {
+		return false, false, err
+	}
+	defer client.CloseIdleConnections()
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
+	doReq := func(method string) (*http.Response, error) {
+		req, err := http.NewRequestWithContext(ctx, method, tagURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", "agy-hub/"+curVer)
+		req.Header.Set("Accept", "*/*")
+		return client.Do(req)
+	}
+
+	resp, err := doReq(http.MethodHead)
+	if err != nil {
+		return false, false, err
+	}
+	if resp.StatusCode == http.StatusMethodNotAllowed {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		resp, err = doReq(http.MethodGet)
+		if err != nil {
+			return false, false, err
+		}
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
+
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return true, false, nil
+	case http.StatusNotFound:
+		return false, true, fmt.Errorf("release tag %s not found in %s", tag, repo)
+	default:
+		return false, false, fmt.Errorf("unexpected HTTP %d from %s", resp.StatusCode, config.RedactSecrets(tagURL))
+	}
+}
+
+func fetchReleaseViaAPI(ctx context.Context, rawURL, curVer, apiBase, testAPIBase, testWebBase string, env map[string]string) (*ghRelease, error) {
+	body, err := downloadBytes(ctx, rawURL, curVer, "application/vnd.github+json", apiBase, testAPIBase, testWebBase, env, 2*1024*1024)
 	if err != nil {
 		return nil, fmt.Errorf("fetch release metadata: %w", err)
 	}
@@ -437,20 +772,27 @@ func fetchRelease(ctx context.Context, rawURL, curVer, testAPIBase string, env m
 	return &rel, nil
 }
 
-func doExternalGet(ctx context.Context, rawURL, curVer, testAPIBase string, env map[string]string, timeout time.Duration) (*http.Response, func(), error) {
-	if err := validateDownloadURL(rawURL, testAPIBase); err != nil {
+func doExternalGet(ctx context.Context, rawURL, curVer, accept, apiBase, testAPIBase, testWebBase string, env map[string]string, timeout time.Duration) (*http.Response, func(), error) {
+	if err := validateDownloadURL(rawURL, testAPIBase, testWebBase); err != nil {
 		return nil, nil, err
 	}
 	client, _, err := probe.BuildExternalHTTPClient(rawURL, env, timeout, true)
 	if err != nil {
 		return nil, nil, err
 	}
-	// Enforce strict scheme and trusted-host validation on every redirect hop (blocks HTTPS->HTTP downgrade & SSRF).
+	// Enforce strict scheme and trusted-host validation on every redirect hop (blocks HTTPS->HTTP downgrade & SSRF)
+	// and strip Authorization headers whenever redirecting away from the GitHub API origin.
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 {
 			return errors.New("too many redirects")
 		}
-		return validateDownloadURL(req.URL.String(), testAPIBase)
+		if err := validateDownloadURL(req.URL.String(), testAPIBase, testWebBase); err != nil {
+			return err
+		}
+		if !isSameOrigin(req.URL.String(), apiBase) {
+			req.Header.Del("Authorization")
+		}
+		return nil
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
@@ -458,23 +800,70 @@ func doExternalGet(ctx context.Context, rawURL, curVer, testAPIBase string, env 
 		return nil, nil, err
 	}
 	req.Header.Set("User-Agent", "agy-hub/"+curVer)
-	req.Header.Set("Accept", "application/vnd.github+json")
+	if accept == "" {
+		accept = "*/*"
+	}
+	req.Header.Set("Accept", accept)
+	if isSameOrigin(rawURL, apiBase) {
+		req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+		if tok := resolveGitHubToken(env); tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		client.CloseIdleConnections()
 		return nil, nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
 		client.CloseIdleConnections()
-		return nil, nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, config.RedactSecrets(rawURL))
+		return nil, nil, &httpStatusError{
+			StatusCode:         resp.StatusCode,
+			URL:                rawURL,
+			RateLimitRemaining: resp.Header.Get("X-RateLimit-Remaining"),
+			RateLimitReset:     resp.Header.Get("X-RateLimit-Reset"),
+			BodySnippet:        string(snippet),
+		}
 	}
 	return resp, client.CloseIdleConnections, nil
 }
 
-func downloadBytes(ctx context.Context, rawURL, curVer, testAPIBase string, env map[string]string, maxBytes int64) ([]byte, error) {
-	resp, cleanup, err := doExternalGet(ctx, rawURL, curVer, testAPIBase, env, 20*time.Second)
+func downloadAssetBytes(ctx context.Context, asset ghAsset, curVer, apiBase, testAPIBase, testWebBase string, env map[string]string, maxBytes int64) ([]byte, error) {
+	b, err := downloadBytes(ctx, asset.BrowserDownloadURL, curVer, "*/*", apiBase, testAPIBase, testWebBase, env, maxBytes)
+	if err == nil {
+		return b, nil
+	}
+	var se *httpStatusError
+	if errors.As(err, &se) && se.StatusCode == http.StatusNotFound && asset.URL != "" && resolveGitHubToken(env) != "" {
+		if b2, err2 := downloadBytes(ctx, asset.URL, curVer, "application/octet-stream", apiBase, testAPIBase, testWebBase, env, maxBytes); err2 == nil {
+			return b2, nil
+		}
+	}
+	return nil, err
+}
+
+func downloadAssetToFileAndHash(ctx context.Context, asset ghAsset, curVer, apiBase, testAPIBase, testWebBase string, env map[string]string, dst *os.File, maxBytes int64) (string, error) {
+	sha, err := downloadToFileAndHash(ctx, asset.BrowserDownloadURL, curVer, "*/*", apiBase, testAPIBase, testWebBase, env, dst, maxBytes)
+	if err == nil {
+		return sha, nil
+	}
+	var se *httpStatusError
+	if errors.As(err, &se) && se.StatusCode == http.StatusNotFound && asset.URL != "" && resolveGitHubToken(env) != "" {
+		if _, seekErr := dst.Seek(0, io.SeekStart); seekErr == nil {
+			if truncErr := dst.Truncate(0); truncErr == nil {
+				if sha2, err2 := downloadToFileAndHash(ctx, asset.URL, curVer, "application/octet-stream", apiBase, testAPIBase, testWebBase, env, dst, maxBytes); err2 == nil {
+					return sha2, nil
+				}
+			}
+		}
+	}
+	return "", err
+}
+
+func downloadBytes(ctx context.Context, rawURL, curVer, accept, apiBase, testAPIBase, testWebBase string, env map[string]string, maxBytes int64) ([]byte, error) {
+	resp, cleanup, err := doExternalGet(ctx, rawURL, curVer, accept, apiBase, testAPIBase, testWebBase, env, 20*time.Second)
 	if err != nil {
 		return nil, err
 	}
@@ -490,8 +879,8 @@ func downloadBytes(ctx context.Context, rawURL, curVer, testAPIBase string, env 
 	return b, nil
 }
 
-func downloadToFileAndHash(ctx context.Context, rawURL, curVer, testAPIBase string, env map[string]string, dst io.Writer, maxBytes int64) (string, error) {
-	resp, cleanup, err := doExternalGet(ctx, rawURL, curVer, testAPIBase, env, 120*time.Second)
+func downloadToFileAndHash(ctx context.Context, rawURL, curVer, accept, apiBase, testAPIBase, testWebBase string, env map[string]string, dst io.Writer, maxBytes int64) (string, error) {
+	resp, cleanup, err := doExternalGet(ctx, rawURL, curVer, accept, apiBase, testAPIBase, testWebBase, env, 120*time.Second)
 	if err != nil {
 		return "", err
 	}
