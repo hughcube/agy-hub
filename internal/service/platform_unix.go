@@ -18,33 +18,14 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/hughcube/agy-hub/internal/config"
+	"github.com/hughcube/agy-hub/internal/fsguard"
 )
 
 // DetachConsoleForDaemon is a no-op on POSIX platforms.
 func DetachConsoleForDaemon() {}
 
 func isUnsafeLink(path string) bool {
-	clean := filepath.Clean(path)
-	if clean == "" || clean == "." {
-		return false
-	}
-	if abs, err := filepath.Abs(clean); err == nil {
-		clean = abs
-	}
-	cur := clean
-	for depth := 0; depth < 64; depth++ {
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return false
-		}
-		if !isDarwinSystemRootLink(cur) {
-			if fi, err := os.Lstat(cur); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-				return true
-			}
-		}
-		cur = parent
-	}
-	return true // fail closed if path exceeds max traversal depth
+	return fsguard.IsUnsafeLink(path, false)
 }
 
 // InstanceLock holds a non-blocking exclusive flock on lockPath.
@@ -199,10 +180,22 @@ func escapeSystemdArg(s string) (string, error) {
 }
 
 func RegisterAutostart(paths *config.ResolvedPaths, exe string, extraArgs []string) (string, error) {
+	// If a manual daemon is already running for this profile (and we are not inside its tree),
+	// stop it cleanly before handing lifecycle ownership to launchd/systemd to prevent an infinite
+	// lock-contention crash-restart loop.
+	if IsLockHeld(paths.LockFile) && !IsInsideDaemonTree(paths) {
+		res := StopDaemon(paths, 15*time.Second, nil)
+		if !res.OK {
+			return "", fmt.Errorf("cannot register autostart while existing daemon failed to stop: %s", res.Error)
+		}
+	}
 	if runtime.GOOS == "darwin" {
 		plistPath := macosPlistPath(paths)
 		if err := os.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
 			return "", err
+		}
+		if paths.ErrLogFile != "" {
+			_ = os.MkdirAll(filepath.Dir(paths.ErrLogFile), 0o700)
 		}
 		var progArgs strings.Builder
 		progArgs.WriteString("    <string>" + escapeXML(exe) + "</string>\n")
@@ -230,7 +223,7 @@ func RegisterAutostart(paths *config.ResolvedPaths, exe string, extraArgs []stri
 </dict>
 </plist>
 `, escapeXML(paths.MacOSLabel), progArgs.String(), escapeXML(paths.ErrLogFile))
-		if err := os.WriteFile(plistPath, []byte(plist), 0o644); err != nil {
+		if err := fsguard.AtomicWriteFile(plistPath, []byte(plist), 0o644); err != nil {
 			return "", err
 		}
 		_ = exec.Command("launchctl", "unload", plistPath).Run()
@@ -273,7 +266,7 @@ StandardError=journal
 [Install]
 WantedBy=default.target
 `, paths.ProfileID, strings.Join(parts, " "))
-	if err := os.WriteFile(unitPath, []byte(unit), 0o644); err != nil {
+	if err := fsguard.AtomicWriteFile(unitPath, []byte(unit), 0o644); err != nil {
 		return "", err
 	}
 	_ = exec.Command("systemctl", "--user", "daemon-reload").Run()

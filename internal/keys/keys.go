@@ -20,6 +20,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/hughcube/agy-hub/internal/config"
+	"github.com/hughcube/agy-hub/internal/fsguard"
 )
 
 func keyComment() string {
@@ -61,7 +62,7 @@ func InitKeys(cfg *config.Config, paths *config.ResolvedPaths, force bool) (pubL
 			if isUnsafeLink(pubPath, false) {
 				return "", false, fmt.Errorf("refusing to read symlink/reparse public key: %s", pubPath)
 			}
-			b, err := os.ReadFile(pubPath)
+			b, err := fsguard.ReadRegularFileNoFollow(pubPath, 64*1024)
 			if err != nil {
 				return "", false, err
 			}
@@ -114,7 +115,7 @@ func ReadPublicKey(paths *config.ResolvedPaths) (string, error) {
 	if isUnsafeLink(pubPath, false) {
 		return "", fmt.Errorf("refusing to read symlink/reparse public key: %s", pubPath)
 	}
-	b, err := os.ReadFile(pubPath)
+	b, err := fsguard.ReadRegularFileNoFollow(pubPath, 64*1024)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return "", fmt.Errorf("public key not found: %s (run `agy-hub init` first)", pubPath)
@@ -126,13 +127,18 @@ func ReadPublicKey(paths *config.ResolvedPaths) (string, error) {
 
 // EnsureKnownHosts idempotently writes the pinned host key entry into known_hosts.
 func EnsureKnownHosts(cfg *config.Config, paths *config.ResolvedPaths) (string, error) {
-	if strings.TrimSpace(cfg.SSH.Host) == "" || strings.TrimSpace(cfg.SSH.HostKey) == "" {
-		return paths.SSHKnownHostsPath, nil
-	}
 	kh := paths.SSHKnownHostsPath
 	khDir := filepath.Dir(kh)
+	// Always validate symlink/reparse safety even when HostKey is empty so callers cannot be tricked
+	// into loading an unsafe explicit known_hosts symlink.
 	if isUnsafeLink(khDir, false) {
 		return "", fmt.Errorf("refusing to use symlink/reparse known_hosts directory: %s", khDir)
+	}
+	if isUnsafeLink(kh, false) {
+		return "", fmt.Errorf("refusing to use symlink/reparse known_hosts: %s", kh)
+	}
+	if strings.TrimSpace(cfg.SSH.Host) == "" || strings.TrimSpace(cfg.SSH.HostKey) == "" {
+		return kh, nil
 	}
 	if err := os.MkdirAll(khDir, 0o700); err != nil {
 		return "", err
@@ -150,7 +156,12 @@ func EnsureKnownHosts(cfg *config.Config, paths *config.ResolvedPaths) (string, 
 	}
 	expected := cfg.SSH.KnownHostsEntry()
 	expectedLine := expected + "\n"
-	curBytes, readErr := os.ReadFile(kh)
+	curBytes, readErr := fsguard.ReadRegularFileNoFollow(kh, 512*1024)
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		// Fail closed on read errors (e.g. >512KB existing known_hosts, EACCES, symlink race)
+		// so we never silently truncate or overwrite user host keys.
+		return "", fmt.Errorf("read existing known_hosts %s: %w", kh, readErr)
+	}
 	if readErr == nil && string(curBytes) == expectedLine {
 		return kh, nil
 	}
@@ -287,13 +298,23 @@ func writePrivateBytes(path string, data []byte) error {
 		return err
 	}
 	tmpName := tmp.Name()
-	_ = tmp.Close()
-	cleanup := func() { _ = os.Remove(tmpName) }
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
 
-	// Harden permissions on the empty temp file BEFORE writing private key bytes.
+	// Harden permissions on the open handle BEFORE writing private key bytes (eliminating close/reopen TOCTOU).
 	if runtime.GOOS != "windows" {
-		if err := os.Chmod(tmpName, 0o600); err != nil {
+		if err := tmp.Chmod(0o600); err != nil {
 			cleanup()
+			return err
+		}
+		if _, err := tmp.Write(data); err != nil {
+			cleanup()
+			return err
+		}
+		if err := tmp.Close(); err != nil {
+			_ = os.Remove(tmpName)
 			return err
 		}
 	} else {
@@ -301,51 +322,24 @@ func writePrivateBytes(path string, data []byte) error {
 			cleanup()
 			return err
 		}
-	}
-	if err := os.WriteFile(tmpName, data, 0o600); err != nil {
-		cleanup()
-		return err
-	}
-	if runtime.GOOS != "windows" {
-		_ = os.Chmod(tmpName, 0o600)
+		if _, err := tmp.Write(data); err != nil {
+			cleanup()
+			return err
+		}
+		if err := tmp.Close(); err != nil {
+			_ = os.Remove(tmpName)
+			return err
+		}
 	}
 	if err := os.Rename(tmpName, path); err != nil {
-		cleanup()
+		_ = os.Remove(tmpName)
 		return err
-	}
-	if runtime.GOOS != "windows" {
-		_ = os.Chmod(path, 0o600)
 	}
 	return nil
 }
 
 func atomicWriteFile(path string, data []byte, mode os.FileMode) error {
-	if isUnsafeLink(path, false) {
-		return fmt.Errorf("refusing to write symlink/reparse file: %s", path)
-	}
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if runtime.GOOS != "windows" {
-		_ = os.Chmod(tmpName, mode)
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	return nil
+	return fsguard.AtomicWriteFile(path, data, mode)
 }
 
 func fileExists(p string) bool {
@@ -395,7 +389,7 @@ func LockKeyACL(keyPath string, allowReset bool) error {
 		if err := os.Chmod(parent, 0o700); err != nil {
 			return err
 		}
-		return os.Chmod(keyPath, 0o600)
+		return lockKeyACLUnix(keyPath)
 	}
 	return lockKeyACLWindows(keyPath, allowReset)
 }

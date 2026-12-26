@@ -26,9 +26,16 @@ const (
 	processCommandLineInformation  = 60
 )
 
+type cmdlineCacheEntry struct {
+	cmdline   string
+	expiresAt time.Time // zero means no expiry (positive lookup); non-zero for short-TTL negative cache
+}
+
+const negativeCmdlineCacheTTL = 15 * time.Second
+
 var (
 	cmdlineCacheMu sync.Mutex
-	cmdlineCache   = map[string]string{}
+	cmdlineCache   = map[string]cmdlineCacheEntry{}
 )
 
 // IsPIDAlive checks whether a Windows process is still running.
@@ -182,9 +189,12 @@ func queryWindowsCmdlineWithHandle(h windows.Handle, pid int, ctime string) stri
 	if ctime != "" {
 		cacheKey = fmt.Sprintf("%d|%s", pid, ctime)
 		cmdlineCacheMu.Lock()
-		if v, ok := cmdlineCache[cacheKey]; ok {
-			cmdlineCacheMu.Unlock()
-			return v
+		if ent, ok := cmdlineCache[cacheKey]; ok {
+			if ent.expiresAt.IsZero() || time.Now().Before(ent.expiresAt) {
+				cmdlineCacheMu.Unlock()
+				return ent.cmdline
+			}
+			delete(cmdlineCache, cacheKey)
 		}
 		cmdlineCacheMu.Unlock()
 	}
@@ -194,9 +204,13 @@ func queryWindowsCmdlineWithHandle(h windows.Handle, pid int, ctime string) stri
 			if cacheKey != "" {
 				cmdlineCacheMu.Lock()
 				if len(cmdlineCache) >= 256 {
-					cmdlineCache = map[string]string{}
+					cmdlineCache = map[string]cmdlineCacheEntry{}
 				}
-				cmdlineCache[cacheKey] = res
+				var exp time.Time
+				if res == "" {
+					exp = time.Now().Add(negativeCmdlineCacheTTL)
+				}
+				cmdlineCache[cacheKey] = cmdlineCacheEntry{cmdline: res, expiresAt: exp}
 				cmdlineCacheMu.Unlock()
 			}
 			return res
@@ -234,15 +248,29 @@ func queryWindowsCmdlineWithHandle(h windows.Handle, pid int, ctime string) stri
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
 	out, err := cmd.Output()
 	if err != nil {
+		// Short-TTL negative cache for lookup failures (e.g. PPL protected processes like Defender)
+		// so repeated inspections do not repeatedly cold-start PowerShell/WMI while transient errors recover quickly.
+		if cacheKey != "" {
+			cmdlineCacheMu.Lock()
+			if len(cmdlineCache) >= 256 {
+				cmdlineCache = map[string]cmdlineCacheEntry{}
+			}
+			cmdlineCache[cacheKey] = cmdlineCacheEntry{cmdline: "", expiresAt: time.Now().Add(negativeCmdlineCacheTTL)}
+			cmdlineCacheMu.Unlock()
+		}
 		return ""
 	}
 	res := strings.TrimSpace(string(out))
 	if cacheKey != "" {
 		cmdlineCacheMu.Lock()
 		if len(cmdlineCache) >= 256 {
-			cmdlineCache = map[string]string{}
+			cmdlineCache = map[string]cmdlineCacheEntry{}
 		}
-		cmdlineCache[cacheKey] = res
+		var exp time.Time
+		if res == "" {
+			exp = time.Now().Add(negativeCmdlineCacheTTL)
+		}
+		cmdlineCache[cacheKey] = cmdlineCacheEntry{cmdline: res, expiresAt: exp}
 		cmdlineCacheMu.Unlock()
 	}
 	return res
@@ -303,7 +331,15 @@ func IsInsideProcessTree(targetPIDs ...int) bool {
 
 // KillProcessTree force-terminates pid and its descendants on Windows.
 func KillProcessTree(pid int) {
+	KillProcessTreeVerified(pid, "")
+}
+
+// KillProcessTreeVerified force-terminates pid and its descendants on Windows after verifying expectedCTime.
+func KillProcessTreeVerified(pid int, expectedCTime string) {
 	if pid <= 0 {
+		return
+	}
+	if expectedCTime != "" && !PIDMatchesCreateTime(pid, expectedCTime) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

@@ -63,9 +63,11 @@ var (
 		"keep-alive":          true,
 		"te":                  true,
 		"trailers":            true,
-		"upgrade":             true,
-		"expect":              true,
-		"x-agy-req-encoding":  true,
+		"upgrade":                true,
+		"expect":                 true,
+		"x-agy-req-encoding":     true,
+		"x-http-method-override": true,
+		"x-method-override":      true,
 	}
 
 	strippedRespHeaders = map[string]bool{
@@ -145,8 +147,18 @@ type Server struct {
 	stopCancel    context.CancelFunc
 	wsMu          sync.Mutex
 	wsStopped     bool
+	wsSlots       int
 	activeWS      map[net.Conn]struct{}
+	prefetchWG    sync.WaitGroup
+	reqGzipSem    chan struct{}
+	mainJSSem     chan struct{}
 }
+
+const (
+	maxActiveWSConns   = 128 // max concurrent bidirectional WebSocket sessions
+	maxInflightReqGzip = 8
+	maxInflightMainJS  = 4
+)
 
 func NewServer(cfg *config.Config, paths *config.ResolvedPaths, auth *AuthStore, hooks Hooks) *Server {
 	pubScheme := ""
@@ -211,6 +223,8 @@ func NewServer(cfg *config.Config, paths *config.ResolvedPaths, auth *AuthStore,
 		stopCtx:    stopCtx,
 		stopCancel: stopCancel,
 		activeWS:   make(map[net.Conn]struct{}),
+		reqGzipSem: make(chan struct{}, maxInflightReqGzip),
+		mainJSSem:  make(chan struct{}, maxInflightMainJS),
 	}
 	s.jsCache.SetMaxEntryBytes(48 * 1024 * 1024)
 	s.staticCache.SetMaxEntryBytes(8 * 1024 * 1024)
@@ -240,6 +254,24 @@ func isCleanASCIIHeaderVal(v string) bool {
 		}
 	}
 	return true
+}
+
+func (s *Server) acquireWSSlot() bool {
+	s.wsMu.Lock()
+	defer s.wsMu.Unlock()
+	if s.wsStopped || s.wsSlots >= maxActiveWSConns {
+		return false
+	}
+	s.wsSlots++
+	return true
+}
+
+func (s *Server) releaseWSSlot() {
+	s.wsMu.Lock()
+	if s.wsSlots > 0 {
+		s.wsSlots--
+	}
+	s.wsMu.Unlock()
 }
 
 func (s *Server) registerWSConn(c net.Conn) bool {
@@ -285,8 +317,19 @@ func (s *Server) closeAllWS() {
 // TriggerPrefetch asynchronously pre-warms localized external assets once.
 func (s *Server) TriggerPrefetch() {
 	s.prefetchOnce.Do(func() {
+		s.wsMu.Lock()
+		if s.wsStopped {
+			s.wsMu.Unlock()
+			return
+		}
+		s.prefetchWG.Add(1)
+		s.wsMu.Unlock()
 		go func() {
+			defer s.prefetchWG.Done()
 			for _, remote := range LocalizedExternalAssets {
+				if s.stopCtx != nil && s.stopCtx.Err() != nil {
+					return
+				}
 				u, err := url.Parse(remote)
 				if err != nil || u.Hostname() == "" {
 					continue
@@ -354,6 +397,10 @@ func (s *Server) Stop(ctx context.Context) {
 	}
 	if s.upstreamTr != nil {
 		s.upstreamTr.CloseIdleConnections()
+	}
+	s.prefetchWG.Wait()
+	if s.extProxy != nil {
+		s.extProxy.Close()
 	}
 }
 
@@ -570,7 +617,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writePlain(w, http.StatusMethodNotAllowed, "Method Not Allowed")
 		return
 	}
-	if strings.HasPrefix(r.URL.Path, "//") || strings.HasPrefix(r.URL.Path, `/\`) {
+	if strings.HasPrefix(r.URL.Path, "//") || strings.HasPrefix(r.URL.Path, `/\`) || hasUnsafePathSegments(r.URL.Path) {
 		writePlain(w, http.StatusBadRequest, "Invalid Request Path")
 		return
 	}
@@ -1503,6 +1550,11 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if !s.acquireWSSlot() {
+		writePlain(w, http.StatusServiceUnavailable, "Too Many WebSocket Connections")
+		return
+	}
+	defer s.releaseWSSlot()
 	hj, ok := w.(http.Hijacker)
 	if !ok {
 		writePlain(w, http.StatusInternalServerError, "WebSocket hijack unsupported")
@@ -1522,6 +1574,8 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		_ = tc.SetNoDelay(true)
 	}
 	if !s.registerWSConn(upConn) {
+		_ = upConn.Close()
+		writePlain(w, http.StatusServiceUnavailable, "WebSocket capacity reached or proxy shutting down")
 		return
 	}
 	defer func() {
@@ -1531,6 +1585,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 	clientConn, clientRW, err := hj.Hijack()
 	if err != nil {
+		writePlain(w, http.StatusInternalServerError, "WebSocket hijack failed")
 		return
 	}
 	if !s.registerWSConn(clientConn) {
@@ -1636,10 +1691,22 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 101 Switching Protocols: strip telemetry headers, forward HTTP/1.1 101, drain buffered bytes, then relay.
+	// 101 Switching Protocols: strip telemetry, CORS, and hop-by-hop headers (preserving Upgrade/Connection/Sec-WebSocket-*),
+	// normalize Connection to Upgrade, forward HTTP/1.1 101, drain buffered bytes, then relay.
 	statusText := upResp.Status
 	if statusText == "" {
 		statusText = "101 Switching Protocols"
+	}
+	wsHopHeaders := map[string]bool{}
+	for _, connVal := range upResp.Header.Values("Connection") {
+		for _, tok := range strings.Split(connVal, ",") {
+			t := strings.ToLower(strings.TrimSpace(tok))
+			if t == "" || t == "upgrade" || t == "connection" ||
+				t == "sec-websocket-accept" || t == "sec-websocket-protocol" || t == "sec-websocket-extensions" {
+				continue
+			}
+			wsHopHeaders[t] = true
+		}
 	}
 	var respBuf bytes.Buffer
 	fmt.Fprintf(&respBuf, "HTTP/1.1 %s\r\n", statusText)
@@ -1647,7 +1714,14 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		lk := strings.ToLower(k)
 		if lk == "report-to" || lk == "reporting-endpoints" || lk == "nel" ||
 			lk == "content-security-policy-report-only" || lk == "set-cookie" ||
-			lk == "content-length" || lk == "transfer-encoding" || lk == "proxy-connection" {
+			lk == "content-length" || lk == "transfer-encoding" || lk == "proxy-connection" ||
+			lk == "proxy-authenticate" || lk == "proxy-authorization" || lk == "keep-alive" ||
+			lk == "te" || lk == "trailers" || lk == "x-powered-by" ||
+			strings.HasPrefix(lk, "access-control-") || wsHopHeaders[lk] {
+			continue
+		}
+		if lk == "connection" {
+			respBuf.WriteString("Connection: Upgrade\r\n")
 			continue
 		}
 		for _, v := range vals {
@@ -1980,7 +2054,31 @@ func (s *Server) proxyToHub(w http.ResponseWriter, r *http.Request, reqHost, req
 	if IsAgyGzipRequest(r.Header) {
 		stripCE = true
 		if RequestHasBody(r) {
-			raw, errStatus, errCode := ReadBoundedBody(r, MaxReqGzipWireBytes, MaxReqGzipRawBytes)
+			raw, errStatus, errCode, semErr := func() ([]byte, int, string, bool) {
+				if s.reqGzipSem != nil {
+					semTimer := time.NewTimer(5 * time.Second)
+					select {
+					case s.reqGzipSem <- struct{}{}:
+						semTimer.Stop()
+						defer func() { <-s.reqGzipSem }()
+					case <-r.Context().Done():
+						semTimer.Stop()
+						return nil, 0, "", true
+					case <-semTimer.C:
+						return nil, http.StatusServiceUnavailable, "gzip_decompress_busy", false
+					}
+				}
+				b, st, ec := ReadBoundedBody(r, MaxReqGzipWireBytes, MaxReqGzipRawBytes)
+				return b, st, ec, false
+			}()
+			if semErr {
+				return
+			}
+			if errStatus == http.StatusServiceUnavailable && errCode == "gzip_decompress_busy" {
+				w.Header().Set("Retry-After", "1")
+				writeJSON(w, errStatus, map[string]any{"error": errCode})
+				return
+			}
 			if errStatus != 0 {
 				// Drain up to 64KB of unread client body before closing to prevent Windows TCP RST from wiping the JSON error,
 				// but skip draining if client sent Expect: 100-continue (reading r.Body would emit 100 Continue).
@@ -2047,6 +2145,14 @@ func (s *Server) proxyToHub(w http.ResponseWriter, r *http.Request, reqHost, req
 	// Branch A: Patched /main.js & /prism_bundle.js fallback (including unversioned requests or singleflight cache bypass).
 	// Always patch and serve with no-store so unpatched Google URLs never reach the browser or edge cache.
 	if isJSBundlePath && r.Method == http.MethodGet && upResp.StatusCode == http.StatusOK && canDecodeUpCE && (pm == "text/javascript" || pm == "application/javascript" || pm == "application/x-javascript") {
+		if s.mainJSSem != nil {
+			select {
+			case s.mainJSSem <- struct{}{}:
+				defer func() { <-s.mainJSSem }()
+			case <-r.Context().Done():
+				return
+			}
+		}
 		raw, err := readDecodedUpstream(MaxRewriteBodyBytes)
 		if err != nil {
 			writePlain(w, http.StatusBadGateway, "Upstream JS Decode Failed")
@@ -2062,8 +2168,10 @@ func (s *Server) proxyToHub(w http.ResponseWriter, r *http.Request, reqHost, req
 		return
 	}
 
-	// Branch C: GET 200 HTML -> auto-login CSRF injection + privacy_guard.js + strict CSP + minify + gzip
-	if r.Method == http.MethodGet && upResp.StatusCode == http.StatusOK && canDecodeUpCE && (pm == "text/html" || pm == "application/xhtml+xml") {
+	// Branch C: GET 200 HTML -> auto-login CSRF injection + privacy_guard.js + strict CSP + minify + gzip.
+	// Never patch or inject sessionToken into /static/artifacts/* HTML documents.
+	isArtifactReq := IsArtifactPath(r.URL.Path)
+	if !isArtifactReq && r.Method == http.MethodGet && upResp.StatusCode == http.StatusOK && canDecodeUpCE && (pm == "text/html" || pm == "application/xhtml+xml") {
 		if s.hooks.OnHTMLRequest != nil {
 			go s.hooks.OnHTMLRequest()
 		}
@@ -2181,7 +2289,11 @@ func (s *Server) proxyToHub(w http.ResponseWriter, r *http.Request, reqHost, req
 		}
 	}
 	if isHTML {
-		w.Header().Set("Content-Security-Policy", BuildStrictCSP(reqHost, reqPort))
+		if isArtifactReq {
+			w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
+		} else {
+			w.Header().Set("Content-Security-Policy", BuildStrictCSP(reqHost, reqPort))
+		}
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
@@ -2198,7 +2310,7 @@ func (s *Server) proxyToHub(w http.ResponseWriter, r *http.Request, reqHost, req
 		upResp.Header.Get("Content-Range") == "" &&
 		(upCE == "" || upCE == "identity") &&
 		IsCompressibleContentType(ct)
-	if isEligibleCompressible {
+	if isEligibleCompressible || upCE == "gzip" || upCE == "x-gzip" || upCE == "deflate" {
 		appendVaryHeader(w.Header(), "Accept-Encoding")
 	}
 	canGzip := acceptGzip && r.Method != http.MethodHead && isEligibleCompressible
@@ -2420,7 +2532,13 @@ func rewriteUpstreamLocation(loc string, hubPort int) string {
 		return s
 	}
 	h := strings.ToLower(u.Hostname())
-	if (u.Scheme == "http" || u.Scheme == "https") && (h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "0.0.0.0" || h == "::") {
+	isLocalHost := h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "0.0.0.0" || h == "::"
+	if !isLocalHost {
+		if ip := net.ParseIP(h); ip != nil && (ip.IsLoopback() || ip.IsUnspecified()) {
+			isLocalHost = true
+		}
+	}
+	if (u.Scheme == "http" || u.Scheme == "https") && isLocalHost {
 		if u.Port() == "" || u.Port() == strconv.Itoa(hubPort) {
 			escPath := u.EscapedPath()
 			if escPath == "" {
@@ -2437,6 +2555,20 @@ func rewriteUpstreamLocation(loc string, hubPort int) string {
 		}
 	}
 	return s
+}
+
+// hasUnsafePathSegments reports whether a request path contains dot segments ("." or ".."),
+// empty double-slash segments ("//"), or backslashes that could bypass exact-path routing or JS patching.
+func hasUnsafePathSegments(p string) bool {
+	if strings.ContainsRune(p, '\\') || strings.Contains(p, "//") {
+		return true
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "." || seg == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 // weakenETagForGzip converts a valid strong ETag ("tag") to a weak ETag (W/"tag") when downstream gzip

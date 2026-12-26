@@ -929,3 +929,18 @@ func TestHubEnvMergesDefaultsAndKnownHostsStripsIPv6Brackets(t *testing.T) {
 		t.Fatalf("KnownHostsEntry() = %q, want %q", got, want)
 	}
 }
+
+func TestRedactSecretsPrefixedEnvAndMixedEncoding(t *testing.T) {
+	fakeGH := "ghp" + "_1234567890abcdefghij1234567890"
+	in := "GITHUB_TOKEN=" + fakeGH + " MY_API_SECRET=s3cr3t http://127.0.0.1/%23t=abc123456789"
+	got := RedactSecrets(in)
+	for _, leaked := range []string{fakeGH, "s3cr3t", "abc123456789"} {
+		if strings.Contains(got, leaked) {
+			t.Fatalf("secret %q leaked in RedactSecrets output: %q", leaked, got)
+		}
+	}
+	args := RedactCLIArgs([]string{"--github-token", "ghp_secretval", "--other", "ok"})
+	if args[1] != "[REDACTED]" || args[3] != "ok" {
+		t.Fatalf("unexpected RedactCLIArgs result: %v", args)
+	}
+}

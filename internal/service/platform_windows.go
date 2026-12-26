@@ -15,6 +15,7 @@ import (
 	"golang.org/x/sys/windows/registry"
 
 	"github.com/hughcube/agy-hub/internal/config"
+	"github.com/hughcube/agy-hub/internal/fsguard"
 )
 
 const runKeyPath = `Software\Microsoft\Windows\CurrentVersion\Run`
@@ -29,59 +30,10 @@ func DetachConsoleForDaemon() {
 	_, _, _ = procFreeConsole.Call()
 }
 
-const (
-	ioReparseTagMountPoint = 0xA0000003
-	ioReparseTagSymlink    = 0xA000000C
-)
-
-func isWinReparsePoint(path string, leaf bool) bool {
-	p16, err := windows.UTF16PtrFromString(path)
-	if err == nil {
-		attrs, aerr := windows.GetFileAttributes(p16)
-		if aerr == nil && attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-			if leaf {
-				return true
-			}
-			// On ancestor directories, block NTFS junctions (mount points) and symlinks
-			// without breaking unrelated cloud-sync reparse placeholders.
-			var fd windows.Win32finddata
-			h, ferr := windows.FindFirstFile(p16, &fd)
-			if ferr != nil {
-				return true
-			}
-			_ = windows.FindClose(h)
-			return fd.Reserved0 == ioReparseTagSymlink || fd.Reserved0 == ioReparseTagMountPoint
-		}
-	}
-	if leaf {
-		fi, err := os.Lstat(path)
-		return err == nil && fi.Mode()&os.ModeSymlink != 0
-	}
-	return false
-}
-
 // isUnsafeLink returns true if path or any of its existing ancestor directories (below volume root)
 // is a Windows symlink or NTFS junction/reparse point.
 func isUnsafeLink(path string) bool {
-	clean := filepath.Clean(path)
-	if clean == "" || clean == "." {
-		return false
-	}
-	if abs, err := filepath.Abs(clean); err == nil {
-		clean = abs
-	}
-	cur := clean
-	for depth := 0; depth < 64; depth++ {
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return false // reached volume root cleanly
-		}
-		if isWinReparsePoint(cur, depth == 0) {
-			return true
-		}
-		cur = parent
-	}
-	return true // fail closed if path exceeds max traversal depth
+	return fsguard.IsUnsafeLink(path, false)
 }
 
 // InstanceLock holds a non-blocking exclusive OS file lock on lockPath.

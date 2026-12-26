@@ -264,7 +264,8 @@ func IconHeadTags() string {
 
 // PrivacyGuardCache compiles, minifies, pre-compresses, and optionally hot-reloads privacy_guard.js.
 type PrivacyGuardCache struct {
-	mu           sync.Mutex
+	mu           sync.Mutex // guards cached bundle snapshot only (never held across disk I/O or compression)
+	reloadMu     sync.Mutex // serializes override file reload/compile so concurrent reloads never overwrite out of order
 	allowedJSON  string
 	blockedJSON  string
 	overridePath string
@@ -298,55 +299,83 @@ func NewPrivacyGuardCache(allowedHosts, blockedHosts []string, overridePath stri
 	return c
 }
 
-// Get returns (rawJS, gzippedJS, sha12).
+// Get returns (rawJS, gzippedJS, sha12). Hot-reload disk I/O and compilation are serialized by
+// reloadMu outside c.mu so concurrent readers never observe out-of-order overwrites or deleted
+// override resurrection while embedded fast-path callers never wait on disk I/O.
 func (c *PrivacyGuardCache) Get() ([]byte, []byte, string) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	overridePath := c.overridePath
+	if overridePath == "" && c.raw != nil {
+		raw, gz, sha := c.raw, c.gz, c.sha12
+		c.mu.Unlock()
+		return raw, gz, sha
+	}
+	c.mu.Unlock()
 
-	if c.overridePath != "" {
+	c.reloadMu.Lock()
+	defer c.reloadMu.Unlock()
+
+	c.mu.Lock()
+	curRaw, curGZ, curSHA := c.raw, c.gz, c.sha12
+	curFromOverride := c.fromOverride
+	curMtime, curSize := c.lastMtime, c.lastSize
+	curBadMtime, curBadSize := c.lastBadMtime, c.lastBadSize
+	c.mu.Unlock()
+
+	if overridePath != "" {
 		// Single-fd non-following open (O_NOFOLLOW|O_NONBLOCK / FILE_FLAG_OPEN_REPARSE_POINT) eliminates TOCTOU & FIFO hang.
-		f, oerr := openRegularNoFollow(c.overridePath)
+		f, oerr := openRegularNoFollow(overridePath)
 		if oerr != nil {
 			if os.IsNotExist(oerr) {
-				if c.fromOverride {
+				if curFromOverride {
 					// Override file was deleted: reset cache so we cleanly fall back to embeddedPrivacyGuardJS.
-					c.raw = nil
-					c.gz = nil
-					c.sha12 = ""
-					c.fromOverride = false
-					c.lastMtime = 0
-					c.lastSize = 0
-					c.lastBadMtime = 0
-					c.lastBadSize = 0
+					c.mu.Lock()
+					if c.fromOverride {
+						c.raw = nil
+						c.gz = nil
+						c.sha12 = ""
+						c.fromOverride = false
+						c.lastMtime = 0
+						c.lastSize = 0
+						c.lastBadMtime = 0
+						c.lastBadSize = 0
+					}
+					c.mu.Unlock()
+					curRaw = nil
 				}
 			} else {
-				slog.Warn("failed to open privacy_guard.js override; keeping last valid bundle", "path", c.overridePath, "error", oerr)
+				slog.Warn("failed to open privacy_guard.js override; keeping last valid bundle", "path", overridePath, "error", oerr)
 			}
 		} else {
 			st, serr := f.Stat()
 			if serr != nil || !st.Mode().IsRegular() {
 				_ = f.Close()
-				slog.Warn("invalid privacy_guard.js override fd; keeping last valid bundle", "path", c.overridePath, "error", serr)
+				slog.Warn("invalid privacy_guard.js override fd; keeping last valid bundle", "path", overridePath, "error", serr)
 			} else {
 				mt := st.ModTime().UnixNano()
 				sz := st.Size()
 				// Short-circuit both unchanged active override AND unchanged bad override (even when active bundle is embedded fallback).
-				if c.raw != nil && ((c.fromOverride && mt == c.lastMtime && sz == c.lastSize) || (mt == c.lastBadMtime && sz == c.lastBadSize)) {
+				if curRaw != nil && ((curFromOverride && mt == curMtime && sz == curSize) || (mt == curBadMtime && sz == curBadSize)) {
 					_ = f.Close()
-					return c.raw, c.gz, c.sha12
+					return curRaw, curGZ, curSHA
 				}
 				const maxGuardBytes = 4 * 1024 * 1024
 				b, rerr := io.ReadAll(io.LimitReader(f, maxGuardBytes+1))
 				_ = f.Close()
 				if rerr != nil || len(b) > maxGuardBytes {
+					c.mu.Lock()
 					c.lastBadMtime = mt
 					c.lastBadSize = sz
-					slog.Warn("failed to read privacy_guard.js override; keeping last valid bundle", "path", c.overridePath, "error", rerr)
+					c.mu.Unlock()
+					slog.Warn("failed to read privacy_guard.js override; keeping last valid bundle", "path", overridePath, "error", rerr)
 				} else if raw, gz, sha12, cerr := c.compileChecked(b); cerr != nil {
+					c.mu.Lock()
 					c.lastBadMtime = mt
 					c.lastBadSize = sz
-					slog.Warn("invalid privacy_guard.js override; keeping last valid bundle", "path", c.overridePath, "error", cerr)
+					c.mu.Unlock()
+					slog.Warn("invalid privacy_guard.js override; keeping last valid bundle", "path", overridePath, "error", cerr)
 				} else {
+					c.mu.Lock()
 					c.raw = raw
 					c.gz = gz
 					c.sha12 = sha12
@@ -355,25 +384,30 @@ func (c *PrivacyGuardCache) Get() ([]byte, []byte, string) {
 					c.lastSize = sz
 					c.lastBadMtime = 0
 					c.lastBadSize = 0
-					return c.raw, c.gz, c.sha12
+					c.mu.Unlock()
+					return raw, gz, sha12
 				}
 			}
 		}
 	}
 
-	if c.raw != nil {
-		return c.raw, c.gz, c.sha12
+	if curRaw != nil {
+		return curRaw, curGZ, curSHA
 	}
-	if raw, gz, sha12, err := c.compileChecked(embeddedPrivacyGuardJS); err == nil {
+	raw, gz, sha12, err := c.compileChecked(embeddedPrivacyGuardJS)
+	if err != nil {
+		raw, gz, sha12 = c.compileFallback(embeddedPrivacyGuardJS)
+	}
+	c.mu.Lock()
+	if c.raw == nil {
 		c.raw = raw
 		c.gz = gz
 		c.sha12 = sha12
 		c.fromOverride = false
-		return c.raw, c.gz, c.sha12
 	}
-	c.compile(embeddedPrivacyGuardJS)
-	c.fromOverride = false
-	return c.raw, c.gz, c.sha12
+	outRaw, outGZ, outSHA := c.raw, c.gz, c.sha12
+	c.mu.Unlock()
+	return outRaw, outGZ, outSHA
 }
 
 func (c *PrivacyGuardCache) compileChecked(tpl []byte) ([]byte, []byte, string, error) {
@@ -408,13 +442,11 @@ func (c *PrivacyGuardCache) compileChecked(tpl []byte) ([]byte, []byte, string, 
 	return minJS, GzipBest(minJS), shaHex(minJS, 12), nil
 }
 
-func (c *PrivacyGuardCache) compile(tpl []byte) {
+func (c *PrivacyGuardCache) compileFallback(tpl []byte) ([]byte, []byte, string) {
 	s := string(tpl)
 	s = strings.ReplaceAll(s, "__AGY_ALLOWED_HOSTS__", c.allowedJSON)
 	s = strings.ReplaceAll(s, "__AGY_BLOCKED_HOSTS__", c.blockedJSON)
 	minJS := MinifyJS([]byte(s))
 	minJS = scriptCloseTagRe.ReplaceAll(minJS, []byte(`<\/script`))
-	c.raw = minJS
-	c.gz = GzipBest(minJS)
-	c.sha12 = shaHex(minJS, 12)
+	return minJS, GzipBest(minJS), shaHex(minJS, 12)
 }

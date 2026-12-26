@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hughcube/agy-hub/internal/config"
@@ -108,16 +109,17 @@ type Coordinator struct {
 	tokens      map[string]*confirmEntry
 	cidCooldown map[string]time.Time
 
-	l1Mu         sync.Mutex
-	l1Gen        uint64
-	l1TS         time.Time
-	l1CIDs       []string
-	l1CurCache   map[string]l1CurEntry
-	l1Refreshing bool
-	l1Pending    []string
+	l1Mu            sync.Mutex
+	l1Gen           uint64
+	l1TS            time.Time
+	l1CIDs          []string
+	l1CurCache      map[string]l1CurEntry
+	l1Refreshing    bool
+	l1Pending       []string
+	l1BlockInFlight *l1BlockFlight
 
 	// Optional desktop notification toggle (enabled by default).
-	desktopNotify bool
+	desktopNotify atomic.Bool
 
 	// Optional test hooks (nil uses production behavior).
 	notifyFn           func(cid string, pid int)
@@ -134,11 +136,16 @@ type l1CurEntry struct {
 	locked bool
 }
 
+type l1BlockFlight struct {
+	done       chan struct{}
+	scannedSet map[string]bool
+}
+
 func NewCoordinator(paths *config.ResolvedPaths, cb Callbacks) *Coordinator {
 	convsDir := paths.ConversationsDir
 	presenceDir := paths.PresenceDir
 	daemonDir := filepath.Join(filepath.Dir(convsDir), "daemon")
-	return &Coordinator{
+	c := &Coordinator{
 		convsDir:    convsDir,
 		presenceDir: presenceDir,
 		daemonDir:   daemonDir,
@@ -148,19 +155,18 @@ func NewCoordinator(paths *config.ResolvedPaths, cb Callbacks) *Coordinator {
 			Transport: &http.Transport{Proxy: nil},
 			Timeout:   4 * time.Second,
 		},
-		inspectSem:    make(chan struct{}, 2),
-		tokens:        map[string]*confirmEntry{},
-		cidCooldown:   map[string]time.Time{},
-		l1CurCache:    map[string]l1CurEntry{},
-		desktopNotify: true,
+		inspectSem:  make(chan struct{}, 2),
+		tokens:      map[string]*confirmEntry{},
+		cidCooldown: map[string]time.Time{},
+		l1CurCache:  map[string]l1CurEntry{},
 	}
+	c.desktopNotify.Store(true)
+	return c
 }
 
 // SetDesktopNotify controls whether a desktop notification is displayed after a standalone CLI is taken over.
 func (c *Coordinator) SetDesktopNotify(enabled bool) {
-	c.execMu.Lock()
-	c.desktopNotify = enabled
-	c.execMu.Unlock()
+	c.desktopNotify.Store(enabled)
 }
 
 func (c *Coordinator) lockPathForCID(cid string) string {
@@ -557,34 +563,102 @@ func (c *Coordinator) L1LockSnapshot(candidateCIDs []string, currentCID string, 
 		c.triggerL1BackgroundRefresh(staleCands)
 		staleTriggered = true
 	} else {
-		lockedList = c.scanLockedCIDs(candidateCIDs)
-		nowScan := time.Now()
-		lockedSet := make(map[string]bool, len(lockedList))
-		for _, id := range lockedList {
-			lockedSet[id] = true
-		}
-		scannedSet := make(map[string]bool, min(len(candidateCIDs), MaxL1LockScan))
-		for _, id := range candidateCIDs[:min(len(candidateCIDs), MaxL1LockScan)] {
-			if IsValidCID(id) {
-				scannedSet[id] = true
+		// Singleflight guard for blocking L1 scans so concurrent expired callers share one scan,
+		// while still rescanning if invalidated mid-flight or supplementing any uncovered candidate CIDs.
+		for attempt := 0; attempt < 2; attempt++ {
+			c.l1Mu.Lock()
+			genBefore = c.l1Gen
+			tsBefore = c.l1TS
+			flight := c.l1BlockInFlight
+			if flight == nil {
+				flight = &l1BlockFlight{done: make(chan struct{})}
+				c.l1BlockInFlight = flight
+				c.l1Mu.Unlock()
+
+				func() {
+					defer func() {
+						c.l1Mu.Lock()
+						if c.l1BlockInFlight == flight {
+							c.l1BlockInFlight = nil
+						}
+						c.l1Mu.Unlock()
+						close(flight.done)
+					}()
+					scanned := c.scanLockedCIDs(candidateCIDs)
+					nowScan := time.Now()
+					lockedSet := make(map[string]bool, len(scanned))
+					for _, id := range scanned {
+						lockedSet[id] = true
+					}
+					scannedSet := make(map[string]bool, min(len(candidateCIDs), MaxL1LockScan))
+					for _, id := range candidateCIDs[:min(len(candidateCIDs), MaxL1LockScan)] {
+						if IsValidCID(id) {
+							scannedSet[id] = true
+						}
+					}
+					flight.scannedSet = scannedSet
+					lockedList = scanned
+					c.l1Mu.Lock()
+					if c.l1Gen == genBefore && c.l1TS.Equal(tsBefore) {
+						c.l1TS = nowScan
+						c.l1CIDs = make([]string, len(scanned))
+						copy(c.l1CIDs, scanned)
+						for id := range scannedSet {
+							c.l1CurCache[id] = l1CurEntry{ts: nowScan, locked: lockedSet[id]}
+						}
+						c.pruneL1CurCacheLocked(nowScan, 256)
+						if curValid && scannedSet[curS] {
+							curEntry = c.l1CurCache[curS]
+							hasCurEntry = true
+						}
+						tsBefore = nowScan
+					}
+					c.l1Mu.Unlock()
+				}()
+				break
 			}
-		}
-		c.l1Mu.Lock()
-		if c.l1Gen == genBefore && c.l1TS.Equal(tsBefore) {
-			c.l1TS = nowScan
-			c.l1CIDs = make([]string, len(lockedList))
-			copy(c.l1CIDs, lockedList)
-			for id := range scannedSet {
-				c.l1CurCache[id] = l1CurEntry{ts: nowScan, locked: lockedSet[id]}
+			c.l1Mu.Unlock()
+			<-flight.done
+
+			c.l1Mu.Lock()
+			invalidated := c.l1Gen != genBefore || c.l1TS.IsZero()
+			if !invalidated {
+				lockedList = make([]string, len(c.l1CIDs))
+				copy(lockedList, c.l1CIDs)
+				curEntry, hasCurEntry = c.l1CurCache[curS]
+				tsBefore = c.l1TS
 			}
-			c.pruneL1CurCacheLocked(nowScan, 256)
-			if curValid && scannedSet[curS] {
-				curEntry = c.l1CurCache[curS]
-				hasCurEntry = true
+			c.l1Mu.Unlock()
+
+			if invalidated {
+				// Cache was invalidated while waiting; retry once to get a fresh scan instead of returning empty.
+				continue
 			}
-			tsBefore = nowScan
+
+			// Supplement any caller-specific candidate CIDs that were not covered by the shared flight.
+			var missing []string
+			for _, id := range candidateCIDs[:min(len(candidateCIDs), MaxL1LockScan)] {
+				if IsValidCID(id) && !flight.scannedSet[id] {
+					missing = append(missing, id)
+				}
+			}
+			if len(missing) > 0 {
+				extraLocked := c.scanLockedCIDs(missing)
+				if len(extraLocked) > 0 {
+					seen := make(map[string]bool, len(lockedList)+len(extraLocked))
+					for _, id := range lockedList {
+						seen[id] = true
+					}
+					for _, id := range extraLocked {
+						if !seen[id] && len(lockedList) < MaxL1LockScan {
+							lockedList = append(lockedList, id)
+							seen[id] = true
+						}
+					}
+				}
+			}
+			break
 		}
-		c.l1Mu.Unlock()
 	}
 
 	if !curValid {
@@ -743,9 +817,8 @@ func splitCmdlineArgs(cmdline string) []string {
 }
 
 // isBenignExtraOwner reports whether a non-CLI extra handle returned by Windows Restart Manager
-// is safe to ignore (strictly fail-closed: rejects nil identity, any agy process,
-// or any IDE/Electron/shared-server process; allows empty cmdline only for known trusted Windows
-// system AV/indexer binaries whose PPL/SYSTEM protection prevents reading CommandLine).
+// is safe to ignore (strictly fail-closed allowlist: only known Windows AV/indexer binaries are
+// tolerated, rejecting nil identity, any agy process, or any IDE/Electron/unknown third-party process).
 func isBenignExtraOwner(ident *procutil.ProcessIdentity, cliServerPIDs map[int]bool) bool {
 	if ident == nil {
 		return false
@@ -753,7 +826,8 @@ func isBenignExtraOwner(ident *procutil.ProcessIdentity, cliServerPIDs map[int]b
 	if cliServerPIDs[ident.PID] {
 		return false
 	}
-	if ident.ExeName == "" || ident.ExeName == "agy" || ident.ExeName == "agy.exe" {
+	lowExe := strings.ToLower(strings.TrimSpace(ident.ExeName))
+	if lowExe == "" || lowExe == "agy" || lowExe == "agy.exe" {
 		return false
 	}
 	cmd := strings.TrimSpace(ident.Cmdline)
@@ -761,12 +835,17 @@ func isBenignExtraOwner(ident *procutil.ProcessIdentity, cliServerPIDs map[int]b
 		return isTrustedWindowsSystemScanner(ident.ExeName, ident.ExePath)
 	}
 	low := strings.ToLower(cmd)
-	for _, h := range []string{"--hub", "--server", "cli-server", "--type=", "electron", "antigravity.exe", "antigravity.app", "code.exe", "vscode"} {
+	for _, h := range []string{"--hub", "--server", "cli-server", "--type=", "electron", "antigravity.exe", "antigravity.app", "code.exe", "vscode", "cursor.exe", "windsurf.exe"} {
 		if strings.Contains(low, h) {
 			return false
 		}
 	}
-	return true
+	switch lowExe {
+	case "msmpeng.exe", "mpdefendercoreservice.exe", "searchindexer.exe", "searchprotocolhost.exe", "searchfilterhost.exe":
+		return true
+	default:
+		return false
+	}
 }
 
 func isTrustedWindowsSystemScanner(exeName, exePath string) bool {
@@ -854,7 +933,10 @@ var knownValueFlags = map[string]bool{
 }
 
 func cmdlineHasSubcommand(cmdline, sub string) bool {
-	fields := splitCmdlineArgs(cmdline)
+	return argsHaveSubcommand(splitCmdlineArgs(cmdline), sub)
+}
+
+func argsHaveSubcommand(fields []string, sub string) bool {
 	target := strings.ToLower(strings.TrimSpace(sub))
 	if target == "" {
 		return false
@@ -907,7 +989,11 @@ func ClassifyProcessBloodline(ident *procutil.ProcessIdentity, dinfo *daemonFile
 	if strings.Contains(low, "--hub") || (dinfo != nil && strings.EqualFold(dinfo.SubclientType, "hub")) {
 		return "hub_other", "locked by another Hub process"
 	}
-	if strings.Contains(low, "--server") || strings.Contains(low, "cli-server") || cmdlineHasSubcommand(cmd, "server") {
+	hasServerSub := cmdlineHasSubcommand(cmd, "server")
+	if len(ident.Args) > 0 {
+		hasServerSub = argsHaveSubcommand(ident.Args, "server")
+	}
+	if strings.Contains(low, "--server") || strings.Contains(low, "cli-server") || hasServerSub {
 		return "cli_shared_server", "locked by shared CLI server (refusing takeover)"
 	}
 	ideHints := []string{"--type=", "electron", "antigravity.exe", "antigravity.app", "code.exe", "vscode"}
@@ -1328,37 +1414,19 @@ func (c *Coordinator) inspectInner(ctx context.Context, cid string, epochBefore 
 			targetDaemon = byPID[targetPID]
 		}
 	} else {
-		// Fallback when OS owner query is unsupported: probe live CLI daemons for cid ownership.
-		var matches []*daemonFileInfo
-		for i := range daemons {
-			d := &daemons[i]
-			if d.PID == hubPID || d.PID == selfPID || !strings.EqualFold(d.SubclientType, "cli") || d.HTTPPort <= 0 || d.HTTPPort > 65535 || d.CSRFToken == "" {
-				continue
-			}
-			if resp, err := c.cliRPCPost(ctx, d.HTTPPort, d.CSRFToken, "GetAllCascadeTrajectories", map[string]any{}); err == nil {
-				if sums, ok := resp["trajectorySummaries"].(map[string]any); ok {
-					if _, has := sums[cid]; has {
-						matches = append(matches, d)
-					}
-				}
-			}
+		// Fail-Closed: when OS lock ownership inspection is unavailable (e.g. unsupported FS or
+		// unreadable /proc/locks), never fall back to daemon trajectory history summaries, which
+		// can match an innocent CLI while an IDE/shared server actually holds the lock.
+		return 200, map[string]any{
+			"ok":           true,
+			"cid":          cid,
+			"lock_held":    true,
+			"can_takeover": false,
+			"owner_kind":   "os_lock_unsupported",
+			"block_reason": "OS lock ownership inspection is unavailable; refusing takeover (fail-closed)",
+			"risk_level":   "blocked",
+			"hub_impact":   c.buildHubImpact(cid, nil),
 		}
-		if len(matches) > 1 {
-			return 200, map[string]any{
-				"ok": true, "cid": cid, "lock_held": true, "can_takeover": false,
-				"owner_kind": "ambiguous_multi_owner", "block_reason": "multiple CLI processes own this conversation",
-				"risk_level": "blocked", "hub_impact": c.buildHubImpact(cid, nil),
-			}
-		}
-		if len(matches) == 0 {
-			return 200, map[string]any{
-				"ok": true, "cid": cid, "lock_held": true, "can_takeover": false,
-				"owner_kind": "unknown", "block_reason": "no matching standalone CLI process found",
-				"risk_level": "blocked", "hub_impact": c.buildHubImpact(cid, nil),
-			}
-		}
-		targetDaemon = matches[0]
-		targetPID = targetDaemon.PID
 	}
 
 	ident := c.getProcessIdentity(targetPID)
@@ -1609,9 +1677,33 @@ func (c *Coordinator) Execute(ctx context.Context, cid, confirmToken string, all
 	// Capture daemon file lstat before termination for safe post-exit cleanup.
 	preDaemonFI, _ := os.Lstat(entry.DaemonFile)
 
-	// Terminate verified process with pre-kill RPC verification + takeover event receipt.
+	// Terminate verified process with pre-kill lock ownership + RPC verification + takeover event receipt.
 	var eventPath string
 	preKill := func() (bool, string, map[string]any) {
+		// Re-verify OS lock ownership immediately before termination (fail-closed if OS lock query
+		// is unavailable so we never terminate entry.PID without proving it still holds the lock).
+		sup, owners := c.findLockOwners(c.lockPathForCID(cidS), []int{entry.PID})
+		if !sup {
+			return false, "state_drifted", map[string]any{"detail": "OS lock ownership inspection unavailable before termination; refusing takeover"}
+		}
+		hubPID := c.getHubPID()
+		selfPID := os.Getpid()
+		entryStillOwns := false
+		for _, op := range owners {
+			if op == entry.PID {
+				entryStillOwns = true
+				continue
+			}
+			if op == hubPID || op == selfPID {
+				continue
+			}
+			if runtime.GOOS != "windows" || !isBenignExtraOwner(c.getProcessIdentity(op), c.getCLIServerPIDs()) {
+				return false, "state_drifted", map[string]any{"detail": "another process now holds the conversation lock; re-inspect required"}
+			}
+		}
+		if !entryStillOwns {
+			return false, "state_drifted", map[string]any{"detail": "target CLI no longer holds the conversation lock; re-inspect required"}
+		}
 		ok, reason, extra := c.finalVerifyAndQuiesce(ctx, entry, allowCancelRunning)
 		if !ok {
 			return false, reason, extra
@@ -1652,7 +1744,7 @@ func (c *Coordinator) Execute(ctx context.Context, cid, confirmToken string, all
 		cliStopped = true
 	}
 
-	// Wait up to LockReleaseWait for external lock release.
+	// Wait up to LockReleaseWait for external lock release (honoring ctx cancellation).
 	released := false
 	deadline := time.Now().Add(LockReleaseWait)
 	for time.Now().Before(deadline) {
@@ -1660,7 +1752,11 @@ func (c *Coordinator) Execute(ctx context.Context, cid, confirmToken string, all
 			released = true
 			break
 		}
-		time.Sleep(100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			deadline = time.Time{}
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
 	if !released {
 		_, owners := c.findLockOwners(c.lockPathForCID(cidS), nil)
@@ -1685,7 +1781,7 @@ func (c *Coordinator) Execute(ctx context.Context, cid, confirmToken string, all
 	if cliStopped {
 		if c.notifyFn != nil {
 			c.notifyFn(cidS, entry.PID)
-		} else if c.desktopNotify {
+		} else if c.desktopNotify.Load() {
 			notifyDesktopTakeover(cidS, entry.PID)
 		}
 	}
@@ -1754,6 +1850,19 @@ func (c *Coordinator) Execute(ctx context.Context, cid, confirmToken string, all
 	knownStale := (hubLoaded || entry.HubLoadedCID) && (entry.HubStaleSteps > 0 || curSnapStale > 0)
 	unverifiableFresh := hubLoaded && (dbSteps == nil || refreshFailed)
 	needRestart := forceHubRestart || stepsStale || knownStale || unverifiableFresh
+
+	// Fail-Closed: if Hub has not loaded the conversation and both PrewarmCID and RefreshAndInspect failed,
+	// do not silently report 200 success.
+	if !hubLoaded && !prewarmedTarget && refreshFailed {
+		return 503, map[string]any{
+			"ok":            false,
+			"reason":        "sync_failed_after_unlock",
+			"cli_stopped":   cliStopped,
+			"lock_released": true,
+			"db_step_count": dbSteps,
+			"detail":        "CLI lock released, but syncing conversation into Hub failed; refresh shortly",
+		}
+	}
 
 	if !needRestart || c.cb.RequestHubRestart == nil {
 		c.recordCIDCooldown(cidS)

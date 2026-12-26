@@ -12,31 +12,12 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/hughcube/agy-hub/internal/fsguard"
 )
 
 func isUnsafeLink(path string, rejectHardlink bool) bool {
-	p16, err := windows.UTF16PtrFromString(path)
-	if err != nil {
-		return true
-	}
-	attrs, err := windows.GetFileAttributes(p16)
-	if err != nil {
-		return false
-	}
-	if attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-		return true
-	}
-	if rejectHardlink && attrs&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
-		h, err := windows.CreateFile(p16, 0, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
-		if err == nil {
-			defer windows.CloseHandle(h)
-			var info windows.ByHandleFileInformation
-			if windows.GetFileInformationByHandle(h, &info) == nil && info.NumberOfLinks > 1 {
-				return true
-			}
-		}
-	}
-	return false
+	return fsguard.IsUnsafeLink(path, rejectHardlink)
 }
 
 const maxPrivateKeyBytes = 64 * 1024
@@ -97,41 +78,77 @@ func currentWindowsSID() string {
 	return u.User.Sid.String()
 }
 
-func lockKeyACLWindows(keyPath string, allowReset bool) error {
-	sid := currentWindowsSID()
-	principal := ""
-	if sid != "" {
-		principal = "*" + sid
-	} else {
-		dom := strings.TrimSpace(os.Getenv("USERDOMAIN"))
-		usr := strings.TrimSpace(os.Getenv("USERNAME"))
-		if dom != "" && usr != "" {
-			principal = dom + `\` + usr
-		} else {
-			principal = usr
-		}
-	}
-	if principal == "" {
-		return fmt.Errorf("unable to resolve current Windows user identity for ACL hardening")
-	}
+func lockKeyACLUnix(_ string) error { return nil }
 
-	if allowReset {
-		icacls := resolveWinSystemExe(`System32\icacls.exe`, "icacls")
-		r1 := exec.Command(icacls, keyPath, "/L", "/reset")
-		r1.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
-		if out1, err1 := r1.CombinedOutput(); err1 != nil {
-			slog.Warn("icacls /reset failed; falling back to PowerShell SetAccessControl",
-				"path", keyPath, "error", err1, "output", strings.TrimSpace(string(out1)))
-		} else {
-			r2 := exec.Command(icacls, keyPath, "/L", "/inheritance:r", "/grant:r", principal+":(R,W,D)")
-			r2.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
-			if out2, err2 := r2.CombinedOutput(); err2 != nil {
-				slog.Warn("icacls /grant failed; falling back to PowerShell SetAccessControl",
-					"path", keyPath, "error", err2, "output", strings.TrimSpace(string(out2)))
-			} else {
-				return nil
-			}
-		}
+func lockKeyACLNative(keyPath string) error {
+	tok := windows.GetCurrentProcessToken()
+	u, err := tok.GetTokenUser()
+	if err != nil || u == nil || u.User.Sid == nil {
+		return fmt.Errorf("resolve current user SID: %w", err)
+	}
+	ea := []windows.EXPLICIT_ACCESS{
+		{
+			AccessPermissions: windows.FILE_GENERIC_READ | windows.FILE_GENERIC_WRITE | windows.DELETE,
+			AccessMode:        windows.SET_ACCESS,
+			Inheritance:       windows.NO_INHERITANCE,
+			Trustee: windows.TRUSTEE{
+				TrusteeForm:  windows.TRUSTEE_IS_SID,
+				TrusteeType:  windows.TRUSTEE_IS_USER,
+				TrusteeValue: windows.TrusteeValueFromSID(u.User.Sid),
+			},
+		},
+	}
+	acl, err := windows.ACLFromEntries(ea, nil)
+	if err != nil {
+		return fmt.Errorf("build exclusive DACL: %w", err)
+	}
+	// Open without following reparse points so SetSecurityInfo atomically hardens the exact regular file handle.
+	p16, err := windows.UTF16PtrFromString(keyPath)
+	if err != nil {
+		return err
+	}
+	h, err := windows.CreateFile(
+		p16,
+		windows.WRITE_DAC|windows.READ_CONTROL,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(h)
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		return err
+	}
+	if info.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) != 0 {
+		return fmt.Errorf("refusing to set DACL on reparse point or directory: %s", keyPath)
+	}
+	if err := windows.SetSecurityInfo(
+		h,
+		windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		nil,
+		nil,
+		acl,
+		nil,
+	); err != nil {
+		return fmt.Errorf("SetSecurityInfo: %w", err)
+	}
+	return nil
+}
+
+func lockKeyACLWindows(keyPath string, _ bool) error {
+	// Primary path: atomic Win32 handle-based PROTECTED_DACL_SECURITY_INFORMATION (no child process,
+	// no icacls /L inheritance-copy quirk, and zero TOCTOU / intermediate reset window).
+	if err := lockKeyACLNative(keyPath); err == nil {
+		return nil
+	} else {
+		slog.Warn("native Win32 DACL hardening failed; falling back to PowerShell SetAccessControl",
+			"path", keyPath, "error", err)
 	}
 
 	psExe := resolveWinSystemExe(`System32\WindowsPowerShell\v1.0\powershell.exe`, "powershell")

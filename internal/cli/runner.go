@@ -69,12 +69,22 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 	closeLogs := service.SetupLogger(cfg, paths, !daemonMode)
 	startedAt := float64(time.Now().UnixNano()) / 1e9
 	_ = service.WritePIDFile(paths, os.Getpid())
+	consumedRestartID := strings.TrimSpace(os.Getenv("AGY_HUB_CONSUMED_RESTART_ID"))
+	if consumedRestartID != "" {
+		_ = os.Unsetenv("AGY_HUB_CONSUMED_RESTART_ID")
+	}
 	// Only remove stale stop.flag / restart.flag (>1s old) to avoid racing with an immediate external command.
 	if st, err := os.Lstat(paths.StopFlag); err == nil && !service.IsUnsafeLink(paths.StopFlag) && st.Mode().IsRegular() && time.Since(st.ModTime()) > time.Second {
 		_ = os.Remove(paths.StopFlag)
 	}
-	if st, err := os.Lstat(paths.RestartFlag); err == nil && !service.IsUnsafeLink(paths.RestartFlag) && st.Mode().IsRegular() && time.Since(st.ModTime()) > time.Second {
-		_ = os.Remove(paths.RestartFlag)
+	if st, err := os.Lstat(paths.RestartFlag); err == nil && !service.IsUnsafeLink(paths.RestartFlag) && st.Mode().IsRegular() {
+		if time.Since(st.ModTime()) > time.Second {
+			_ = service.RemoveFileWithRetry(paths.RestartFlag)
+		} else if consumedRestartID != "" {
+			if req := service.ReadRestartFlag(paths); req != nil && req.RequestID == consumedRestartID {
+				_ = service.RemoveFileWithRetry(paths.RestartFlag)
+			}
+		}
 	}
 
 	slog.Info("agy-hub daemon starting",
@@ -336,6 +346,10 @@ waitLoop:
 				break waitLoop
 			}
 			if req := service.ReadRestartFlag(paths); req != nil {
+				if consumedRestartID != "" && req.RequestID == consumedRestartID {
+					_ = service.RemoveFileWithRetry(paths.RestartFlag)
+					continue
+				}
 				if st, serr := os.Lstat(paths.RestartFlag); serr == nil && !service.IsUnsafeLink(paths.RestartFlag) && st.Mode().IsRegular() && st.Size() <= 64*1024 {
 					restartFlagBytes, _ = os.ReadFile(paths.RestartFlag)
 				}
@@ -386,14 +400,16 @@ waitLoop:
 	if !service.IsUnsafeLink(paths.PIDFile) {
 		_ = os.Remove(paths.PIDFile)
 	}
-	if !service.IsUnsafeLink(paths.StopFlag) {
+	// Only remove stop.flag when we are actually stopping (never during self-handoff, where a concurrent
+	// `agy-hub stop` could drop stop.flag right before handoff and must win over restart).
+	if restartReq == nil && !service.IsUnsafeLink(paths.StopFlag) {
 		_ = os.Remove(paths.StopFlag)
 	}
 	if !service.IsUnsafeLink(paths.RestartFlag) {
 		if len(restartFlagBytes) == 0 {
-			_ = os.Remove(paths.RestartFlag)
+			_ = service.RemoveFileWithRetry(paths.RestartFlag)
 		} else if cur, err := os.ReadFile(paths.RestartFlag); err == nil && string(cur) == string(restartFlagBytes) {
-			_ = os.Remove(paths.RestartFlag)
+			_ = service.RemoveFileWithRetry(paths.RestartFlag)
 		}
 	}
 	lock.Release()
@@ -406,6 +422,9 @@ waitLoop:
 
 	// Safe self-handoff restart after releasing lock and log file handles (avoids Windows file-lock conflicts).
 	if restartReq != nil {
+		if restartReq.RequestID != "" {
+			_ = os.Setenv("AGY_HUB_CONSUMED_RESTART_ID", restartReq.RequestID)
+		}
 		handoffArgs := buildHandoffRunArgs(rawRunArgs, paths, restartReq)
 		var lastErr string
 		for attempt := 0; attempt < 3; attempt++ {

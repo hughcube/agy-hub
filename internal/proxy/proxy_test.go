@@ -80,6 +80,7 @@ func newTestProxyServer(t *testing.T, upstreamHandler http.HandlerFunc) (*Server
 			return 200, map[string]any{"ok": true, "cid": cid, "token_ok": tok != ""}
 		},
 	})
+	t.Cleanup(func() { srv.Stop(context.Background()) })
 	return srv, up, auth
 }
 
@@ -2645,5 +2646,120 @@ func TestAuthStoreRollbackCooldownOnUpstream500(t *testing.T) {
 	}
 	if got := auth.EnsureSessionTokenCtx(context.Background(), true, true); got != "tok-2" {
 		t.Fatalf("expected cooldown rollback to allow immediate retry and return tok-2, got %q", got)
+	}
+}
+
+func TestHardeningRegressions_ArtifactHTML_NoFallbackCSRF_VaryGzip_MethodOverride(t *testing.T) {
+	var seenOverride atomic.Bool
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-HTTP-Method-Override") != "" || r.Header.Get("X-Method-Override") != "" {
+			seenOverride.Store(true)
+		}
+		switch r.URL.Path {
+		case "/static/artifacts/report.html":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<html><head></head><body><script>window.__APP_CONFIG__={"csrfToken":"old"};</script></body></html>`))
+		case "/plain-no-config":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<html><head></head><body>{"csrfToken":"literal"}</body></html>`))
+		case "/symbols-icons/a.svg":
+			w.Header().Set("Content-Type", "image/svg+xml")
+			w.Header().Set("Content-Encoding", "gzip")
+			_, _ = w.Write(assets.GzipBest([]byte(`<svg xmlns="http://www.w3.org/2000/svg"><circle r="10"/></svg>`)))
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer up.Close()
+	u, _ := url.Parse(up.URL)
+	port, _ := strconv.Atoi(u.Port())
+
+	cfg := config.Default()
+	cfg.HubHost = "127.0.0.1"
+	cfg.HubPort = port
+	auth := NewAuthStore("127.0.0.1", port)
+	auth.SetSessionForTest("super-secret-session-tok")
+	srv := NewServer(cfg, &config.ResolvedPaths{}, auth, Hooks{})
+
+	// 1. /static/artifacts/*.html (including dot-segment / duplicate-slash / mixed-case variants)
+	// must NOT receive sessionToken and MUST get strict sandbox CSP.
+	for _, artPath := range []string{
+		"/static/artifacts/report.html",
+		"/./static/artifacts/report.html",
+		"/static//artifacts/report.html",
+		"/Static/Artifacts/report.html",
+	} {
+		if !IsArtifactPath(artPath) {
+			t.Fatalf("IsArtifactPath(%q) = false, want true", artPath)
+		}
+	}
+	reqArt := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4401/static/artifacts/report.html", nil)
+	reqArt.Host = "127.0.0.1:4401"
+	reqArt.Header.Set("X-HTTP-Method-Override", "POST")
+	recArt := httptest.NewRecorder()
+	srv.ServeHTTP(recArt, reqArt)
+	if recArt.Code != 200 {
+		t.Fatalf("expected 200 for artifact HTML, got %d", recArt.Code)
+	}
+	if strings.Contains(recArt.Body.String(), "super-secret-session-tok") {
+		t.Fatal("sessionToken leaked into /static/artifacts/ HTML")
+	}
+	if gotCSP := recArt.Header().Get("Content-Security-Policy"); !strings.Contains(gotCSP, "sandbox") {
+		t.Fatalf("expected sandbox CSP for artifact HTML, got %q", gotCSP)
+	}
+	if seenOverride.Load() {
+		t.Fatal("expected X-HTTP-Method-Override to be stripped before reaching upstream")
+	}
+
+	// 2. HTML without window.__APP_CONFIG__ must never fall back to global csrfToken injection.
+	reqPlain := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4401/plain-no-config", nil)
+	reqPlain.Host = "127.0.0.1:4401"
+	recPlain := httptest.NewRecorder()
+	srv.ServeHTTP(recPlain, reqPlain)
+	if strings.Contains(recPlain.Body.String(), "super-secret-session-tok") {
+		t.Fatal("sessionToken leaked via global fallback into HTML without window.__APP_CONFIG__")
+	}
+
+	// 3. Upstream-gzipped cacheable static asset must carry Vary: Accept-Encoding.
+	reqSvg := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4401/symbols-icons/a.svg", nil)
+	reqSvg.Host = "127.0.0.1:4401"
+	reqSvg.Header.Set("Accept-Encoding", "gzip")
+	recSvg := httptest.NewRecorder()
+	srv.ServeHTTP(recSvg, reqSvg)
+	if recSvg.Code != 200 || !strings.Contains(strings.ToLower(recSvg.Header().Get("Vary")), "accept-encoding") {
+		t.Fatalf("expected Vary: Accept-Encoding on upstream-gzipped static asset, got code=%d vary=%q", recSvg.Code, recSvg.Header().Get("Vary"))
+	}
+}
+
+func TestHandleWebSocketReturns503WhenShuttingDown(t *testing.T) {
+	srv, _, _ := newTestProxyServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	// Simulate proxy shutdown so registerWSConn rejects new WebSocket connections.
+	srv.wsMu.Lock()
+	srv.wsStopped = true
+	srv.wsMu.Unlock()
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	req, err := http.NewRequest(http.MethodGet, ts.URL+"/ws", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = "127.0.0.1:4401"
+	req.Header.Set("Origin", "http://127.0.0.1:4401")
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "websocket")
+	req.Header.Set("Sec-WebSocket-Version", "13")
+	req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when WebSocket registration fails, got %d", resp.StatusCode)
 	}
 }

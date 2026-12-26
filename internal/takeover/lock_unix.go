@@ -117,21 +117,9 @@ func FindOSLockOwners(lockPath string, candidatePIDs []int) (bool, []int) {
 		if err != nil {
 			return false, nil
 		}
-		var args []string
-		if len(candidatePIDs) > 0 {
-			ps := make([]string, 0, len(candidatePIDs))
-			for _, p := range candidatePIDs {
-				if p > 0 {
-					ps = append(ps, strconv.Itoa(p))
-				}
-			}
-			if len(ps) > 0 {
-				args = []string{"-F", "pn", "-p", strings.Join(ps, ",")}
-			}
-		}
-		if len(args) == 0 {
-			args = []string{"-F", "pn", "--", realPath}
-		}
+		// Always query all processes holding realPath (never restrict to -p candidatePIDs)
+		// so parallel IDE or cli-server holders are never hidden, and pass -n -P to avoid DNS stalls.
+		args := []string{"-n", "-P", "-F", "pn", "--", realPath}
 		lctx, lcancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer lcancel()
 		out, err := exec.CommandContext(lctx, lsof, args...).Output()
@@ -173,8 +161,14 @@ func findLinuxLockOwners(realPath, procLocksPath string, candidatePIDs []int) (b
 			}
 		}
 	}
-	// OverlayFS/Btrfs fallback across known candidate PIDs
+	// Fail-Closed when /proc/locks cannot identify any holder (e.g. OverlayFS/Btrfs dev mismatch)
+	// rather than falling back to a partial candidatePIDs-only fd scan that could hide parallel IDE holders.
+	if !procLocksOK {
+		return false, nil
+	}
 	if len(seen) == 0 && len(candidatePIDs) > 0 {
+		// Check if any candidate actually has realPath open; if so, /proc/locks missed it due to
+		// OverlayFS/Btrfs dev mismatch and we must report unsupported (fail-closed) rather than partial owners.
 		for _, pid := range candidatePIDs {
 			fdDir := fmt.Sprintf("/proc/%d/fd", pid)
 			entries, err := os.ReadDir(fdDir)
@@ -187,15 +181,11 @@ func findLinuxLockOwners(realPath, procLocksPath string, candidatePIDs []int) (b
 						target = resolved
 					}
 					if target == realPath {
-						seen[pid] = true
-						break
+						return false, nil
 					}
 				}
 			}
 		}
-	}
-	if !procLocksOK && len(seen) == 0 {
-		return false, nil
 	}
 	pids := make([]int, 0, len(seen))
 	for p := range seen {
@@ -259,6 +249,18 @@ func terminatePIDVerified(pid int, expectedCTime string, preKillHook func() (boo
 	}
 
 	if !procutil.PIDStillRunningForStop(pid, expectedCTime) {
+		return true, "", nil
+	}
+	// Strictly re-verify PID creation time and executable name before escalating to SIGKILL
+	// so transient ps/proc failures or fast PID reuse can never SIGKILL an unrelated process.
+	ident2 := procutil.GetProcessIdentity(pid)
+	if ident2 == nil {
+		if !procutil.IsPIDAlive(pid) {
+			return true, "", nil
+		}
+		return false, "process_identity_mismatch", map[string]any{"detail": "unable to verify PID identity before SIGKILL"}
+	}
+	if ident2.CreateTime != expectedCTime || (ident2.ExeName != "agy" && ident2.ExeName != "agy.exe") {
 		return true, "", nil
 	}
 	if err := unix.Kill(pid, unix.SIGKILL); err != nil && !errors.Is(err, unix.ESRCH) {

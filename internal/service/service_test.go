@@ -944,3 +944,42 @@ func TestStartDaemonForHandoffPreservesConcurrentFlags(t *testing.T) {
 		t.Fatalf("StartDaemonForHandoff must NOT delete newer restart.flag: err=%v got=%q", err, string(got))
 	}
 }
+
+func TestRedactingWriterClosePreventsSubsequentWrites(t *testing.T) {
+	var buf strings.Builder
+	rw := &redactingWriter{dst: &buf}
+	if _, err := rw.Write([]byte("before-close\n")); err != nil {
+		t.Fatalf("unexpected write error: %v", err)
+	}
+	rw.Close(nil)
+	if _, err := rw.Write([]byte("after-close\n")); err != nil {
+		t.Fatalf("unexpected write error after close: %v", err)
+	}
+	if strings.Contains(buf.String(), "after-close") {
+		t.Fatalf("redactingWriter wrote to dst after Close: %q", buf.String())
+	}
+	if !strings.Contains(buf.String(), "before-close") {
+		t.Fatalf("expected before-close in buffer, got %q", buf.String())
+	}
+}
+
+func TestSetupLoggerFallbackCleanupDoesNotPanic(t *testing.T) {
+	tmp := t.TempDir()
+	realDir := filepath.Join(tmp, "real")
+	if err := os.MkdirAll(realDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(tmp, "link")
+	if runtime.GOOS == "windows" {
+		if out, err := exec.Command("cmd", "/c", "mklink", "/J", linkDir, realDir).CombinedOutput(); err != nil {
+			t.Skipf("mklink /J unavailable: %v (%s)", err, string(out))
+		}
+	} else if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	paths := &config.ResolvedPaths{LogFile: filepath.Join(linkDir, "hub.log")}
+	cleanup := SetupLogger(cfg, paths, false)
+	// Must not panic on typed-nil *lumberjack.Logger when SetupLogger fell back to os.Stderr.
+	cleanup()
+}

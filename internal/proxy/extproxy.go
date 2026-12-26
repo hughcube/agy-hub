@@ -19,9 +19,11 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hughcube/agy-hub/internal/assets"
+	"github.com/hughcube/agy-hub/internal/fsguard"
 	"github.com/hughcube/agy-hub/internal/probe"
 )
 
@@ -431,11 +433,15 @@ type ExternalAssetProxy struct {
 	baseCtx      context.Context
 	mu           sync.Mutex
 	diskMu       sync.RWMutex
-	lruList      *list.List
-	lruMap       map[string]*list.Element
-	memBytes     int64
-	lastEvict    time.Time
-	sf           sfGroup
+	lruList               *list.List
+	lruMap                map[string]*list.Element
+	memBytes              int64
+	lastEvict             time.Time
+	diskWrittenSinceEvict int64
+	closed                bool
+	evicting              atomic.Bool
+	evictWG               sync.WaitGroup
+	sf                    sfGroup
 	semOnce      sync.Once
 	sem          chan struct{}
 	httpClientFn func(remoteURL string) (*http.Client, error)
@@ -535,12 +541,7 @@ func (e *ExternalAssetProxy) getDisk(key, host, remoteURL string) *extCacheItem 
 	metaPath := filepath.Join(e.diskDir, key+".json")
 	binPath := filepath.Join(e.diskDir, key+".bin")
 	e.diskMu.RLock()
-	mfi, merr := os.Lstat(metaPath)
-	if merr != nil || !mfi.Mode().IsRegular() || mfi.Size() > 64*1024 {
-		e.diskMu.RUnlock()
-		return nil
-	}
-	mb, err := os.ReadFile(metaPath)
+	mb, err := fsguard.ReadRegularFileNoFollow(metaPath, 64*1024)
 	if err != nil {
 		e.diskMu.RUnlock()
 		return nil
@@ -571,12 +572,7 @@ func (e *ExternalAssetProxy) getDisk(key, host, remoteURL string) *extCacheItem 
 		e.diskMu.RUnlock()
 		return nil
 	}
-	fi, err := os.Lstat(binPath)
-	if err != nil || !fi.Mode().IsRegular() || fi.Size() > MaxExternalAssetBytes {
-		e.diskMu.RUnlock()
-		return nil
-	}
-	body, err := os.ReadFile(binPath)
+	body, err := fsguard.ReadRegularFileNoFollow(binPath, MaxExternalAssetBytes)
 	e.diskMu.RUnlock()
 	if err != nil || len(body) == 0 {
 		return nil
@@ -591,49 +587,69 @@ func (e *ExternalAssetProxy) getDisk(key, host, remoteURL string) *extCacheItem 
 }
 
 func atomicWriteBytes(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	return nil
+	return fsguard.AtomicWriteFile(path, data, 0o600)
 }
 
 func (e *ExternalAssetProxy) putDisk(key, ct string, body []byte) {
 	if e.diskDir == "" {
 		return
 	}
-	_ = os.MkdirAll(e.diskDir, 0o700)
-	metaBytes, _ := json.Marshal(map[string]string{"ct": ct})
-	e.diskMu.Lock()
-	if err := atomicWriteBytes(filepath.Join(e.diskDir, key+".bin"), body); err == nil {
-		_ = atomicWriteBytes(filepath.Join(e.diskDir, key+".json"), metaBytes)
-	}
-	e.diskMu.Unlock()
-
 	e.mu.Lock()
-	shouldEvict := time.Since(e.lastEvict) >= 30*time.Second
-	if shouldEvict {
-		e.lastEvict = time.Now()
+	if e.closed {
+		e.mu.Unlock()
+		return
 	}
 	e.mu.Unlock()
-	if shouldEvict {
-		go e.evictDisk()
+
+	metaBytes, _ := json.Marshal(map[string]string{"ct": ct})
+	e.diskMu.Lock()
+	e.mu.Lock()
+	isClosed := e.closed
+	e.mu.Unlock()
+	if !isClosed {
+		_ = os.MkdirAll(e.diskDir, 0o700)
+		if err := atomicWriteBytes(filepath.Join(e.diskDir, key+".bin"), body); err == nil {
+			_ = atomicWriteBytes(filepath.Join(e.diskDir, key+".json"), metaBytes)
+		}
 	}
+	e.diskMu.Unlock()
+	if isClosed {
+		return
+	}
+
+	e.mu.Lock()
+	e.diskWrittenSinceEvict += int64(len(body) + len(metaBytes))
+	shouldEvict := !e.closed && (time.Since(e.lastEvict) >= 30*time.Second || e.diskWrittenSinceEvict >= MaxDiskExtProxyBytes/4)
+	spawnEvict := false
+	if shouldEvict && e.evicting.CompareAndSwap(false, true) {
+		e.lastEvict = time.Now()
+		e.diskWrittenSinceEvict = 0
+		// Add to evictWG while holding e.mu so Close() cannot race Wait() against Add(1).
+		e.evictWG.Add(1)
+		spawnEvict = true
+	}
+	e.mu.Unlock()
+	if spawnEvict {
+		go func() {
+			defer e.evictWG.Done()
+			defer e.evicting.Store(false)
+			e.evictDisk()
+		}()
+	}
+}
+
+// Close marks the proxy closed and waits for any in-flight disk write or background eviction to finish.
+func (e *ExternalAssetProxy) Close() {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.closed = true
+	e.mu.Unlock()
+	e.evictWG.Wait()
+	// Drain any in-flight putDisk write that passed the initial closed check before diskMu.
+	e.diskMu.Lock()
+	e.diskMu.Unlock()
 }
 
 func (e *ExternalAssetProxy) evictDisk() {

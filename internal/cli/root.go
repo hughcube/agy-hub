@@ -76,8 +76,10 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 			homeDir = config.ExpandPath(ov.HomeDir, "")
 		}
 		cfgFile := filepath.Join(homeDir, "config.json")
-		if v := strings.TrimSpace(os.Getenv("AGY_HUB_CONFIG")); v != "" {
-			cfgFile = config.ExpandPath(v, "")
+		if ov.HomeDir == "" {
+			if v := strings.TrimSpace(os.Getenv("AGY_HUB_CONFIG")); v != "" {
+				cfgFile = config.ExpandPath(v, "")
+			}
 		}
 		if ov.ConfigFile != "" {
 			cfgFile = config.ExpandPath(ov.ConfigFile, "")
@@ -771,10 +773,20 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, paths, err := loadCfg(false)
 			if err != nil {
+				if upJSON {
+					emitActionJSONError("upgrade", err)
+					var valErr *config.ValidationError
+					if errors.As(err, &valErr) {
+						return &ExitCodeError{Code: 2}
+					}
+					return &ExitCodeError{Code: 1}
+				}
 				return err
 			}
+			sigCtx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stopSig()
 			envMap := config.EnvSliceToMap(cfg.Hub.BuildEnv(nil))
-			res, err := updater.Run(context.Background(), updater.Options{
+			res, err := updater.Run(sigCtx, updater.Options{
 				CurrentVersion: bi.Version,
 				TargetVersion:  upVersion,
 				Repo:           upRepo,
@@ -783,6 +795,17 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 				Env:            envMap,
 			})
 			if err != nil {
+				code := 1
+				if errors.Is(err, context.Canceled) {
+					code = 130
+				}
+				if upJSON {
+					emitActionJSONError("upgrade", err)
+					return &ExitCodeError{Code: code}
+				}
+				if code == 130 {
+					return &ExitCodeError{Code: 130, Message: err.Error()}
+				}
 				return err
 			}
 
@@ -822,6 +845,7 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 
 			if upJSON {
 				out := map[string]any{
+					"action":           "upgrade",
 					"ok":               res.OK && restartErr == "",
 					"current_version":  res.CurrentVersion,
 					"latest_version":   res.LatestVersion,
@@ -836,7 +860,9 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 					"message":          res.Message,
 				}
 				if restartErr != "" {
-					out["restart_error"] = restartErr
+					redactedRestartErr := config.RedactSecrets(restartErr)
+					out["restart_error"] = redactedRestartErr
+					out["error"] = redactedRestartErr
 				}
 				var jsBuf bytes.Buffer
 				enc := json.NewEncoder(&jsBuf)
@@ -845,7 +871,7 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 				_ = enc.Encode(out)
 				fmt.Print(jsBuf.String())
 				if restartErr != "" {
-					return fmt.Errorf("%s", restartErr)
+					return &ExitCodeError{Code: 1}
 				}
 				return nil
 			}
@@ -858,7 +884,7 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 					fmt.Println("In-tree self-restart queued; running daemon will hand off to the new version shortly.")
 				}
 				if restartErr != "" {
-					return fmt.Errorf("%s", restartErr)
+					return fmt.Errorf("%s", config.RedactSecrets(restartErr))
 				}
 			} else if res.UpdateAvail && upCheck {
 				fmt.Println("Run `agy-hub upgrade` to install.")
@@ -1067,7 +1093,7 @@ func emitActionJSONError(action string, err error) {
 	b, _ := json.MarshalIndent(map[string]any{
 		"action": action,
 		"ok":     false,
-		"error":  err.Error(),
+		"error":  config.RedactSecrets(err.Error()),
 	}, "", "  ")
 	fmt.Println(string(b))
 }

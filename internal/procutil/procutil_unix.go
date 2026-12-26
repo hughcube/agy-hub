@@ -138,6 +138,7 @@ func GetProcessIdentity(pid int) *ProcessIdentity {
 			ExePath:    exePath,
 			ExeName:    normalizeExeName(exePath),
 			Cmdline:    strings.Join(args, " "),
+			Args:       args,
 			CreateTime: ctime,
 		}
 	}
@@ -222,7 +223,16 @@ func IsInsideProcessTree(targetPIDs ...int) bool {
 
 // KillProcessTree safely terminates pid (and its process group only when pid is an isolated group leader).
 func KillProcessTree(pid int) {
+	KillProcessTreeVerified(pid, "")
+}
+
+// KillProcessTreeVerified terminates pid (and its isolated process group) while guarding SIGKILL
+// against PID/PGID reuse using expectedCTime when provided.
+func KillProcessTreeVerified(pid int, expectedCTime string) {
 	if pid <= 0 {
+		return
+	}
+	if expectedCTime != "" && !PIDMatchesCreateTime(pid, expectedCTime) {
 		return
 	}
 	pgid, err := unix.Getpgid(pid)
@@ -234,7 +244,19 @@ func KillProcessTree(pid int) {
 		_ = unix.Kill(-pid, unix.SIGTERM)
 		deadline := time.Now().Add(1 * time.Second)
 		for time.Now().Before(deadline) && IsPIDAlive(pid) {
+			if expectedCTime != "" && !PIDMatchesCreateTime(pid, expectedCTime) {
+				return
+			}
 			time.Sleep(50 * time.Millisecond)
+		}
+		// Only escalate to SIGKILL on the process group if the original leader is still alive with the same identity,
+		// preventing SIGKILL against a newly reused PGID after pid was reaped.
+		if expectedCTime != "" {
+			if !PIDMatchesCreateTime(pid, expectedCTime) {
+				return
+			}
+		} else if !IsPIDAlive(pid) {
+			return
 		}
 		_ = unix.Kill(-pid, unix.SIGKILL)
 		return
@@ -242,9 +264,17 @@ func KillProcessTree(pid int) {
 	_ = unix.Kill(pid, unix.SIGTERM)
 	deadline := time.Now().Add(1 * time.Second)
 	for time.Now().Before(deadline) && IsPIDAlive(pid) {
+		if expectedCTime != "" && !PIDMatchesCreateTime(pid, expectedCTime) {
+			return
+		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if IsPIDAlive(pid) {
-		_ = unix.Kill(pid, unix.SIGKILL)
+	if expectedCTime != "" {
+		if !PIDMatchesCreateTime(pid, expectedCTime) {
+			return
+		}
+	} else if !IsPIDAlive(pid) {
+		return
 	}
+	_ = unix.Kill(pid, unix.SIGKILL)
 }

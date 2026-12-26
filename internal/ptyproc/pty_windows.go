@@ -300,6 +300,9 @@ func (p *PTYProcess) Poll() (int, bool) {
 
 // ReadChunk reads up to size bytes from the ConPTY output pipe. Returns nil on EOF/shutdown.
 func (p *PTYProcess) ReadChunk(size int) []byte {
+	if size <= 0 {
+		size = 4096
+	}
 	p.mu.Lock()
 	if p.stopDrain || p.rOut == 0 {
 		p.mu.Unlock()
@@ -383,14 +386,17 @@ func (p *PTYProcess) TerminateTree(grace time.Duration) {
 	}
 
 	// 2. Unconditionally clean up entire tree (even if main process exited on Ctrl+C, grandchildren may linger).
+	jobTerminated := false
 	if runJob != 0 {
-		_ = windows.TerminateJobObject(runJob, 1)
+		if err := windows.TerminateJobObject(runJob, 1); err == nil {
+			jobTerminated = true
+		}
 		_ = windows.CloseHandle(runJob)
 		p.mu.Lock()
 		p.runJob = 0
 		p.mu.Unlock()
 	}
-	if hProc != 0 && p.isAliveRaw() {
+	if hProc != 0 && (p.isAliveRaw() || !jobTerminated) {
 		tkCtx, tkCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		taskkillExe := "taskkill.exe"
 		if sr := strings.TrimSpace(os.Getenv("SystemRoot")); sr != "" {

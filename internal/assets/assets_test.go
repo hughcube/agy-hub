@@ -232,8 +232,16 @@ class FakeRTC {
 }
 
 const fetchCalls = [];
+const openCalls = [];
 function rawFetch(input, init) {
   fetchCalls.push({ input, init });
+  if (String(input).includes('/__agy_ext_raw/www.gstatic.com/fail502.js')) {
+    return Promise.resolve({
+      ok: false, status: 502,
+      headers: { get: () => 'text/plain' },
+      text: async () => 'Bad Gateway'
+    });
+  }
   return Promise.resolve({
     ok: true, status: 200,
     headers: { get: () => 'application/json' },
@@ -261,6 +269,7 @@ const listeners = {};
 const sandbox = {
   console, setTimeout, clearTimeout, setInterval, clearInterval, URL, URLSearchParams, TextEncoder, Uint8Array, Promise, Date, Math, JSON, Object, Array, RegExp, Error, Response, Headers, Request,
   location: { origin: 'https://agy.example.com', protocol: 'https:', host: 'agy.example.com', hostname: 'agy.example.com', pathname: '/', search: '', href: 'https://agy.example.com/', reload: () => {} },
+  open: (u) => { openCalls.push(u); return { closed: false }; },
   navigator: { sendBeacon: () => { throw new Error('must not leak cross-origin beacon'); } },
   document: {
     readyState: 'loading',
@@ -310,10 +319,29 @@ const pc = new sandbox.RTCPeerConnection({ iceServers: [{ urls: ['stun:stun.l.go
 assert.strictEqual(pc.cfg.iceServers.length, 1);
 assert.deepStrictEqual(pc.cfg.iceServers[0].urls, ['stun:127.0.0.1:3478']);
 
-// 5. Telemetry RPC silently intercepted without calling rawFetch
+// 5. window.open blocks Google domains (including URL objects, toString objects, and trailing-dot FQDNs) while allowing same-origin navigation
+const blockedPopup = sandbox.window.open('https://accounts.google.com/signin', '_blank');
+assert.strictEqual(blockedPopup, null);
+assert.strictEqual(sandbox.window.open('https://accounts.google.com./signin', '_blank'), null);
+assert.strictEqual(sandbox.window.open(new URL('https://accounts.google.com/signin'), '_blank'), null);
+assert.strictEqual(sandbox.window.open({ toString: () => 'https://accounts.google.com/signin' }, '_blank'), null);
+const allowedPopup = sandbox.window.open('/c/123', '_blank');
+assert.ok(allowedPopup && openCalls.length === 1);
+
+// 6. Telemetry RPC silently intercepted, blocked Google fetch returns 204 without TypeError, and /__agy_ext_raw/ 502 does not open offline circuit
 sandbox.fetch('/exa.seat_management_pb.SeatManagementService/RecordError', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).then(async (resp) => {
   assert.strictEqual(resp.status, 200);
   assert.strictEqual(fetchCalls.length, 0);
+  const blkResp = await sandbox.fetch('https://accounts.google.com/signin');
+  assert.strictEqual(blkResp.status, 204);
+  const blkDotResp = await sandbox.fetch('https://accounts.google.com./signin');
+  assert.strictEqual(blkDotResp.status, 204);
+  assert.strictEqual(fetchCalls.length, 0);
+  const extResp = await sandbox.fetch('https://www.gstatic.com/fail502.js');
+  assert.strictEqual(extResp.status, 502);
+  // Subsequent same-origin API call must NOT be short-circuited by offline downMode
+  const apiResp = await sandbox.fetch('/api/ping');
+  assert.strictEqual(apiResp.status, 200);
   process.exit(0);
 }).catch((err) => {
   console.error(err);
