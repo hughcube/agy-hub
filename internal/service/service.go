@@ -958,3 +958,80 @@ func RemoveFileWithRetry(p string) error {
 }
 
 var ErrAlreadyRunning = errors.New("agy-hub daemon is already running")
+
+// IsAutostartDaemonArgs reports whether CLI arguments invoke `run` in `--daemon --autostart` mode.
+// It accurately skips values of value-taking persistent/run flags and respects `--` and `--help`.
+func IsAutostartDaemonArgs(args []string) bool {
+	valueFlags := map[string]bool{
+		"-c":            true,
+		"--config":      true,
+		"--home":        true,
+		"--log-file":    true,
+		"--log-level":   true,
+		"--run-dir":     true,
+		"--cache-dir":   true,
+		"--agy-bin":     true,
+		"--launch-mode": true,
+		"--hub-port":    true,
+		"--proxy-port":  true,
+		"--proxy-host":  true,
+	}
+	subcmd := ""
+	daemon := false
+	autostart := false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		if arg == "-h" || arg == "--help" {
+			return false
+		}
+		if arg == "--daemon" {
+			daemon = true
+			continue
+		}
+		if strings.HasPrefix(arg, "--daemon=") {
+			v, err := strconv.ParseBool(strings.TrimPrefix(arg, "--daemon="))
+			if err != nil {
+				return false
+			}
+			daemon = v
+			continue
+		}
+		if arg == "--autostart" {
+			autostart = true
+			continue
+		}
+		if strings.HasPrefix(arg, "--autostart=") {
+			v, err := strconv.ParseBool(strings.TrimPrefix(arg, "--autostart="))
+			if err != nil {
+				return false
+			}
+			autostart = v
+			continue
+		}
+		if valueFlags[arg] {
+			i++
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		if subcmd == "" {
+			subcmd = arg
+		}
+	}
+	return subcmd == "run" && daemon && autostart
+}
+
+// EarlyDetachAutostartConsole hides and detaches the Windows console at process entry
+// for `run --daemon --autostart` launches, minimizing visible startup flicker without
+// using LOLBin wrappers or altering manual `run --daemon` terminal error reporting.
+func EarlyDetachAutostartConsole(args []string) bool {
+	if runtime.GOOS != "windows" || !IsAutostartDaemonArgs(args) {
+		return false
+	}
+	DetachConsoleForDaemon()
+	return true
+}

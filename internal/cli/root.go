@@ -28,6 +28,13 @@ import (
 	"github.com/hughcube/agy-hub/internal/updater"
 )
 
+func init() {
+	// Disable Cobra's Windows Explorer mousetrap so non-interactive autostart
+	// entries launched by explorer.exe (e.g. HKCU\...\Run) never block with a
+	// console prompt and exit code 1.
+	cobra.MousetrapHelpText = ""
+}
+
 // ExitCodeError carries an explicit process exit code (e.g. 2 for config errors, 130 for Ctrl+C).
 type ExitCodeError struct {
 	Code    int
@@ -367,17 +374,21 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 			ov.ProxyHost = runProxyHost
 			cfg, paths, err := loadCfg(true)
 			if err != nil {
+				if runDaemon && runAutostart {
+					_, fbPaths, _ := loadCfgOrFallback()
+					service.AppendErrLogLine(fbPaths.ErrLogFile, fmt.Sprintf("[%s] autostart config error: %v", time.Now().Format(time.RFC3339), err))
+				}
 				return err
 			}
 			rc := RunDaemon(cfg, paths, runDaemon, runNoProbe, runAutostart, buildRunArgs(paths, runMode, runNoProbe, runHubPort, runProxyPort, runProxyHost))
 			if rc != 0 {
-				os.Exit(rc)
+				return &ExitCodeError{Code: rc}
 			}
 			return nil
 		},
 	}
 	cmdRun.Flags().BoolVar(&runDaemon, "daemon", false, "Run in quiet background daemon mode")
-	cmdRun.Flags().BoolVar(&runAutostart, "autostart", false, "Mark launch as OS boot/login autostart (enforces strict network stability probe)")
+	cmdRun.Flags().BoolVar(&runAutostart, "autostart", false, "Mark launch as OS boot/login autostart (enforces strict network stability probe and early console detach on Windows)")
 	cmdRun.Flags().StringVar(&runMode, "launch-mode", "", "Override launch_mode: local|tunnel|direct")
 	cmdRun.Flags().BoolVar(&runNoProbe, "no-probe", false, "Skip network stability probe")
 	cmdRun.Flags().IntVar(&runHubPort, "hub-port", 0, "Override hub_port")

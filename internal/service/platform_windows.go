@@ -18,15 +18,25 @@ import (
 	"github.com/hughcube/agy-hub/internal/fsguard"
 )
 
-const runKeyPath = `Software\Microsoft\Windows\CurrentVersion\Run`
+var runKeyPath = `Software\Microsoft\Windows\CurrentVersion\Run`
+
+const swHide = 0
 
 var (
-	modKernel32     = windows.NewLazySystemDLL("kernel32.dll")
-	procFreeConsole = modKernel32.NewProc("FreeConsole")
+	modKernel32          = windows.NewLazySystemDLL("kernel32.dll")
+	procGetConsoleWindow = modKernel32.NewProc("GetConsoleWindow")
+	procFreeConsole      = modKernel32.NewProc("FreeConsole")
+	modUser32            = windows.NewLazySystemDLL("user32.dll")
+	procShowWindow       = modUser32.NewProc("ShowWindow")
 )
 
-// DetachConsoleForDaemon detaches the daemon from any attached Windows console window.
+// DetachConsoleForDaemon hides and detaches the daemon from any attached Windows console window.
+// Hiding first reduces classic conhost flicker, and FreeConsole releases Windows Terminal /
+// OpenConsole immediately while the daemon process continues running cleanly in the background.
 func DetachConsoleForDaemon() {
+	if hwnd, _, _ := procGetConsoleWindow.Call(); hwnd != 0 {
+		_, _, _ = procShowWindow.Call(hwnd, swHide)
+	}
 	_, _, _ = procFreeConsole.Call()
 }
 

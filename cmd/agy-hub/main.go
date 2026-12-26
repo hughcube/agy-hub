@@ -9,6 +9,7 @@ import (
 
 	"github.com/hughcube/agy-hub/internal/cli"
 	"github.com/hughcube/agy-hub/internal/config"
+	"github.com/hughcube/agy-hub/internal/service"
 )
 
 var (
@@ -42,6 +43,7 @@ func handleMainError(err error, stderr io.Writer) int {
 }
 
 func main() {
+	service.EarlyDetachAutostartConsole(os.Args[1:])
 	cmd := cli.NewRootCmd(cli.BuildInfo{
 		Version: version,
 		Commit:  commit,

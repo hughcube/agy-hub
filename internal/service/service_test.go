@@ -983,3 +983,64 @@ func TestSetupLoggerFallbackCleanupDoesNotPanic(t *testing.T) {
 	// Must not panic on typed-nil *lumberjack.Logger when SetupLogger fell back to os.Stderr.
 	cleanup()
 }
+
+func TestIsAutostartDaemonArgs(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+		want bool
+	}{
+		{
+			name: "standard autostart invocation",
+			args: []string{"run", "--daemon", "--config", "/tmp/config.json", "--autostart"},
+			want: true,
+		},
+		{
+			name: "persistent flag before subcommand",
+			args: []string{"-c", "/tmp/config.json", "run", "--daemon=true", "--autostart=1"},
+			want: true,
+		},
+		{
+			name: "manual daemon without autostart",
+			args: []string{"run", "--daemon", "--config", "/tmp/config.json"},
+			want: false,
+		},
+		{
+			name: "autostart value consumed by config flag",
+			args: []string{"run", "--daemon", "--config", "--autostart"},
+			want: false,
+		},
+		{
+			name: "help flag suppresses early detach",
+			args: []string{"run", "--daemon", "--autostart", "--help"},
+			want: false,
+		},
+		{
+			name: "short help flag suppresses early detach",
+			args: []string{"run", "--daemon", "--autostart", "-h"},
+			want: false,
+		},
+		{
+			name: "explicit false daemon",
+			args: []string{"run", "--daemon=false", "--autostart"},
+			want: false,
+		},
+		{
+			name: "wrong subcommand",
+			args: []string{"start", "--daemon", "--autostart"},
+			want: false,
+		},
+		{
+			name: "flags after double dash terminator ignored",
+			args: []string{"run", "--", "--daemon", "--autostart"},
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsAutostartDaemonArgs(tc.args); got != tc.want {
+				t.Fatalf("IsAutostartDaemonArgs(%v) = %v, want %v", tc.args, got, tc.want)
+			}
+		})
+	}
+}
