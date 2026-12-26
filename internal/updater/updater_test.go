@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -169,5 +170,256 @@ func TestUpdaterRejectsPathInjectionAndUntrustedDownloads(t *testing.T) {
 	}
 	if err := validateDownloadURL("https://objects.githubusercontent.com/github-production-release-asset/foo", ""); err != nil {
 		t.Fatalf("trusted GitHub release asset host rejected: %v", err)
+	}
+}
+
+func TestUpgradeWebRedirectBypassesRateLimitedAPI(t *testing.T) {
+	newBin := []byte("#!/bin/sh\necho upgraded-v1.3.0-via-web\n")
+	sum := sha256.Sum256(newBin)
+	goodHex := hex.EncodeToString(sum[:])
+	assetName := AssetNameFor(runtime.GOOS, runtime.GOARCH)
+
+	var apiHits atomic.Int32
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiHits.Add(1)
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"message":"API rate limit exceeded"}`))
+	}))
+	defer apiSrv.Close()
+
+	var webSrv *httptest.Server
+	webSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/test/agy-hub/releases/latest":
+			// Simulate github.com 302 redirect to the latest release tag (zero API quota used).
+			w.Header().Set("Location", webSrv.URL+"/test/agy-hub/releases/tag/v1.3.0")
+			w.WriteHeader(http.StatusFound)
+		case "/test/agy-hub/releases/tag/v1.3.0":
+			w.WriteHeader(http.StatusOK)
+		case "/test/agy-hub/releases/download/v1.3.0/SHA256SUMS.txt":
+			_, _ = w.Write([]byte(goodHex + "  " + assetName + "\n"))
+		case "/test/agy-hub/releases/download/v1.3.0/" + assetName:
+			_, _ = w.Write(newBin)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer webSrv.Close()
+
+	tmp := t.TempDir()
+	fakeExe := filepath.Join(tmp, "agy-hub")
+	if runtime.GOOS == "windows" {
+		fakeExe += ".exe"
+	}
+	_ = os.WriteFile(fakeExe, []byte("old-v1.2.0"), 0o755)
+
+	// 1. --check resolves latest via web redirect without ever touching api.github.com.
+	resCheck, err := Run(context.Background(), Options{
+		CurrentVersion: "v1.2.0",
+		Repo:           "test/agy-hub",
+		APIBase:        apiSrv.URL,
+		WebBase:        webSrv.URL,
+		CheckOnly:      true,
+		TargetPath:     fakeExe,
+		Env:            map[string]string{},
+	})
+	if err != nil || !resCheck.UpdateAvail || resCheck.LatestVersion != "v1.3.0" {
+		t.Fatalf("expected web-based check to find v1.3.0, got %+v err=%v", resCheck, err)
+	}
+	if apiHits.Load() != 0 {
+		t.Fatalf("expected 0 API hits during web check, got %d", apiHits.Load())
+	}
+
+	// 2. Full upgrade downloads SHA256SUMS.txt + binary via deterministic web URLs with 0 API hits.
+	resUp, err := Run(context.Background(), Options{
+		CurrentVersion: "v1.2.0",
+		Repo:           "test/agy-hub",
+		APIBase:        apiSrv.URL,
+		WebBase:        webSrv.URL,
+		TargetPath:     fakeExe,
+		Env:            map[string]string{},
+	})
+	if err != nil || !resUp.Upgraded || resUp.SHA256 != goodHex {
+		t.Fatalf("expected web-based upgrade to succeed, got %+v err=%v", resUp, err)
+	}
+	if apiHits.Load() != 0 {
+		t.Fatalf("expected 0 API hits during web upgrade, got %d", apiHits.Load())
+	}
+	got, _ := os.ReadFile(fakeExe)
+	if string(got) != string(newBin) {
+		t.Fatalf("binary mismatch after web upgrade: got %q", string(got))
+	}
+
+	// 3. Explicit --version --check verifies tag via web HEAD with 0 API hits.
+	resPin, err := Run(context.Background(), Options{
+		CurrentVersion: "v1.2.0",
+		TargetVersion:  "v1.3.0",
+		Repo:           "test/agy-hub",
+		APIBase:        apiSrv.URL,
+		WebBase:        webSrv.URL,
+		CheckOnly:      true,
+		TargetPath:     fakeExe,
+		Env:            map[string]string{},
+	})
+	if err != nil || resPin.LatestVersion != "v1.3.0" || apiHits.Load() != 0 {
+		t.Fatalf("expected pinned web check with 0 API hits, got %+v err=%v hits=%d", resPin, err, apiHits.Load())
+	}
+}
+
+func TestUpgradeFallsBackToAuthenticatedAPIAndStripsAuthOnCrossHostRedirect(t *testing.T) {
+	newBin := []byte("#!/bin/sh\necho private-v2.0.0\n")
+	sum := sha256.Sum256(newBin)
+	goodHex := hex.EncodeToString(sum[:])
+	assetName := AssetNameFor(runtime.GOOS, runtime.GOARCH)
+	sampleAuth := "sample-" + "auth-val"
+
+	var cdnSawAuth atomic.Bool
+	// Separate origin representing githubusercontent CDN + private repo web frontend.
+	webAndCDNSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			cdnSawAuth.Store(true)
+		}
+		switch r.URL.Path {
+		case "/test/private-hub/releases/latest":
+			// Private repo redirects unauthenticated web requests to /login.
+			w.Header().Set("Location", "/login")
+			w.WriteHeader(http.StatusFound)
+		case "/cdn/SHA256SUMS.txt":
+			_, _ = w.Write([]byte(goodHex + "  " + assetName + "\n"))
+		case "/cdn/" + assetName:
+			_, _ = w.Write(newBin)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer webAndCDNSrv.Close()
+
+	var apiSawValidAuth atomic.Bool
+	var apiSrv *httptest.Server
+	apiSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+sampleAuth {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		apiSawValidAuth.Store(true)
+		switch r.URL.Path {
+		case "/repos/test/private-hub/releases/latest":
+			_ = json.NewEncoder(w).Encode(ghRelease{
+				TagName: "v2.0.0",
+				HTMLURL: webAndCDNSrv.URL + "/test/private-hub/releases/tag/v2.0.0",
+				Assets: []ghAsset{
+					{
+						Name:               assetName,
+						URL:                apiSrv.URL + "/repos/test/private-hub/releases/assets/101",
+						BrowserDownloadURL: webAndCDNSrv.URL + "/test/private-hub/releases/download/v2.0.0/" + assetName,
+					},
+					{
+						Name:               "SHA256SUMS.txt",
+						URL:                apiSrv.URL + "/repos/test/private-hub/releases/assets/102",
+						BrowserDownloadURL: webAndCDNSrv.URL + "/test/private-hub/releases/download/v2.0.0/SHA256SUMS.txt",
+					},
+				},
+			})
+		case "/repos/test/private-hub/releases/assets/102":
+			// Redirect API asset endpoint to separate CDN origin; Authorization MUST be stripped!
+			http.Redirect(w, r, webAndCDNSrv.URL+"/cdn/SHA256SUMS.txt", http.StatusFound)
+		case "/repos/test/private-hub/releases/assets/101":
+			http.Redirect(w, r, webAndCDNSrv.URL+"/cdn/"+assetName, http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer apiSrv.Close()
+
+	tmp := t.TempDir()
+	fakeExe := filepath.Join(tmp, "agy-hub")
+	if runtime.GOOS == "windows" {
+		fakeExe += ".exe"
+	}
+	_ = os.WriteFile(fakeExe, []byte("old-private"), 0o755)
+
+	res, err := Run(context.Background(), Options{
+		CurrentVersion: "v1.0.0",
+		Repo:           "test/private-hub",
+		APIBase:        apiSrv.URL,
+		WebBase:        webAndCDNSrv.URL,
+		TargetPath:     fakeExe,
+		Env:            map[string]string{"GH_TOKEN": sampleAuth},
+	})
+	if err != nil || !res.Upgraded || res.SHA256 != goodHex {
+		t.Fatalf("expected authenticated API fallback upgrade to succeed, got %+v err=%v", res, err)
+	}
+	if !apiSawValidAuth.Load() {
+		t.Fatal("expected API server to receive Bearer token")
+	}
+	if cdnSawAuth.Load() {
+		t.Fatal("SECURITY VIOLATION: Authorization header leaked to cross-origin CDN/web host!")
+	}
+}
+
+func TestUpgradeRateLimitDiagnosticAndWebRedirectGuards(t *testing.T) {
+	// 1. Both web (502) and API (403 rate-limited) fail -> clear actionable diagnostic with reset time.
+	badWeb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer badWeb.Close()
+
+	rateLimitedAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.Header().Set("X-RateLimit-Reset", "1800000000")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"message":"API rate limit exceeded for 1.2.3.4"}`))
+	}))
+	defer rateLimitedAPI.Close()
+
+	_, err := Run(context.Background(), Options{
+		CurrentVersion: "v1.0.0",
+		Repo:           "test/agy-hub",
+		APIBase:        rateLimitedAPI.URL,
+		WebBase:        badWeb.URL,
+		CheckOnly:      true,
+		Env:            map[string]string{},
+	})
+	if err == nil || !strings.Contains(err.Error(), "rate limit") || !strings.Contains(err.Error(), "GITHUB_TOKEN") || !strings.Contains(err.Error(), "resets at") {
+		t.Fatalf("expected actionable rate-limit diagnostic, got: %v", err)
+	}
+
+	// 2. Web redirect to /releases (repo has zero published releases) stops cleanly without hitting API.
+	var emptyAPIHits atomic.Int32
+	emptyAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		emptyAPIHits.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer emptyAPI.Close()
+
+	emptyWeb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "/test/empty-repo/releases")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer emptyWeb.Close()
+
+	_, err = Run(context.Background(), Options{
+		CurrentVersion: "v1.0.0",
+		Repo:           "test/empty-repo",
+		APIBase:        emptyAPI.URL,
+		WebBase:        emptyWeb.URL,
+		CheckOnly:      true,
+		Env:            map[string]string{},
+	})
+	if err == nil || !strings.Contains(err.Error(), "no published releases") || emptyAPIHits.Load() != 0 {
+		t.Fatalf("expected clean no-releases error with 0 API hits, got err=%v hits=%d", err, emptyAPIHits.Load())
+	}
+
+	// 3. Cross-host or cross-repo redirect spoofing MUST be rejected.
+	spoofWeb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "/attacker/other-repo/releases/tag/v9.9.9")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer spoofWeb.Close()
+
+	_, _, err = resolveLatestTagViaWebRedirect(context.Background(), "test/agy-hub", "v1.0.0", spoofWeb.URL, "", spoofWeb.URL, map[string]string{})
+	if err == nil {
+		t.Fatal("expected cross-repo redirect spoof to be rejected")
 	}
 }
