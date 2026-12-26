@@ -423,3 +423,14 @@ sandbox.fetch('/exa.seat_management_pb.SeatManagementService/RecordError', { met
 		t.Fatalf("privacy_guard.js Node VM runtime regression failed: %v\noutput:\n%s", err, string(out))
 	}
 }
+
+func TestTakeoverModalIncludesSyncOnlySecondaryAction(t *testing.T) {
+	c := NewPrivacyGuardCache([]string{"www.gstatic.com"}, []string{"accounts.google.com"}, "")
+	raw, _, _ := c.Get()
+	src := string(raw)
+	for _, needle := range []string{".sm-sec", "仅同步", "同步中…"} {
+		if !strings.Contains(src, needle) {
+			t.Fatalf("expected compiled privacy_guard.js to contain %q", needle)
+		}
+	}
+}
