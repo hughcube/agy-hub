@@ -108,6 +108,9 @@ func IsLockHeld(lockPath string) bool {
 }
 
 func openAppendNoFollow(path string) (*os.File, error) {
+	if isUnsafeLink(path) {
+		return nil, fmt.Errorf("refusing symlink or unsafe ancestor path: %s", path)
+	}
 	fd, err := syscall.Open(path, syscall.O_CREAT|syscall.O_WRONLY|syscall.O_APPEND|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0o600)
 	if err != nil {
 		return nil, err
@@ -122,6 +125,9 @@ func openAppendNoFollow(path string) (*os.File, error) {
 
 // OpenReadOnlyShareDelete opens a regular non-symlink file for reading without blocking rotation.
 func OpenReadOnlyShareDelete(path string) (*os.File, error) {
+	if isUnsafeLink(path) {
+		return nil, fmt.Errorf("refusing symlink or unsafe ancestor path: %s", path)
+	}
 	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
