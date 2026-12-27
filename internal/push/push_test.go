@@ -307,7 +307,7 @@ func TestManagerLifecycleAndTransitions(t *testing.T) {
 
 	// 1) Initial seed snapshot must NOT trigger notifications.
 	mgr.ObserveSummaries(map[string]any{
-		"c-old": map[string]any{"status": "CASCADE_RUN_STATUS_IDLE", "notFullyIdle": true, "summary": "Old"},
+		"c-old": map[string]any{"status": "CASCADE_RUN_STATUS_IDLE", "waitingSteps": []any{map[string]any{"stepIndex": 1}}, "summary": "Old"},
 	})
 	select {
 	case got := <-sentCh:
@@ -355,22 +355,24 @@ func TestManagerLifecycleAndTransitions(t *testing.T) {
 		t.Fatal("timed out waiting for cancel error notification")
 	}
 
-	// 4) Historical pre-warmed conversations appearing after seed must NOT fire false alerts,
-	// while freshly updated (<60s) fast transitions into WAITING must trigger immediately.
+	// 4) Historical pre-warmed conversations & background-task-only notFullyIdle (empty waitingSteps)
+	// must NOT fire false alerts; only non-empty waitingSteps triggers "waiting".
 	mgr.ObserveSummaries(map[string]any{
 		"c-hist-err":  map[string]any{"status": "CASCADE_RUN_STATUS_IDLE", "interrupted": true, "lastModifiedTime": curTime.Add(-48 * time.Hour).UTC().Format(time.RFC3339), "summary": "Old Failed"},
-		"c-hist-wait": map[string]any{"status": "CASCADE_RUN_STATUS_IDLE", "notFullyIdle": true, "summary": "Old No Timestamp"},
+		"c-hist-wait": map[string]any{"status": "CASCADE_RUN_STATUS_IDLE", "waitingSteps": []any{map[string]any{"stepIndex": 2}}, "summary": "Old No Timestamp"},
+		"c-bg-only":   map[string]any{"status": "CASCADE_RUN_STATUS_IDLE", "notFullyIdle": true, "backgroundTaskCount": float64(1), "lastModifiedTime": curTime.Add(-2 * time.Second).UTC().Format(time.RFC3339), "summary": "Running Bg Task"},
 	})
 	select {
 	case got := <-sentCh:
-		t.Fatalf("historical pre-warmed session must not trigger push, got: %+v", got)
+		t.Fatalf("historical or background-task-only session must not trigger push, got: %+v", got)
 	case <-time.After(60 * time.Millisecond):
 	}
 
 	mgr.ObserveSummaries(map[string]any{
 		"c-wait": map[string]any{
-			"status":           "CASCADE_RUN_STATUS_IDLE",
+			"status":           "CASCADE_RUN_STATUS_RUNNING",
 			"notFullyIdle":     true,
+			"waitingSteps":     []any{map[string]any{"stepIndex": 5}},
 			"lastModifiedTime": curTime.Add(-3 * time.Second).UTC().Format(time.RFC3339),
 			"summary":          "Deploy Prod",
 		},
@@ -384,13 +386,13 @@ func TestManagerLifecycleAndTransitions(t *testing.T) {
 		t.Fatal("timed out waiting for approval notification")
 	}
 
-	// 5) RUNNING -> WAITING -> RUNNING -> IDLE preserves total elapsed time across approval pause.
+	// 5) RUNNING -> WAITING (waitingSteps) -> RUNNING -> IDLE preserves total elapsed time across approval pause.
 	mgr.ObserveSummaries(map[string]any{
 		"c-resume": map[string]any{"status": "CASCADE_RUN_STATUS_RUNNING", "summary": "Resumed"},
 	})
 	curTime = curTime.Add(8 * time.Second)
 	mgr.ObserveSummaries(map[string]any{
-		"c-resume": map[string]any{"status": "CASCADE_RUN_STATUS_IDLE", "notFullyIdle": true, "summary": "Resumed"},
+		"c-resume": map[string]any{"status": "CASCADE_RUN_STATUS_RUNNING", "waitingSteps": []any{map[string]any{"stepIndex": 3}}, "summary": "Resumed"},
 	})
 	<-sentCh // consume waiting
 	curTime = curTime.Add(4 * time.Second)
@@ -437,8 +439,8 @@ func TestManagerLifecycleAndTransitions(t *testing.T) {
 	mgr.ObserveSummaries(map[string]any{
 		"c-root": map[string]any{"status": "CASCADE_RUN_STATUS_RUNNING", "summary": "Main Task"},
 		"c-sub-2": map[string]any{
-			"status":             "CASCADE_RUN_STATUS_IDLE",
-			"notFullyIdle":       true,
+			"status":             "CASCADE_RUN_STATUS_RUNNING",
+			"waitingSteps":       []any{map[string]any{"stepIndex": 7}},
 			"lastModifiedTime":   curTime.Add(-2 * time.Second).UTC().Format(time.RFC3339),
 			"trajectoryMetadata": map[string]any{"parentConversationId": "c-root", "rootConversationId": "c-root", "nestingDepth": float64(1)},
 		},
@@ -455,8 +457,8 @@ func TestManagerLifecycleAndTransitions(t *testing.T) {
 	mgr.ObserveSummaries(map[string]any{
 		"c-root": map[string]any{"status": "CASCADE_RUN_STATUS_RUNNING", "summary": "Main Task"},
 		"c-sub-3": map[string]any{
-			"status":             "CASCADE_RUN_STATUS_IDLE",
-			"notFullyIdle":       true,
+			"status":             "CASCADE_RUN_STATUS_RUNNING",
+			"waitingSteps":       []any{map[string]any{"stepIndex": 8}},
 			"lastModifiedTime":   curTime.Add(-1 * time.Second).UTC().Format(time.RFC3339),
 			"trajectoryMetadata": map[string]any{"parentConversationId": "c-root", "rootConversationId": "c-root", "nestingDepth": float64(1)},
 		},

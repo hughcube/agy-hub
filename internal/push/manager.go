@@ -324,6 +324,9 @@ func ClassifyTrajectory(raw any) ClassifiedTrajectory {
 	interrupted, _ := sm["interrupted"].(bool)
 	killed, _ := sm["killed"].(bool)
 	termReason := strings.ToUpper(strings.TrimSpace(asString(sm["latestExecutorTerminationReason"])))
+	bgTaskCount, _ := sm["backgroundTaskCount"].(float64)
+	waitingSteps, _ := sm["waitingSteps"].([]any)
+	hasWaitingSteps := len(waitingSteps) > 0
 
 	title := strings.TrimSpace(asString(sm["summary"]))
 	if title == "" {
@@ -367,20 +370,24 @@ func ClassifyTrajectory(raw any) ClassifiedTrajectory {
 		}
 	}
 
-	// Keep CANCELING classified as active/running so it never prematurely fires a "complete" notification.
+	// Keep CANCELING, active subagents, and background tasks classified as running so they never
+	// prematurely fire "complete" or false "waiting" alerts while work is still in flight.
 	running := status == "CASCADE_RUN_STATUS_RUNNING" ||
 		status == "CASCADE_RUN_STATUS_BUSY" ||
 		status == "CASCADE_RUN_STATUS_CANCELING" ||
-		hasRunningSubagents
+		hasRunningSubagents ||
+		(!killed && !interrupted && (bgTaskCount > 0 || notFullyIdle))
 
-	userCanceled := !running && strings.Contains(termReason, "USER_CANCELED")
+	userCanceled := strings.Contains(termReason, "USER_CANCELED") && status != "CASCADE_RUN_STATUS_RUNNING" && status != "CASCADE_RUN_STATUS_BUSY" && status != "CASCADE_RUN_STATUS_CANCELING"
 
-	errored := !running && !userCanceled && (interrupted || killed ||
+	errored := !userCanceled && status != "CASCADE_RUN_STATUS_RUNNING" && status != "CASCADE_RUN_STATUS_BUSY" && status != "CASCADE_RUN_STATUS_CANCELING" && (interrupted || killed ||
 		strings.Contains(termReason, "ERROR") ||
 		strings.Contains(termReason, "FAIL") ||
 		strings.Contains(termReason, "CANCEL"))
 
-	waiting := !running && !userCanceled && !errored && (status == "CASCADE_RUN_STATUS_IDLE" || status == "") && notFullyIdle
+	// Aligned with native agy --hub Csb(): a conversation is genuinely waiting for user approval/input
+	// ONLY when waitingSteps is non-empty (never from notFullyIdle alone).
+	waiting := !userCanceled && !errored && hasWaitingSteps
 
 	return ClassifiedTrajectory{
 		Running:      running,
@@ -458,7 +465,7 @@ func (m *Manager) ObserveSummaries(summaries map[string]any) {
 		wasErrored := prev.errored
 		startedAt := prev.runningSince
 
-		if ct.Running {
+		if ct.Running && !ct.Waiting {
 			if !wasRunning && prev.runningSince.IsZero() {
 				prev.runningSince = now
 			}
@@ -468,11 +475,14 @@ func (m *Manager) ObserveSummaries(summaries map[string]any) {
 			continue
 		}
 
-		// Transitioned out of running (or newly entered waiting/error across poll ticks).
-		prev.running = false
+		// Transitioned out of running, or entered explicit waitingSteps while running/idle.
+		prev.running = ct.Running
 		prev.waiting = ct.Waiting
 		prev.errored = ct.Errored
-		if !ct.Waiting {
+		if ct.Running && prev.runningSince.IsZero() {
+			prev.runningSince = now
+		}
+		if !ct.Waiting && !ct.Running {
 			// Preserve runningSince across WAITING so RUNNING -> WAITING -> RUNNING -> IDLE keeps total elapsed time.
 			prev.runningSince = time.Time{}
 		}
