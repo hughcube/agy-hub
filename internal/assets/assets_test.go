@@ -272,7 +272,18 @@ Object.defineProperty(FakeIframe.prototype, 'srcdoc', {
   configurable: true
 });
 let mediaPlayCalls = 0;
-function FakeMedia() { FakeEl.call(this); this.isConnected = false; this.muted = false; this.src = ''; }
+const domMediaEls = [];
+function FakeMedia() {
+  FakeEl.call(this);
+  this.isConnected = false;
+  this._muted = false;
+  this.defaultMuted = false;
+  this.playsInline = false;
+  this.paused = true;
+  this.ended = false;
+  this.src = '';
+  this._mediaListeners = {};
+}
 FakeMedia.prototype = Object.create(FakeEl.prototype);
 // Simulate iOS Safari read-only volume (getter always returns 1 even after setter is called with 0)
 Object.defineProperty(FakeMedia.prototype, 'volume', {
@@ -280,9 +291,42 @@ Object.defineProperty(FakeMedia.prototype, 'volume', {
   set() {},
   configurable: true
 });
-FakeMedia.prototype.play = function() { mediaPlayCalls++; return Promise.resolve(); };
+Object.defineProperty(FakeMedia.prototype, 'muted', {
+  get() { return this._muted; },
+  set(v) { this._muted = Boolean(v); },
+  configurable: true
+});
+Object.defineProperty(FakeMedia.prototype, 'src', {
+  get() { return this._src || ''; },
+  set(v) {
+    const s = String(v || '');
+    this._src = s.startsWith('/') ? 'https://agy.example.com' + s : s;
+  },
+  configurable: true
+});
+FakeMedia.prototype.setAttribute = function(k, v) {
+  FakeEl.prototype.setAttribute.call(this, k, v);
+  if (String(k).toLowerCase() === 'src') this.src = v;
+};
+FakeMedia.prototype.addEventListener = function(k, fn) {
+  (this._mediaListeners[k] = this._mediaListeners[k] || []).push(fn);
+};
+FakeMedia.prototype.dispatchMediaEvent = function(k) {
+  for (const fn of (this._mediaListeners[k] || [])) fn({ type: k, target: this });
+  for (const fn of (listeners['doc:' + k] || [])) fn({ type: k, target: this });
+};
+FakeMedia.prototype.play = function() { mediaPlayCalls++; this.paused = false; return Promise.resolve(); };
+FakeMedia.prototype.pause = function() { this.paused = true; };
 function FakeAudio() { FakeMedia.call(this); }
 FakeAudio.prototype = Object.create(FakeMedia.prototype);
+function FakeVideo() { FakeMedia.call(this); }
+FakeVideo.prototype = Object.create(FakeMedia.prototype);
+class FakeAudioContext {
+  constructor() { this.state = 'running'; this.suspendCalls = 0; }
+  suspend() { this.suspendCalls++; this.state = 'suspended'; return Promise.resolve(); }
+  resume() { this.state = 'running'; return Promise.resolve(); }
+  setSinkId() {}
+}
 function FakeXHR() { this.readyState = 0; this._listeners = {}; }
 FakeXHR.prototype.open = function(m, u) { this._opened = [m, u]; this.readyState = 1; };
 FakeXHR.prototype.send = function() { this._sent = true; };
@@ -302,13 +346,22 @@ const sandbox = {
   console, setTimeout, clearTimeout, setInterval, clearInterval, URL, URLSearchParams, TextEncoder, Uint8Array, Promise, Date, Math, JSON, Object, Array, RegExp, Error, Response, Headers, Request, Event: FakeEvent,
   location: { origin: 'https://agy.example.com', protocol: 'https:', host: 'agy.example.com', hostname: 'agy.example.com', pathname: '/', search: '', href: 'https://agy.example.com/', reload: () => {} },
   open: (u) => { openCalls.push(u); return { closed: false }; },
-  navigator: { sendBeacon: () => { throw new Error('must not leak cross-origin beacon'); } },
+  navigator: {
+    sendBeacon: () => { throw new Error('must not leak cross-origin beacon'); },
+    audioSession: { type: 'auto' },
+    mediaSession: { playbackState: 'playing' }
+  },
   document: {
     readyState: 'loading',
-    addEventListener: (k, fn) => { (listeners[k] = listeners[k] || []).push(fn); },
+    visibilityState: 'visible',
+    addEventListener: (k, fn) => { (listeners['doc:' + k] = listeners['doc:' + k] || []).push(fn); },
     createElement: () => new FakeEl(),
     querySelector: () => null,
-    querySelectorAll: () => [],
+    querySelectorAll: (sel) => {
+      if (sel === 'video, audio') return domMediaEls.slice();
+      if (sel === 'video') return domMediaEls.filter((el) => el instanceof FakeVideo);
+      return [];
+    },
     head: { appendChild: () => {} },
     body: { appendChild: () => {} },
     documentElement: { appendChild: () => {} }
@@ -318,10 +371,17 @@ const sandbox = {
   HTMLIFrameElement: FakeIframe,
   HTMLMediaElement: FakeMedia,
   HTMLAudioElement: FakeAudio,
+  HTMLVideoElement: FakeVideo,
+  AudioContext: FakeAudioContext,
   XMLHttpRequest: FakeXHR,
   WebSocket: FakeWS,
   RTCPeerConnection: FakeRTC,
   WeakMap,
+  WeakSet,
+  WeakRef,
+  Set,
+  Proxy,
+  Reflect,
   fetch: rawFetch,
   localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
   sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
@@ -426,21 +486,142 @@ sandbox.fetch('/exa.seat_management_pb.SeatManagementService/RecordError', { met
   const apiResp = await sandbox.fetch('/api/ping');
   assert.strictEqual(apiResp.status, 200);
 
-  // 7. Detached zero-volume audio unlock probe is suppressed (even when volume getter stays 1 like iOS Safari),
-  //    while non-zero volume playback and DOM-connected audio elements pass through normally.
+  // 7. Unified Media & Audio Focus Guard regressions
+  assert.strictEqual(sandbox.navigator.audioSession.type, 'ambient', 'audioSession must default to ambient on load');
+
+  // 7a. Detached zero-volume audio unlock probe is suppressed (even with iOS read-only volume=1),
+  //     while non-zero playback on reused Audio and DOM-connected audio pass through normally.
   const probeAudio = new sandbox.HTMLAudioElement();
   probeAudio.src = 'blob:https://agy.example.com/silent-wav';
   probeAudio.volume = 0;
   await probeAudio.play();
   assert.strictEqual(mediaPlayCalls, 0, 'detached zero-volume unlock probe must not call native play()');
+  assert.strictEqual(sandbox.navigator.audioSession.type, 'ambient');
   probeAudio.volume = 0.8;
   await probeAudio.play();
   assert.strictEqual(mediaPlayCalls, 1, 'non-zero volume playback on reused Audio must pass through');
+  assert.strictEqual(sandbox.navigator.audioSession.type, 'playback');
+  // Pausing the only audible audio immediately restores ambient in foreground
+  probeAudio.pause();
+  assert.strictEqual(sandbox.navigator.audioSession.type, 'ambient', 'pausing last audible audio must restore ambient');
+
+  // DOM-connected zero-volume audio element still passes through without seizing playback
   const domAudio = new sandbox.HTMLAudioElement();
   domAudio.isConnected = true;
   domAudio.volume = 0;
+  domMediaEls.push(domAudio);
   await domAudio.play();
   assert.strictEqual(mediaPlayCalls, 2, 'DOM-connected audio element must pass through');
+  assert.strictEqual(sandbox.navigator.audioSession.type, 'ambient');
+  domAudio.pause();
+
+  // 7b. React initial <video muted={false}> must NOT be misclassified as user unmute (P0-1)
+  const reactVideo = new sandbox.HTMLVideoElement();
+  reactVideo.isConnected = true;
+  reactVideo.muted = false; // React initial mount property assignment (false -> false)
+  domMediaEls.push(reactVideo);
+  await reactVideo.play();
+  assert.strictEqual(reactVideo.muted, true, 'React initial muted={false} must still start muted');
+  assert.strictEqual(reactVideo.playsInline, true, 'video playback must enforce playsInline');
+  assert.strictEqual(sandbox.navigator.audioSession.type, 'ambient');
+
+  // Native HTML autoplay bypassing JS .play() is still caught by capture-phase play listener (P0-2)
+  const autoplayVideo = new sandbox.HTMLVideoElement();
+  autoplayVideo.isConnected = true;
+  autoplayVideo.paused = false;
+  domMediaEls.push(autoplayVideo);
+  autoplayVideo.dispatchMediaEvent('play');
+  assert.strictEqual(autoplayVideo.muted, true, 'native autoplay video must be muted via capture play listener');
+  assert.strictEqual(autoplayVideo.playsInline, true);
+  assert.strictEqual(sandbox.navigator.audioSession.type, 'ambient');
+
+  // User explicitly unmutes reactVideo via native controls -> switches to playback,
+  // concurrent silent probe or muted video must NOT downgrade active playback back to ambient (P1-3),
+  // and re-muting immediately restores ambient in foreground (P0-2 / P1-2)
+  reactVideo._muted = false;
+  reactVideo.dispatchMediaEvent('volumechange');
+  assert.strictEqual(sandbox.navigator.audioSession.type, 'playback');
+  probeAudio.volume = 0;
+  await probeAudio.play();
+  assert.strictEqual(sandbox.navigator.audioSession.type, 'playback', 'silent probe must not downgrade active playback');
+  await autoplayVideo.play();
+  assert.strictEqual(sandbox.navigator.audioSession.type, 'playback', 'muted video must not downgrade active playback');
+  reactVideo.muted = true;
+  assert.strictEqual(sandbox.navigator.audioSession.type, 'ambient', 're-muting last audible video must restore ambient in fg');
+  // Changing src resets explicit unmute state (both setter and React setAttribute),
+  // while re-assigning the same relative URL preserves unmute state.
+  reactVideo.src = '/video-1.mp4';
+  reactVideo._muted = true;
+  reactVideo.muted = false; // explicit true -> false unmute
+  reactVideo.src = '/video-1.mp4'; // same normalized URL must keep unmute
+  await reactVideo.play();
+  assert.strictEqual(reactVideo.muted, false, 're-assigning same normalized src must preserve unmute');
+  reactVideo.setAttribute('src', '/video-2.mp4'); // React setAttribute('src') switch must reset
+  reactVideo._muted = false;
+  await reactVideo.play();
+  assert.strictEqual(reactVideo.muted, true, 'setAttribute(src) change must reset unmute state');
+
+  // Native unmute while paused must be honored on subsequent play()
+  const pausedCtrlVideo = new sandbox.HTMLVideoElement();
+  pausedCtrlVideo.isConnected = true;
+  pausedCtrlVideo._muted = true;
+  pausedCtrlVideo.paused = true;
+  pausedCtrlVideo._muted = false;
+  pausedCtrlVideo.dispatchMediaEvent('volumechange');
+  await pausedCtrlVideo.play();
+  assert.strictEqual(pausedCtrlVideo.muted, false, 'native unmute while paused must stay unmuted on play');
+  pausedCtrlVideo.pause();
+
+  // 7c. AudioContext Proxy preserves prototype/instanceof/setSinkId, suspends on background,
+  //     and blocks hidden construction / hidden resume() (P1-1)
+  assert.strictEqual(typeof sandbox.AudioContext.prototype.setSinkId, 'function');
+  const ctx = new sandbox.AudioContext();
+  assert.ok(ctx instanceof FakeAudioContext);
+
+  // Detached / Shadow DOM video is also paused on background (P2-1)
+  const shadowVideo = new sandbox.HTMLVideoElement();
+  shadowVideo.isConnected = true; // inside shadow root, NOT in domMediaEls
+  shadowVideo.muted = true;
+  await shadowVideo.play();
+
+  // 7d. Backgrounding pauses all media (DOM + Shadow DOM), suspends AudioContext, clears mediaSession, restores ambient.
+  sandbox.document.visibilityState = 'hidden';
+  for (const fn of (listeners['doc:visibilitychange'] || [])) fn();
+  assert.strictEqual(reactVideo.paused, true);
+  assert.strictEqual(autoplayVideo.paused, true);
+  assert.strictEqual(shadowVideo.paused, true, 'shadow DOM video must pause on background');
+  assert.strictEqual(ctx.state, 'suspended', 'running AudioContext must suspend on background');
+  assert.strictEqual(sandbox.navigator.mediaSession.playbackState, 'none');
+  assert.strictEqual(sandbox.navigator.audioSession.type, 'ambient');
+
+  // Hidden AudioContext resume(), hidden new AudioContext(), and hidden Audio.play() are all suppressed
+  await ctx.resume();
+  assert.strictEqual(ctx.state, 'suspended', 'AudioContext.resume() while hidden must be suppressed');
+  const hiddenCtx = new sandbox.AudioContext();
+  assert.strictEqual(hiddenCtx.state, 'suspended', 'new AudioContext() while hidden must auto-suspend');
+  const callsBeforeHidden = mediaPlayCalls;
+  probeAudio.volume = 0.9;
+  await probeAudio.play();
+  assert.strictEqual(mediaPlayCalls, callsBeforeHidden, 'Audio.play() while hidden must be suppressed');
+
+  // WebRTC muted video arriving while hidden is queued and auto-resumed on foreground (P1-2)
+  const rtcVideo = new sandbox.HTMLVideoElement();
+  rtcVideo.isConnected = true;
+  rtcVideo.muted = true;
+  domMediaEls.push(rtcVideo);
+  await rtcVideo.play();
+  assert.strictEqual(rtcVideo.paused, true);
+
+  // Explicitly pausing autoplayVideo while hidden prevents unwanted foreground resume (P2-2)
+  autoplayVideo.pause();
+
+  // Returning to foreground resumes reactVideo + rtcVideo + shadowVideo, but NOT explicitly paused autoplayVideo
+  sandbox.document.visibilityState = 'visible';
+  for (const fn of (listeners['doc:visibilitychange'] || [])) fn();
+  assert.strictEqual(reactVideo.paused, false, 'bg-paused muted video should resume on foreground');
+  assert.strictEqual(rtcVideo.paused, false, 'hidden-queued WebRTC muted video should resume on foreground');
+  assert.strictEqual(shadowVideo.paused, false, 'shadow DOM muted video should resume on foreground');
+  assert.strictEqual(autoplayVideo.paused, true, 'explicitly paused video must stay paused on foreground');
 
   process.exit(0);
 }).catch((err) => {
