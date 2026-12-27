@@ -4254,4 +4254,87 @@
       startPushModule();
     }
   })();
+
+  // =========================================================================
+  // 5. Automatic Screen Wake Lock (prevent mobile/PWA auto screen sleep)
+  // =========================================================================
+  (function initAutoWakeLock() {
+    if (
+      typeof window === 'undefined' ||
+      typeof document === 'undefined' ||
+      typeof navigator === 'undefined' ||
+      !navigator.wakeLock ||
+      typeof navigator.wakeLock.request !== 'function'
+    ) {
+      return;
+    }
+
+    var sentinel = null;
+    var requesting = false;
+    var lastFailAt = 0;
+
+    function acquireWakeLock() {
+      if (sentinel || requesting) return;
+      if (document.visibilityState !== 'visible') return;
+      if (window.isSecureContext === false) return;
+      if (lastFailAt && Date.now() - lastFailAt < 2000) return;
+      requesting = true;
+      try {
+        Promise.resolve(navigator.wakeLock.request('screen'))
+          .then(function (lock) {
+            requesting = false;
+            if (!lock) return;
+            if (document.visibilityState !== 'visible') {
+              try {
+                if (typeof lock.release === 'function') lock.release().catch(function () {});
+              } catch (e) {}
+              return;
+            }
+            sentinel = lock;
+            lastFailAt = 0;
+            if (typeof lock.addEventListener === 'function') {
+              lock.addEventListener('release', function () {
+                if (sentinel === lock) sentinel = null;
+              });
+            }
+          })
+          .catch(function () {
+            requesting = false;
+            lastFailAt = Date.now();
+          });
+      } catch (e) {
+        requesting = false;
+        lastFailAt = Date.now();
+      }
+    }
+
+    function releaseWakeLock() {
+      var cur = sentinel;
+      sentinel = null;
+      if (cur && typeof cur.release === 'function') {
+        try {
+          cur.release().catch(function () {});
+        } catch (e) {}
+      }
+    }
+
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState === 'visible') {
+        lastFailAt = 0;
+        acquireWakeLock();
+      } else {
+        releaseWakeLock();
+      }
+    });
+    window.addEventListener('pageshow', function () {
+      lastFailAt = 0;
+      acquireWakeLock();
+    });
+    window.addEventListener('pagehide', releaseWakeLock);
+    // Fallback retry on user interaction in case initial load request was deferred by browser policy.
+    window.addEventListener('pointerdown', acquireWakeLock, { passive: true });
+    window.addEventListener('keydown', acquireWakeLock, { passive: true });
+
+    acquireWakeLock();
+  })();
 })();
