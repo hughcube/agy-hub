@@ -892,45 +892,58 @@ func BuildWaitingResponse(wantHTML bool, hubState string, ps probe.Status, reqHo
 	}
 
 	badgeCls := "warn"
-	badgeTxt := "正在启动中"
+	badgeTxt := "正在启动"
 	heading := "正在启动 Antigravity"
-	desc := "守护进程正在初始化，检测到服务就绪后将自动跳转进入。"
+	desc := "守护进程正在初始化，就绪后将自动进入。"
 	switch hubState {
 	case "waiting_network", "probe_timeout":
-		badgeTxt = "等待网络就绪"
+		badgeTxt = "等待网络"
 		heading = "正在等待网络就绪"
-		desc = "正在持续检测网络连通性，网络稳定后将自动启动服务并跳转进入。"
+		desc = "正在持续检测网络连通性，稳定后将自动启动并进入。"
 	case "soft_restarting", "restarting":
-		badgeTxt = "正在刷新服务"
+		badgeTxt = "平滑重启"
 		heading = "正在刷新 Antigravity"
-		desc = "本地服务正在平滑重启，检测到服务就绪后将自动跳转进入。"
+		desc = "本地服务正在平滑重启，就绪后将自动进入。"
 	case "host_offline":
 		badgeCls = ""
-		badgeTxt = "本地服务离线"
+		badgeTxt = "服务离线"
 		heading = "正在等待 Antigravity 上线"
-		desc = "本机可能未启动 agy 守护进程、处于休眠状态，或 SSH 反向隧道正在重连。检测到服务就绪后将自动跳转进入。"
+		desc = "本机守护进程未启动、处于休眠或反向隧道正在重连，就绪后将自动进入。"
 	}
 
-	var statusParts []string
-	if hubState != "" {
-		statusParts = append(statusParts, "Hub 状态 "+hubState)
-	}
-	if ps.Required > 0 {
-		statusParts = append(statusParts, fmt.Sprintf("网络拨测 %d/%d", ps.Streak, ps.Required))
-	}
-	if ps.ElapsedSecs > 0 {
-		statusParts = append(statusParts, fmt.Sprintf("已等待 %.1fs", ps.ElapsedSecs))
-	}
-	if ps.LastError != "" {
-		statusParts = append(statusParts, config.RedactSecrets(ps.LastError))
-	}
-	initStatus := "准备开始探测 /__agy_health …"
-	if len(statusParts) > 0 {
-		initStatus = strings.Join(statusParts, " · ")
-	}
 	badgeAttr := "badge"
 	if badgeCls != "" {
 		badgeAttr = "badge " + badgeCls
+	}
+	stateText := hubState
+	if stateText == "" {
+		stateText = "starting"
+	}
+	checksText := "—"
+	checksHidden := ` hidden`
+	barWidth := 0
+	if ps.Required > 0 {
+		checksText = fmt.Sprintf("%d/%d", ps.Streak, ps.Required)
+		checksHidden = ""
+		barWidth = ps.Streak * 100 / ps.Required
+		if barWidth > 100 {
+			barWidth = 100
+		}
+		if barWidth < 0 {
+			barWidth = 0
+		}
+	}
+	elapsedText := "—"
+	elapsedHidden := ` hidden`
+	if ps.ElapsedSecs > 0 {
+		elapsedText = fmt.Sprintf("%.1fs", ps.ElapsedSecs)
+		elapsedHidden = ""
+	}
+	errText := ""
+	errHidden := ` hidden`
+	if ps.LastError != "" {
+		errText = config.RedactSecrets(ps.LastError)
+		errHidden = ""
 	}
 
 	rawHTML := fmt.Sprintf(`<!doctype html>
@@ -938,44 +951,124 @@ func BuildWaitingResponse(wantHTML bool, hubState string, ps probe.Status, reqHo
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#070708">
+<meta name="theme-color" content="#0d0f17" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f8fafc" media="(prefers-color-scheme: light)">
 <noscript><meta http-equiv="refresh" content="3"></noscript>
 <title>%s — Antigravity</title>
 <style>
+:root{
+  color-scheme:dark light;
+  --bg:#0d0f17;
+  --card:#141724;
+  --card-border:rgba(255,255,255,.08);
+  --card-shadow:0 20px 56px rgba(0,0,0,.5);
+  --surface:rgba(255,255,255,.035);
+  --surface-border:rgba(255,255,255,.07);
+  --fg:#e5e7eb;
+  --fg-muted:#9ca3af;
+  --fg-subtle:#6b7280;
+  --code:#cbd5e1;
+  --accent:#2678f5;
+  --accent-hi:#4ca2ff;
+  --sec-bg:rgba(255,255,255,.06);
+  --sec-hover:rgba(255,255,255,.11);
+  --sec-border:rgba(255,255,255,.1);
+  --track:rgba(255,255,255,.08);
+  --warn-fg:#60a5fa;--warn-bg:rgba(38,120,245,.14);--warn-bd:rgba(76,162,255,.3);--warn-dot:#4ca2ff;
+  --amber-fg:#fbbf24;--amber-bg:rgba(245,158,11,.13);--amber-bd:rgba(245,158,11,.3);--amber-dot:#f59e0b;
+  --ok-fg:#34d399;--ok-bg:rgba(16,185,129,.13);--ok-bd:rgba(16,185,129,.32);--ok-dot:#10b981;
+}
+@media (prefers-color-scheme: light){
+  :root{
+    --bg:#f8fafc;
+    --card:#ffffff;
+    --card-border:rgba(15,23,42,.08);
+    --card-shadow:0 16px 40px rgba(15,23,42,.08);
+    --surface:#f8fafc;
+    --surface-border:rgba(15,23,42,.07);
+    --fg:#0f172a;
+    --fg-muted:#475569;
+    --fg-subtle:#64748b;
+    --code:#1e293b;
+    --sec-bg:#f1f5f9;
+    --sec-hover:#e2e8f0;
+    --sec-border:rgba(15,23,42,.1);
+    --track:rgba(15,23,42,.08);
+    --warn-fg:#1d4ed8;--warn-bg:rgba(38,120,245,.1);--warn-bd:rgba(38,120,245,.25);--warn-dot:#2678f5;
+    --amber-fg:#b45309;--amber-bg:rgba(245,158,11,.12);--amber-bd:rgba(245,158,11,.28);--amber-dot:#d97706;
+    --ok-fg:#047857;--ok-bg:rgba(16,185,129,.12);--ok-bd:rgba(16,185,129,.28);--ok-dot:#059669;
+  }
+}
 *{box-sizing:border-box}
-body{margin:0;min-height:100dvh;display:flex;align-items:center;justify-content:center;background:#070708;color:#fff;font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;padding:calc(env(safe-area-inset-top,0px) + 20px) 16px calc(env(safe-area-inset-bottom,0px) + 20px)}
-.card{width:min(460px,100%%);background:#131317;border:1px solid rgba(255,255,255,.09);border-radius:16px;padding:26px 24px;box-shadow:0 24px 60px rgba(0,0,0,.58)}
-.badge{display:inline-flex;align-items:center;gap:8px;font-size:12px;font-weight:500;color:#fbbf24;background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.28);border-radius:999px;padding:4px 11px;margin-bottom:14px}
-.badge.ok{color:#4ade80;background:rgba(34,197,94,.12);border-color:rgba(34,197,94,.32)}
-.badge.warn{color:#60a5fa;background:rgba(59,130,246,.12);border-color:rgba(59,130,246,.32)}
-.dot{width:7px;height:7px;border-radius:50%%;background:#f59e0b;animation:pulse 1.5s infinite}
-.badge.ok .dot{background:#22c55e;animation:none}
-.badge.warn .dot{background:#3b82f6}
-@keyframes pulse{0%%,100%%{opacity:1}50%%{opacity:.35}}
-h1{margin:0 0 8px;font-size:19px;font-weight:600;color:#fff;letter-spacing:-.01em}
-p{margin:6px 0;font-size:13.5px;color:#bcbdc6;line-height:1.6}
-.status{margin-top:16px;padding:11px 13px;border-radius:10px;background:rgba(255,255,255,.042);border:1px solid rgba(255,255,255,.07);font-size:12px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#a1a1aa;line-height:1.55;word-break:break-word}
+body{margin:0;min-height:100dvh;display:grid;place-items:center;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;padding:calc(env(safe-area-inset-top,0px) + 20px) 16px calc(env(safe-area-inset-bottom,0px) + 20px)}
+.card{width:min(440px,100%%);background:var(--card);border:1px solid var(--card-border);border-radius:18px;padding:24px;box-shadow:var(--card-shadow)}
+.head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px}
+.brand{display:inline-flex;align-items:center;gap:9px;font-size:14px;font-weight:600;color:var(--fg);letter-spacing:-.01em}
+.brand svg{width:22px;height:22px;flex:none}
+.badge{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:500;color:var(--amber-fg);background:var(--amber-bg);border:1px solid var(--amber-bd);border-radius:999px;padding:3px 10px}
+.badge.warn{color:var(--warn-fg);background:var(--warn-bg);border-color:var(--warn-bd)}
+.badge.ok{color:var(--ok-fg);background:var(--ok-bg);border-color:var(--ok-bd)}
+.dot{width:6px;height:6px;border-radius:50%%;background:var(--amber-dot);animation:pulse 1.5s ease-in-out infinite}
+.badge.warn .dot{background:var(--warn-dot)}
+.badge.ok .dot{background:var(--ok-dot);animation:none}
+@keyframes pulse{0%%,100%%{opacity:1;transform:scale(1)}50%%{opacity:.35;transform:scale(.85)}}
+h1{margin:0 0 6px;font-size:18px;font-weight:600;letter-spacing:-.015em}
+.desc{margin:0;font-size:13px;color:var(--fg-muted);line-height:1.6}
+.meta{margin-top:16px;padding:12px 14px;border-radius:12px;background:var(--surface);border:1px solid var(--surface-border);display:grid;gap:8px;font-size:12.5px}
+.row{display:flex;align-items:baseline;justify-content:space-between;gap:12px}
+.row[hidden]{display:none}
+.k{color:var(--fg-muted);flex:none}
+.v{color:var(--code);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;text-align:right;word-break:break-all}
+.bar{height:3px;border-radius:999px;background:var(--track);overflow:hidden;margin-top:2px}
+.bar[hidden]{display:none}
+.bar>i{display:block;height:100%%;background:linear-gradient(90deg,var(--accent),var(--accent-hi));border-radius:999px;transition:width .35s ease}
+.log{margin-top:10px;font-size:12px;color:var(--fg-muted);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;line-height:1.5;word-break:break-word}
 .acts{display:flex;gap:10px;margin-top:18px}
-button{flex:1;display:inline-flex;align-items:center;justify-content:center;border:0;border-radius:9px;padding:10px 14px;font-size:13.5px;font-weight:500;cursor:pointer;transition:opacity .15s,background .15s;-webkit-tap-highlight-color:transparent}
-.pri{background:#2f71e3;color:#fff}
+button{flex:1;display:inline-flex;align-items:center;justify-content:center;border-radius:10px;padding:9px 14px;font-size:13px;font-weight:500;cursor:pointer;transition:opacity .15s,background .15s,filter .15s;-webkit-tap-highlight-color:transparent}
+.pri{border:0;background:var(--accent);color:#fff}
 .pri:hover{filter:brightness(1.08)}
 .pri:disabled{opacity:.6;cursor:wait}
-.sec{background:rgba(255,255,255,.075);color:#fff;border:1px solid rgba(255,255,255,.1)}
-.sec:hover{background:rgba(255,255,255,.12)}
-.hint{margin-top:14px;font-size:11.5px;color:#71717a;text-align:center}
+.sec{background:var(--sec-bg);color:var(--fg);border:1px solid var(--sec-border)}
+.sec:hover{background:var(--sec-hover)}
+.hint{margin-top:14px;font-size:11.5px;color:var(--fg-subtle);text-align:center}
 </style>
 </head>
 <body>
 <div class="card">
-<div class="%s" id="badge"><span class="dot"></span><span id="badgeTxt">%s</span></div>
-<h1 id="title">%s</h1>
-<p id="desc">%s</p>
-<div class="status" id="st">%s</div>
-<div class="acts">
-<button type="button" class="pri" id="btnCheck">立即探测</button>
-<button type="button" class="sec" id="btnReload">刷新页面</button>
-</div>
-<div class="hint" id="hint">每 3 秒自动探测一次 · 服务就绪后自动跳转</div>
+  <div class="head">
+    <div class="brand">
+      <svg viewBox="0 0 96 96" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+        <defs>
+          <linearGradient id="ag_g" x1="16" y1="16" x2="84" y2="86" gradientUnits="userSpaceOnUse">
+            <stop offset="0%%" stop-color="#34A853"/>
+            <stop offset="35%%" stop-color="#FBBC05"/>
+            <stop offset="68%%" stop-color="#EA4335"/>
+            <stop offset="100%%" stop-color="#4285F4"/>
+          </linearGradient>
+        </defs>
+        <g transform="translate(-7.738 -8.945)">
+          <path d="M89.6992 93.695C94.3659 97.195 101.366 94.8617 94.9492 88.445C75.6992 69.7783 79.7825 18.445 55.8659 18.445C31.9492 18.445 36.0325 69.7783 16.7825 88.445C9.78251 95.445 17.3658 97.195 22.0325 93.695C40.1159 81.445 38.9492 59.8617 55.8659 59.8617C72.7825 59.8617 71.6159 81.445 89.6992 93.695Z" fill="url(#ag_g)"/>
+        </g>
+      </svg>
+      <span>Antigravity</span>
+    </div>
+    <div class="%s" id="badge"><span class="dot"></span><span id="badgeTxt">%s</span></div>
+  </div>
+  <h1 id="title">%s</h1>
+  <p class="desc" id="desc">%s</p>
+  <div class="meta">
+    <div class="row"><span class="k">Hub 状态</span><code class="v" id="mState">%s</code></div>
+    <div class="row" id="rowChecks"%s><span class="k">网络拨测</span><code class="v" id="mChecks">%s</code></div>
+    <div class="bar" id="barWrap"%s><i id="barFill" style="width:%d%%"></i></div>
+    <div class="row" id="rowElapsed"%s><span class="k">已等待</span><code class="v" id="mElapsed">%s</code></div>
+    <div class="row" id="rowErr"%s><span class="k">最近错误</span><code class="v" id="mErr">%s</code></div>
+  </div>
+  <div class="log" id="st">准备开始探测 /__agy_health …</div>
+  <div class="acts">
+    <button type="button" class="pri" id="btnCheck">立即探测</button>
+    <button type="button" class="sec" id="btnReload">刷新页面</button>
+  </div>
+  <div class="hint" id="hint">每 3 秒自动探测一次 · 就绪后自动进入</div>
 </div>
 <script>
 (function(){
@@ -987,6 +1080,15 @@ button{flex:1;display:inline-flex;align-items:center;justify-content:center;bord
   var badgeTxt = document.getElementById('badgeTxt');
   var titleEl = document.getElementById('title');
   var descEl = document.getElementById('desc');
+  var mState = document.getElementById('mState');
+  var rowChecks = document.getElementById('rowChecks');
+  var mChecks = document.getElementById('mChecks');
+  var barWrap = document.getElementById('barWrap');
+  var barFill = document.getElementById('barFill');
+  var rowElapsed = document.getElementById('rowElapsed');
+  var mElapsed = document.getElementById('mElapsed');
+  var rowErr = document.getElementById('rowErr');
+  var mErr = document.getElementById('mErr');
   var btnCheck = document.getElementById('btnCheck');
   var btnReload = document.getElementById('btnReload');
 
@@ -996,22 +1098,48 @@ button{flex:1;display:inline-flex;align-items:center;justify-content:center;bord
   }
 
   function applyState(state) {
+    mState.textContent = state || 'unknown';
     if (state === 'host_offline') {
-      setBadge('', '本地服务离线');
+      setBadge('', '服务离线');
       titleEl.textContent = '正在等待 Antigravity 上线';
-      descEl.textContent = '本机可能未启动 agy 守护进程、处于休眠状态，或 SSH 反向隧道正在重连。检测到服务就绪后将自动跳转进入。';
+      descEl.textContent = '本机守护进程未启动、处于休眠或反向隧道正在重连，就绪后将自动进入。';
     } else if (state === 'waiting_network' || state === 'probe_timeout') {
-      setBadge('warn', '等待网络就绪');
+      setBadge('warn', '等待网络');
       titleEl.textContent = '正在等待网络就绪';
-      descEl.textContent = '正在持续检测网络连通性，网络稳定后将自动启动服务并跳转进入。';
+      descEl.textContent = '正在持续检测网络连通性，稳定后将自动启动并进入。';
     } else if (state === 'soft_restarting' || state === 'restarting') {
-      setBadge('warn', '正在刷新服务');
+      setBadge('warn', '平滑重启');
       titleEl.textContent = '正在刷新 Antigravity';
-      descEl.textContent = '本地服务正在平滑重启，检测到服务就绪后将自动跳转进入。';
+      descEl.textContent = '本地服务正在平滑重启，就绪后将自动进入。';
     } else {
-      setBadge('warn', '正在启动中');
+      setBadge('warn', '正在启动');
       titleEl.textContent = '正在启动 Antigravity';
-      descEl.textContent = '守护进程正在初始化，检测到服务就绪后将自动跳转进入。';
+      descEl.textContent = '守护进程正在初始化，就绪后将自动进入。';
+    }
+  }
+
+  function updateProbe(p) {
+    if (p && p.required_ok > 0) {
+      var cur = p.consecutive_ok || 0;
+      rowChecks.hidden = false;
+      barWrap.hidden = false;
+      mChecks.textContent = cur + '/' + p.required_ok;
+      barFill.style.width = Math.max(0, Math.min(100, Math.round(cur * 100 / p.required_ok))) + '%%';
+    } else {
+      rowChecks.hidden = true;
+      barWrap.hidden = true;
+    }
+    if (p && p.elapsed_secs > 0) {
+      rowElapsed.hidden = false;
+      mElapsed.textContent = Number(p.elapsed_secs).toFixed(1) + 's';
+    } else {
+      rowElapsed.hidden = true;
+    }
+    if (p && p.last_error) {
+      rowErr.hidden = false;
+      mErr.textContent = p.last_error;
+    } else {
+      rowErr.hidden = true;
     }
   }
 
@@ -1039,31 +1167,26 @@ button{flex:1;display:inline-flex;align-items:center;justify-content:center;bord
           done = true;
           if (timer) clearInterval(timer);
           setBadge('ok', '已连接');
+          mState.textContent = 'running';
+          rowErr.hidden = true;
           st.textContent = '服务已就绪 (' + ms + 'ms)，正在自动进入…';
           hint.textContent = '即将自动刷新页面';
-          setTimeout(function(){ location.reload(); }, 300);
+          setTimeout(function(){ location.reload(); }, 250);
           return;
         }
         return r.json().catch(function(){ return null; }).then(function(d){
           if (d && d.hub_state === 'host_offline') {
             applyState('host_offline');
-            st.textContent = '第 ' + tries + ' 次探测 (' + ms + 'ms)：网关正常，但本机隧道未连接（HTTP ' + r.status + '）';
+            updateProbe(null);
+            st.textContent = '第 ' + tries + ' 次探测 (' + ms + 'ms)：网关正常，等待本机隧道连接 (HTTP ' + r.status + ')';
           } else if (d && d.hub_state) {
             applyState(d.hub_state);
-            var parts = ['Hub 状态 ' + d.hub_state];
-            if (d.probe && d.probe.required_ok) {
-              parts.push('网络拨测 ' + (d.probe.consecutive_ok || 0) + '/' + d.probe.required_ok);
-            }
-            if (d.probe && d.probe.elapsed_secs > 0) {
-              parts.push('已等待 ' + Number(d.probe.elapsed_secs).toFixed(1) + 's');
-            }
-            if (d.probe && d.probe.last_error) {
-              parts.push(d.probe.last_error);
-            }
-            st.textContent = '第 ' + tries + ' 次探测 (' + ms + 'ms)：' + parts.join(' · ');
+            updateProbe(d.probe || null);
+            st.textContent = '第 ' + tries + ' 次探测 (' + ms + 'ms)：本机已在线，等待服务就绪 (HTTP ' + r.status + ')';
           } else {
             setBadge('', '等待恢复');
-            st.textContent = '第 ' + tries + ' 次探测 (' + ms + 'ms)：上游暂不可用（HTTP ' + r.status + '）';
+            updateProbe(null);
+            st.textContent = '第 ' + tries + ' 次探测 (' + ms + 'ms)：上游暂不可用 (HTTP ' + r.status + ')';
           }
         });
       })
@@ -1106,7 +1229,15 @@ button{flex:1;display:inline-flex;align-items:center;justify-content:center;bord
 		html.EscapeString(badgeTxt),
 		html.EscapeString(heading),
 		html.EscapeString(desc),
-		html.EscapeString(initStatus),
+		html.EscapeString(stateText),
+		checksHidden,
+		html.EscapeString(checksText),
+		checksHidden,
+		barWidth,
+		elapsedHidden,
+		html.EscapeString(elapsedText),
+		errHidden,
+		html.EscapeString(errText),
 	)
 	_ = reqHost
 	_ = reqPort
