@@ -1045,6 +1045,12 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request, reqHost, r
 			"required_ok":    ps.Required,
 			"elapsed_secs":   s.probeElapsedSecs(ps),
 		}
+		if ps.URL != "" {
+			probeMap["url"] = config.RedactSecrets(ps.URL)
+		}
+		if ps.LastError != "" {
+			probeMap["last_error"] = config.RedactSecrets(ps.LastError)
+		}
 	}
 	status := http.StatusServiceUnavailable
 	if ok {
@@ -1968,6 +1974,14 @@ func (s *Server) proxyToHub(w http.ResponseWriter, r *http.Request, reqHost, req
 					(pm != "text/javascript" && pm != "application/javascript" && pm != "application/x-javascript") {
 					return nil, errBypassCache
 				}
+				if s.mainJSSem != nil {
+					select {
+					case s.mainJSSem <- struct{}{}:
+						defer func() { <-s.mainJSSem }()
+					case <-sfCtx.Done():
+						return nil, sfCtx.Err()
+					}
+				}
 				raw, err := readDecodedLimit(resp.Body, upCE, MaxRewriteBodyBytes)
 				if err != nil {
 					return nil, err
@@ -2316,14 +2330,16 @@ func (s *Server) proxyToHub(w http.ResponseWriter, r *http.Request, reqHost, req
 	}
 	isHTML := pm == "text/html" || pm == "application/xhtml+xml"
 	isSVG := pm == "image/svg+xml"
-	copySanitizedHeaders(w.Header(), upResp.Header, isHTML, isSVG, s.cfg.HubPort)
+	isActiveArtifactDoc := isArtifactReq && (isSVG || pm == "application/xml" || pm == "text/xml" || pm == "text/xsl" ||
+		strings.HasSuffix(pm, "+xml") || strings.Contains(pm, "xml-external-parsed-entity"))
+	copySanitizedHeaders(w.Header(), upResp.Header, isHTML || isActiveArtifactDoc, isSVG, s.cfg.HubPort)
 	if normCT != "" {
 		w.Header().Set("Content-Type", normCT)
 	}
 	if isJSBundlePath {
 		// Patched JS fell through (e.g. HEAD or non-200); never allow immutable caching.
 		w.Header().Set("Cache-Control", "no-store")
-	} else if !isHTML && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+	} else if !isHTML && !isActiveArtifactDoc && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
 		liveHubVer := ""
 		if s.hooks.HubVersionProvider != nil {
 			liveHubVer = s.hooks.HubVersionProvider()
@@ -2332,7 +2348,7 @@ func (s *Server) proxyToHub(w http.ResponseWriter, r *http.Request, reqHost, req
 			w.Header().Set("Cache-Control", cc)
 		}
 	}
-	if isHTML {
+	if isHTML || isActiveArtifactDoc {
 		if isArtifactReq {
 			w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
 		} else {
@@ -2342,7 +2358,7 @@ func (s *Server) proxyToHub(w http.ResponseWriter, r *http.Request, reqHost, req
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
-	} else if isSVG {
+	} else if isSVG || isArtifactReq {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 	}
 

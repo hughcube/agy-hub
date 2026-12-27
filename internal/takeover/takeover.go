@@ -788,13 +788,51 @@ func parseLsofOwners(out, realPath string, evalFn func(string) (string, error)) 
 }
 
 func splitCmdlineArgs(cmdline string) []string {
+	runes := []rune(cmdline)
+	n := len(runes)
 	var args []string
 	var cur strings.Builder
 	var quote rune
 	inTok := false
-	for _, r := range cmdline {
-		if quote != 0 {
-			if r == quote {
+	for i := 0; i < n; i++ {
+		r := runes[i]
+		if quote == '"' {
+			if r == '\\' {
+				// Handle Windows/POSIX backslash escapes immediately preceding a double quote
+				// while preserving ordinary Windows path backslashes (e.g. "C:\foo\bar").
+				bs := 0
+				for i+bs < n && runes[i+bs] == '\\' {
+					bs++
+				}
+				if i+bs < n && runes[i+bs] == '"' {
+					for k := 0; k < bs/2; k++ {
+						cur.WriteRune('\\')
+					}
+					if bs%2 == 1 {
+						cur.WriteRune('"')
+						i += bs
+					} else {
+						quote = 0
+						i += bs
+					}
+					continue
+				}
+				// Ordinary backslashes not followed by a double quote: emit all at once in O(bs).
+				for k := 0; k < bs; k++ {
+					cur.WriteRune('\\')
+				}
+				i += bs - 1
+				continue
+			}
+			if r == '"' {
+				quote = 0
+			} else {
+				cur.WriteRune(r)
+			}
+			continue
+		}
+		if quote == '\'' {
+			if r == '\'' {
 				quote = 0
 			} else {
 				cur.WriteRune(r)

@@ -52,6 +52,16 @@ type BuildInfo struct {
 	Date    string `json:"date"`
 }
 
+func isExplicitConfig(ov config.Overrides) bool {
+	if strings.TrimSpace(ov.ConfigFile) != "" {
+		return true
+	}
+	if strings.TrimSpace(ov.HomeDir) != "" {
+		return false
+	}
+	return strings.TrimSpace(os.Getenv("AGY_HUB_CONFIG")) != ""
+}
+
 func NewRootCmd(bi BuildInfo) *cobra.Command {
 	var ov config.Overrides
 	var debugFlag bool
@@ -61,7 +71,7 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 		if debugFlag && curOv.LogLevel == "" {
 			curOv.LogLevel = "debug"
 		}
-		explicit := !allowMissingExplicit && (strings.TrimSpace(curOv.ConfigFile) != "" || strings.TrimSpace(os.Getenv("AGY_HUB_CONFIG")) != "")
+		explicit := !allowMissingExplicit && isExplicitConfig(curOv)
 		return config.LoadStrict(curOv.ConfigFile, explicit, curOv, validate)
 	}
 	loadCfg := func(validate bool) (*config.Config, *config.ResolvedPaths, error) {
@@ -232,7 +242,7 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 			if debugFlag && curOv.LogLevel == "" {
 				curOv.LogLevel = "debug"
 			}
-			explicit := strings.TrimSpace(curOv.ConfigFile) != "" || strings.TrimSpace(os.Getenv("AGY_HUB_CONFIG")) != ""
+			explicit := isExplicitConfig(curOv)
 			cfg, paths, errs := config.LoadForValidate(curOv.ConfigFile, explicit, curOv)
 			hasCfgErr := len(errs) > 0
 			var exe string
@@ -847,7 +857,8 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 			restartQueued := false
 			restartErr := ""
 			if res.Upgraded && !upNoRestart {
-				if pid, _ := service.GetRunningPID(paths); pid > 0 && service.IsLockHeld(paths.LockFile) {
+				pid, _ := service.GetRunningPID(paths)
+				if service.IsLockHeld(paths.LockFile) || pid > 0 {
 					validCfg, validPaths, verr := loadCfg(true)
 					if verr != nil {
 						restartErr = fmt.Sprintf("binary upgraded, but skipped daemon restart because config validation failed: %v", verr)
@@ -863,6 +874,7 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 						if !stopRes.OK {
 							restartErr = fmt.Sprintf("binary upgraded, but stopping previous daemon failed (%s); restart manually via `agy-hub restart`", stopRes.Error)
 						} else {
+							time.Sleep(300 * time.Millisecond)
 							rArgs := buildRunArgs(validPaths, "", false, 0, 0, "")
 							sres := service.StartDaemon(validCfg, validPaths, rArgs, true, rep.OnProgress)
 							if sres.OK && !sres.Already {
@@ -969,7 +981,7 @@ func buildDaemonRunArgs(ov config.Overrides, debugFlag bool, paths *config.Resol
 	args := []string{"run", "--daemon"}
 	// Only pass --config when explicitly requested or the config file already exists on disk;
 	// otherwise starting/registering before `agy-hub init` would trigger strict missing-explicit-config failure.
-	explicitCfg := strings.TrimSpace(ov.ConfigFile) != "" || strings.TrimSpace(os.Getenv("AGY_HUB_CONFIG")) != ""
+	explicitCfg := isExplicitConfig(ov)
 	if explicitCfg {
 		args = append(args, "--config", paths.ConfigFile)
 	} else if st, err := os.Stat(paths.ConfigFile); err == nil && !st.IsDir() {

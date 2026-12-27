@@ -444,9 +444,6 @@ func (c *PrivacyGuardCache) compileChecked(tpl []byte) ([]byte, []byte, string, 
 	}
 	// Safety: prevent accidental </script closure after minification (minifier unescapes \/ inside strings).
 	minJS = scriptCloseTagRe.ReplaceAll(minJS, []byte(`<\/script`))
-	if scriptCloseTagRe.Match(minJS) {
-		return nil, nil, "", errors.New("minified privacy_guard.js contains forbidden </script sequence")
-	}
 	return minJS, GzipBest(minJS), shaHex(minJS, 12), nil
 }
 

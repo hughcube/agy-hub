@@ -195,6 +195,18 @@ func (c *lruCache[V]) Put(k string, v V) {
 	}
 }
 
+func (c *lruCache[V]) EnsureMinCap(minCap, maxCap int) {
+	if c == nil || minCap <= c.cap {
+		return
+	}
+	if maxCap > 0 && minCap > maxCap {
+		minCap = maxCap
+	}
+	if minCap > c.cap {
+		c.cap = minCap
+	}
+}
+
 func (c *lruCache[V]) Clear() {
 	if c == nil {
 		return
@@ -876,6 +888,12 @@ func (s *Supervisor) getCachedConvSteps(cid string, sig convSig) *int {
 }
 
 func (s *Supervisor) computeStaleWithConvDBs(summaries map[string]any, dbSteps map[string]dbStepInfo) (map[string]staleEntry, int) {
+	const hardCap = 20000
+	if needed := len(summaries) + 256; needed > maxConvStepCache {
+		s.knownLoaded.EnsureMinCap(needed, hardCap)
+		s.convStepCache.EnsureMinCap(needed, hardCap)
+		s.sessionBaseline.EnsureMinCap(needed, hardCap)
+	}
 	staleMap := map[string]staleEntry{}
 	busyCount := 0
 	for cidS, rawSum := range summaries {
@@ -1467,11 +1485,14 @@ func (s *Supervisor) SyncOnce(ctx context.Context, force bool) int {
 	var (
 		candidates      []candidateRow
 		hasPendingEmpty bool
+		dbQueryFailed   bool
 		err             error
 	)
 	if hasLocalDB {
 		candidates, hasPendingEmpty, err = s.queryCandidates(ctx)
 		if err != nil {
+			dbQueryFailed = true
+			s.lastDBSig = nil
 			slog.Debug("read-only summary db query failed", "error", err)
 			s.setError("sqlite: " + err.Error())
 			if !obsActive {
@@ -1505,22 +1526,25 @@ func (s *Supervisor) SyncOnce(ctx context.Context, force bool) int {
 	}
 
 	usedImmutable := s.lastQueryImmutable
-	dbSteps := make(map[string]dbStepInfo, len(s.lastDBSteps))
+	var dbSteps map[string]dbStepInfo
 	hasAnyStep := false
-	for k, v := range s.lastDBSteps {
-		dbSteps[k] = v
-		if v.steps != nil {
-			hasAnyStep = true
+	if !dbQueryFailed {
+		dbSteps = make(map[string]dbStepInfo, len(s.lastDBSteps))
+		for k, v := range s.lastDBSteps {
+			dbSteps[k] = v
+			if v.steps != nil {
+				hasAnyStep = true
+			}
 		}
 	}
-	needStaleCheck := ((hasAnyStep || s.knownLoaded.Len() > 0 || hubWasBusy) && !usedImmutable && (len(candidates) > 0 || s.knownLoaded.Len() > 0 || hubWasBusy)) || obsActive
+	needStaleCheck := (!dbQueryFailed && (hasAnyStep || s.knownLoaded.Len() > 0 || hubWasBusy) && !usedImmutable && (len(candidates) > 0 || s.knownLoaded.Len() > 0 || hubWasBusy)) || obsActive
 
 	if len(pending) == 0 && !needStaleCheck {
-		if !hasPendingEmpty && !usedImmutable && s.auth.GetSession() == session {
+		if !dbQueryFailed && !hasPendingEmpty && !usedImmutable && s.auth.GetSession() == session {
 			sigCopy := sig
 			s.lastDBSig = &sigCopy
 		}
-		if s.auth.GetSession() == session {
+		if !dbQueryFailed && s.auth.GetSession() == session {
 			s.setError("")
 		}
 		tracked, stateChanged := s.takeDeferredCallbacksLocked()
@@ -1559,6 +1583,10 @@ func (s *Supervisor) SyncOnce(ctx context.Context, force bool) int {
 	if summaries, ok := resp["trajectorySummaries"].(map[string]any); ok {
 		observedSummaries = summaries
 		if s.auth.GetSession() == session && session == s.lastSession {
+			const hardCap = 20000
+			if needed := len(summaries) + 256; needed > maxKnownLoaded {
+				s.knownLoaded.EnsureMinCap(needed, hardCap)
+			}
 			for k := range summaries {
 				s.markLoadedNoPublish(k)
 			}
@@ -1567,9 +1595,19 @@ func (s *Supervisor) SyncOnce(ctx context.Context, force bool) int {
 			if s.stateEpoch == phaseAEpoch {
 				s.updateHubStepsCache(summaries)
 				s.publishTrackedCIDsSnapshot()
-				if !usedImmutable {
+				if !dbQueryFailed && !usedImmutable {
 					staleMap, busyCount := s.computeStaleWithConvDBs(summaries, dbSteps)
 					s.updateStaleIfSameSession(session, staleMap, busyCount)
+				} else if dbQueryFailed {
+					busyCount := 0
+					for _, rawSum := range summaries {
+						if isHubSummaryBusy(rawSum) {
+							busyCount++
+						}
+					}
+					s.mu.Lock()
+					s.hubBusyCount = busyCount
+					s.mu.Unlock()
 				}
 			} else {
 				s.publishTrackedCIDsSnapshot()
@@ -1584,11 +1622,11 @@ func (s *Supervisor) SyncOnce(ctx context.Context, force bool) int {
 		}
 	}
 	if len(toLoad) == 0 {
-		if !hasPendingEmpty && !usedImmutable && s.stateEpoch == phaseAEpoch && s.auth.GetSession() == session {
+		if !dbQueryFailed && !hasPendingEmpty && !usedImmutable && s.stateEpoch == phaseAEpoch && s.auth.GetSession() == session {
 			sigCopy := sig
 			s.lastDBSig = &sigCopy
 		}
-		if s.auth.GetSession() == session {
+		if !dbQueryFailed && s.auth.GetSession() == session {
 			s.setError("")
 		}
 		tracked, stateChanged := s.takeDeferredCallbacksLocked()

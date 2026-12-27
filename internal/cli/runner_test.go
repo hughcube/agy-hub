@@ -835,4 +835,30 @@ func TestBuildHandoffRunArgsStripsAutostart(t *testing.T) {
 			t.Fatalf("expected buildHandoffRunArgs to strip --autostart=true, got %v", gotEq)
 		}
 	}
+
+	// Foreground `run` self-handoff must always include --daemon so detached daemon logs cleanly.
+	gotFg := buildHandoffRunArgs([]string{"run", "--hub-port", "4500"}, paths, &service.RestartRequest{})
+	hasDaemon := false
+	for _, tok := range gotFg {
+		if tok == "--daemon" {
+			hasDaemon = true
+			break
+		}
+	}
+	if !hasDaemon {
+		t.Fatalf("expected buildHandoffRunArgs to append --daemon for foreground run, got %v", gotFg)
+	}
+}
+
+func TestIsExplicitConfigRespectsHomeOverride(t *testing.T) {
+	t.Setenv("AGY_HUB_CONFIG", filepath.Join(t.TempDir(), "env-config.json"))
+	if !isExplicitConfig(config.Overrides{}) {
+		t.Fatal("expected AGY_HUB_CONFIG without --home to be treated as explicit")
+	}
+	if isExplicitConfig(config.Overrides{HomeDir: t.TempDir()}) {
+		t.Fatal("expected --home override to suppress AGY_HUB_CONFIG explicit flag")
+	}
+	if !isExplicitConfig(config.Overrides{HomeDir: t.TempDir(), ConfigFile: "custom.json"}) {
+		t.Fatal("expected explicit --config alongside --home to remain explicit")
+	}
 }

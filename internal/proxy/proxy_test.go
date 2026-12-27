@@ -2021,10 +2021,11 @@ func TestProxyProtocolHardeningDoubleSlash405AllowWSNon101AndDeflate(t *testing.
 		t.Fatalf("expected guard script to be injected before <body> when <head> is missing, got: %s", patchedNoHead)
 	}
 
-	// 5. 503 waiting page includes viewport-fit=auto and sanitized X-Agy-Hub-State.
-	_, waitBody := BuildWaitingResponse(true, "waiting_network", probe.Status{Streak: 1, Required: 3}, "127.0.0.1", "4401")
-	if !strings.Contains(string(waitBody), "viewport-fit=auto") || !strings.Contains(string(waitBody), "1/3") {
-		t.Fatalf("expected waiting page to include viewport-fit=auto and 1/3 checks, got: %s", string(waitBody))
+	// 5. 503 waiting page includes viewport-fit=cover, live status, and sanitized X-Agy-Hub-State.
+	_, waitBody := BuildWaitingResponse(true, "waiting_network", probe.Status{Streak: 1, Required: 3, ElapsedSecs: 2.5}, "127.0.0.1", "4401")
+	waitStr := string(waitBody)
+	if !strings.Contains(waitStr, "viewport-fit=cover") || !strings.Contains(waitStr, "1/3") || !strings.Contains(waitStr, "2.5s") || !strings.Contains(waitStr, "/__agy_health") {
+		t.Fatalf("expected unified waiting page with viewport-fit=cover, 1/3 checks, elapsed, and health poller, got: %s", waitStr)
 	}
 	if got := SanitizeHubStateHeader("soft_restarting\r\nX-Inject: 1"); got != "soft_restartingX-Inject1" {
 		t.Fatalf("unexpected sanitized hub state: %q", got)

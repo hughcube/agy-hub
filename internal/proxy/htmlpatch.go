@@ -877,6 +877,9 @@ func BuildWaitingResponse(wantHTML bool, hubState string, ps probe.Status, reqHo
 			"required_ok":    ps.Required,
 			"elapsed_secs":   ps.ElapsedSecs,
 		}
+		if ps.URL != "" {
+			probeObj["url"] = config.RedactSecrets(ps.URL)
+		}
 		if ps.LastError != "" {
 			probeObj["last_error"] = config.RedactSecrets(ps.LastError)
 		}
@@ -888,30 +891,222 @@ func BuildWaitingResponse(wantHTML bool, hubState string, ps probe.Status, reqHo
 		return "application/json; charset=utf-8", b
 	}
 
-	title := "Starting Antigravity Hub…"
+	badgeCls := "warn"
+	badgeTxt := "正在启动中"
+	heading := "正在启动 Antigravity"
+	desc := "守护进程正在初始化，检测到服务就绪后将自动跳转进入。"
 	switch hubState {
 	case "waiting_network", "probe_timeout":
-		title = "Waiting for network…"
+		badgeTxt = "等待网络就绪"
+		heading = "正在等待网络就绪"
+		desc = "正在持续检测网络连通性，网络稳定后将自动启动服务并跳转进入。"
 	case "soft_restarting", "restarting":
-		title = "Refreshing Antigravity Hub…"
+		badgeTxt = "正在刷新服务"
+		heading = "正在刷新 Antigravity"
+		desc = "本地服务正在平滑重启，检测到服务就绪后将自动跳转进入。"
+	case "host_offline":
+		badgeCls = ""
+		badgeTxt = "本地服务离线"
+		heading = "正在等待 Antigravity 上线"
+		desc = "本机可能未启动 agy 守护进程、处于休眠状态，或 SSH 反向隧道正在重连。检测到服务就绪后将自动跳转进入。"
 	}
-	elapsedRow := ""
+
+	var statusParts []string
+	if hubState != "" {
+		statusParts = append(statusParts, "Hub 状态 "+hubState)
+	}
+	if ps.Required > 0 {
+		statusParts = append(statusParts, fmt.Sprintf("网络拨测 %d/%d", ps.Streak, ps.Required))
+	}
 	if ps.ElapsedSecs > 0 {
-		elapsedRow = fmt.Sprintf(`<div><span>Elapsed</span><code>%.1fs</code></div>`, ps.ElapsedSecs)
+		statusParts = append(statusParts, fmt.Sprintf("已等待 %.1fs", ps.ElapsedSecs))
 	}
-	errRow := ""
 	if ps.LastError != "" {
-		errRow = fmt.Sprintf(`<div><span>Last error</span><code>%s</code></div>`, html.EscapeString(config.RedactSecrets(ps.LastError)))
+		statusParts = append(statusParts, config.RedactSecrets(ps.LastError))
 	}
-	rawHTML := fmt.Sprintf(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=auto"><noscript><meta http-equiv="refresh" content="3"></noscript><title>%s</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0d0f17;color:#e5e7eb;font-family:system-ui,-apple-system,sans-serif}.card{max-width:460px;width:90vw;padding:24px;border-radius:16px;background:#141724;border:1px solid rgba(255,255,255,.08);box-shadow:0 16px 48px rgba(0,0,0,.45)}h1{margin:0 0 12px;font-size:18px;font-weight:600}.meta{display:grid;gap:8px;font-size:13px;color:#9ca3af;margin:14px 0}.meta div{display:flex;justify-content:space-between;gap:12px}code{color:#cbd5e1;font-size:12px;word-break:break-all}.actions{display:flex;gap:10px;margin-top:16px}button,a{padding:8px 14px;border-radius:8px;font-size:13px;cursor:pointer;text-decoration:none;border:1px solid rgba(255,255,255,.12);background:#1f2438;color:#fff}</style></head><body><div class="card"><h1>%s</h1><div class="meta"><div><span>Hub state</span><code>%s</code></div><div><span>Target</span><code>%s</code></div><div><span>Checks</span><code>%d/%d</code></div>%s%s</div><div class="actions"><button onclick="location.reload()">Reload</button><a href="/">Home</a></div></div><script>(function(){var busy=false;function poll(){if(busy)return;busy=true;var c=typeof AbortController!=='undefined'?new AbortController():null;var t=c?setTimeout(function(){try{c.abort();}catch(e){}},3500):0;fetch('/__agy_health',{cache:'no-store',signal:c?c.signal:undefined}).then(function(r){if(t)clearTimeout(t);busy=false;if(r.ok)location.reload();}).catch(function(){if(t)clearTimeout(t);busy=false;});}setTimeout(poll,800);setInterval(poll,3000);})();</script></body></html>`,
-		html.EscapeString(title),
-		html.EscapeString(title),
-		html.EscapeString(hubState),
-		html.EscapeString(config.RedactSecrets(ps.URL)),
-		ps.Streak,
-		ps.Required,
-		elapsedRow,
-		errRow,
+	initStatus := "准备开始探测 /__agy_health …"
+	if len(statusParts) > 0 {
+		initStatus = strings.Join(statusParts, " · ")
+	}
+	badgeAttr := "badge"
+	if badgeCls != "" {
+		badgeAttr = "badge " + badgeCls
+	}
+
+	rawHTML := fmt.Sprintf(`<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#070708">
+<noscript><meta http-equiv="refresh" content="3"></noscript>
+<title>%s — Antigravity</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;min-height:100dvh;display:flex;align-items:center;justify-content:center;background:#070708;color:#fff;font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;padding:calc(env(safe-area-inset-top,0px) + 20px) 16px calc(env(safe-area-inset-bottom,0px) + 20px)}
+.card{width:min(460px,100%%);background:#131317;border:1px solid rgba(255,255,255,.09);border-radius:16px;padding:26px 24px;box-shadow:0 24px 60px rgba(0,0,0,.58)}
+.badge{display:inline-flex;align-items:center;gap:8px;font-size:12px;font-weight:500;color:#fbbf24;background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.28);border-radius:999px;padding:4px 11px;margin-bottom:14px}
+.badge.ok{color:#4ade80;background:rgba(34,197,94,.12);border-color:rgba(34,197,94,.32)}
+.badge.warn{color:#60a5fa;background:rgba(59,130,246,.12);border-color:rgba(59,130,246,.32)}
+.dot{width:7px;height:7px;border-radius:50%%;background:#f59e0b;animation:pulse 1.5s infinite}
+.badge.ok .dot{background:#22c55e;animation:none}
+.badge.warn .dot{background:#3b82f6}
+@keyframes pulse{0%%,100%%{opacity:1}50%%{opacity:.35}}
+h1{margin:0 0 8px;font-size:19px;font-weight:600;color:#fff;letter-spacing:-.01em}
+p{margin:6px 0;font-size:13.5px;color:#bcbdc6;line-height:1.6}
+.status{margin-top:16px;padding:11px 13px;border-radius:10px;background:rgba(255,255,255,.042);border:1px solid rgba(255,255,255,.07);font-size:12px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#a1a1aa;line-height:1.55;word-break:break-word}
+.acts{display:flex;gap:10px;margin-top:18px}
+button{flex:1;display:inline-flex;align-items:center;justify-content:center;border:0;border-radius:9px;padding:10px 14px;font-size:13.5px;font-weight:500;cursor:pointer;transition:opacity .15s,background .15s;-webkit-tap-highlight-color:transparent}
+.pri{background:#2f71e3;color:#fff}
+.pri:hover{filter:brightness(1.08)}
+.pri:disabled{opacity:.6;cursor:wait}
+.sec{background:rgba(255,255,255,.075);color:#fff;border:1px solid rgba(255,255,255,.1)}
+.sec:hover{background:rgba(255,255,255,.12)}
+.hint{margin-top:14px;font-size:11.5px;color:#71717a;text-align:center}
+</style>
+</head>
+<body>
+<div class="card">
+<div class="%s" id="badge"><span class="dot"></span><span id="badgeTxt">%s</span></div>
+<h1 id="title">%s</h1>
+<p id="desc">%s</p>
+<div class="status" id="st">%s</div>
+<div class="acts">
+<button type="button" class="pri" id="btnCheck">立即探测</button>
+<button type="button" class="sec" id="btnReload">刷新页面</button>
+</div>
+<div class="hint" id="hint">每 3 秒自动探测一次 · 服务就绪后自动跳转</div>
+</div>
+<script>
+(function(){
+  var INTERVAL = 3;
+  var tries = 0, countdown = INTERVAL, busy = false, done = false, timer = null;
+  var st = document.getElementById('st');
+  var hint = document.getElementById('hint');
+  var badge = document.getElementById('badge');
+  var badgeTxt = document.getElementById('badgeTxt');
+  var titleEl = document.getElementById('title');
+  var descEl = document.getElementById('desc');
+  var btnCheck = document.getElementById('btnCheck');
+  var btnReload = document.getElementById('btnReload');
+
+  function setBadge(cls, txt) {
+    badge.className = 'badge' + (cls ? ' ' + cls : '');
+    badgeTxt.textContent = txt;
+  }
+
+  function applyState(state) {
+    if (state === 'host_offline') {
+      setBadge('', '本地服务离线');
+      titleEl.textContent = '正在等待 Antigravity 上线';
+      descEl.textContent = '本机可能未启动 agy 守护进程、处于休眠状态，或 SSH 反向隧道正在重连。检测到服务就绪后将自动跳转进入。';
+    } else if (state === 'waiting_network' || state === 'probe_timeout') {
+      setBadge('warn', '等待网络就绪');
+      titleEl.textContent = '正在等待网络就绪';
+      descEl.textContent = '正在持续检测网络连通性，网络稳定后将自动启动服务并跳转进入。';
+    } else if (state === 'soft_restarting' || state === 'restarting') {
+      setBadge('warn', '正在刷新服务');
+      titleEl.textContent = '正在刷新 Antigravity';
+      descEl.textContent = '本地服务正在平滑重启，检测到服务就绪后将自动跳转进入。';
+    } else {
+      setBadge('warn', '正在启动中');
+      titleEl.textContent = '正在启动 Antigravity';
+      descEl.textContent = '守护进程正在初始化，检测到服务就绪后将自动跳转进入。';
+    }
+  }
+
+  function updateHint() {
+    if (done) return;
+    hint.textContent = (busy ? '正在探测…' : ('将在 ' + countdown + ' 秒后自动探测')) + ' · 已尝试 ' + tries + ' 次';
+  }
+
+  function probe() {
+    if (busy || done) return;
+    busy = true;
+    btnCheck.disabled = true;
+    tries++;
+    countdown = INTERVAL;
+    updateHint();
+    var t0 = Date.now();
+    var ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    var abortTmr = ac ? setTimeout(function(){ try { ac.abort(); } catch(e){} }, 4000) : null;
+
+    fetch('/__agy_health', { cache: 'no-store', signal: ac ? ac.signal : undefined })
+      .then(function(r){
+        if (abortTmr) clearTimeout(abortTmr);
+        var ms = Date.now() - t0;
+        if (r.ok) {
+          done = true;
+          if (timer) clearInterval(timer);
+          setBadge('ok', '已连接');
+          st.textContent = '服务已就绪 (' + ms + 'ms)，正在自动进入…';
+          hint.textContent = '即将自动刷新页面';
+          setTimeout(function(){ location.reload(); }, 300);
+          return;
+        }
+        return r.json().catch(function(){ return null; }).then(function(d){
+          if (d && d.hub_state === 'host_offline') {
+            applyState('host_offline');
+            st.textContent = '第 ' + tries + ' 次探测 (' + ms + 'ms)：网关正常，但本机隧道未连接（HTTP ' + r.status + '）';
+          } else if (d && d.hub_state) {
+            applyState(d.hub_state);
+            var parts = ['Hub 状态 ' + d.hub_state];
+            if (d.probe && d.probe.required_ok) {
+              parts.push('网络拨测 ' + (d.probe.consecutive_ok || 0) + '/' + d.probe.required_ok);
+            }
+            if (d.probe && d.probe.elapsed_secs > 0) {
+              parts.push('已等待 ' + Number(d.probe.elapsed_secs).toFixed(1) + 's');
+            }
+            if (d.probe && d.probe.last_error) {
+              parts.push(d.probe.last_error);
+            }
+            st.textContent = '第 ' + tries + ' 次探测 (' + ms + 'ms)：' + parts.join(' · ');
+          } else {
+            setBadge('', '等待恢复');
+            st.textContent = '第 ' + tries + ' 次探测 (' + ms + 'ms)：上游暂不可用（HTTP ' + r.status + '）';
+          }
+        });
+      })
+      .catch(function(){
+        if (abortTmr) clearTimeout(abortTmr);
+        setBadge('', '网络不可达');
+        st.textContent = '第 ' + tries + ' 次探测：无法连接服务，请检查网络或稍后重试';
+      })
+      .then(function(){
+        if (done) return;
+        busy = false;
+        btnCheck.disabled = false;
+        countdown = INTERVAL;
+        updateHint();
+      });
+  }
+
+  btnCheck.onclick = function(){ probe(); };
+  btnReload.onclick = function(){ location.reload(); };
+  document.addEventListener('visibilitychange', function(){
+    if (!document.hidden && !busy && !done) probe();
+  });
+
+  setTimeout(probe, 600);
+  timer = setInterval(function(){
+    if (busy || done) return;
+    countdown--;
+    if (countdown <= 0) {
+      probe();
+    } else {
+      updateHint();
+    }
+  }, 1000);
+})();
+</script>
+</body>
+</html>`,
+		html.EscapeString(heading),
+		badgeAttr,
+		html.EscapeString(badgeTxt),
+		html.EscapeString(heading),
+		html.EscapeString(desc),
+		html.EscapeString(initStatus),
 	)
 	_ = reqHost
 	_ = reqPort

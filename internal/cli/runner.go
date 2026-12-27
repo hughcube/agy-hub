@@ -446,14 +446,12 @@ waitLoop:
 				slog.Info("stop.flag detected; shutting down cleanly")
 				break waitLoop
 			}
-			if req := service.ReadRestartFlag(paths); req != nil {
+			if req, rawBytes := service.ReadRestartFlagWithBytes(paths); req != nil {
 				if consumedRestartID != "" && req.RequestID == consumedRestartID {
 					_ = service.RemoveFileWithRetry(paths.RestartFlag)
 					continue
 				}
-				if st, serr := os.Lstat(paths.RestartFlag); serr == nil && !service.IsUnsafeLink(paths.RestartFlag) && st.Mode().IsRegular() && st.Size() <= 64*1024 {
-					restartFlagBytes, _ = os.ReadFile(paths.RestartFlag)
-				}
+				restartFlagBytes = rawBytes
 				slog.Info("restart.flag detected; initiating safe self-handoff")
 				restartReq = req
 				break waitLoop
@@ -498,20 +496,29 @@ waitLoop:
 		restartReq = nil
 	}
 
-	if !service.IsUnsafeLink(paths.PIDFile) {
-		_ = os.Remove(paths.PIDFile)
-	}
-	// Only remove stop.flag when we are actually stopping (never during self-handoff, where a concurrent
-	// `agy-hub stop` could drop stop.flag right before handoff and must win over restart).
-	if restartReq == nil && !service.IsUnsafeLink(paths.StopFlag) {
-		_ = os.Remove(paths.StopFlag)
-	}
-	if !service.IsUnsafeLink(paths.RestartFlag) {
+	cleanupConsumedRestartFlag := func() {
+		if service.IsUnsafeLink(paths.RestartFlag) {
+			return
+		}
 		if len(restartFlagBytes) == 0 {
 			_ = service.RemoveFileWithRetry(paths.RestartFlag)
 		} else if cur, err := os.ReadFile(paths.RestartFlag); err == nil && string(cur) == string(restartFlagBytes) {
 			_ = service.RemoveFileWithRetry(paths.RestartFlag)
 		}
+	}
+
+	if !service.IsUnsafeLink(paths.PIDFile) {
+		_ = service.RemoveFileWithRetry(paths.PIDFile)
+	}
+	// Only remove stop.flag and restart.flag before lock release when actually stopping.
+	// During self-handoff, keep restart.flag intact across lock.Release() so a concurrent `agy-hub stop`
+	// sees the in-progress transition and drops stop.flag; StartDaemonForHandoff removes the consumed
+	// restart.flag under .start.lock.
+	if restartReq == nil {
+		if !service.IsUnsafeLink(paths.StopFlag) {
+			_ = service.RemoveFileWithRetry(paths.StopFlag)
+		}
+		cleanupConsumedRestartFlag()
 	}
 	lock.Release()
 
@@ -531,6 +538,8 @@ waitLoop:
 		for attempt := 0; attempt < 3; attempt++ {
 			// Honor a concurrent stop.flag dropped during the handoff retry window.
 			if st, err := os.Lstat(paths.StopFlag); err == nil && !service.IsUnsafeLink(paths.StopFlag) && st.Mode().IsRegular() {
+				_ = service.RemoveFileWithRetry(paths.StopFlag)
+				cleanupConsumedRestartFlag()
 				return 0
 			}
 			res := service.StartDaemonForHandoff(cfg, paths, handoffArgs, restartFlagBytes)
@@ -540,9 +549,12 @@ waitLoop:
 			lastErr = res.Error
 			time.Sleep(500 * time.Millisecond)
 			if st, err := os.Lstat(paths.StopFlag); err == nil && !service.IsUnsafeLink(paths.StopFlag) && st.Mode().IsRegular() {
+				_ = service.RemoveFileWithRetry(paths.StopFlag)
+				cleanupConsumedRestartFlag()
 				return 0
 			}
 		}
+		cleanupConsumedRestartFlag()
 		service.AppendErrLogLine(paths.ErrLogFile, fmt.Sprintf("[%s] self-handoff restart failed after 3 attempts: %s\n", time.Now().Format(time.RFC3339), config.RedactSecrets(lastErr)))
 		return 1
 	}
@@ -694,14 +706,25 @@ func buildHandoffRunArgs(baseArgs []string, paths *config.ResolvedPaths, req *se
 		}
 	}
 
-	out := make([]string, 0, len(baseArgs)+6)
+	out := make([]string, 0, len(baseArgs)+7)
 	seen := map[string]bool{}
 	hasNoProbe := false
+	hasDaemon := false
 	for i := 0; i < len(baseArgs); i++ {
 		tok := baseArgs[i]
 		// Self-handoff (`restart` / `upgrade`) is an active warm restart, never an OS boot autostart.
 		if tok == "--autostart" || strings.HasPrefix(tok, "--autostart=") {
 			continue
+		}
+		if tok == "--daemon" {
+			hasDaemon = true
+		} else if strings.HasPrefix(tok, "--daemon=") {
+			// Self-handoff always spawns a detached daemon; normalize --daemon=false to --daemon.
+			v := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(tok, "--daemon=")))
+			if v == "false" || v == "0" {
+				continue
+			}
+			hasDaemon = true
 		}
 		if tok == "--no-probe" || strings.HasPrefix(tok, "--no-probe=") {
 			curVal := true
@@ -750,6 +773,9 @@ func buildHandoffRunArgs(baseArgs []string, paths *config.ResolvedPaths, req *se
 		if rep, ok := overrideVal[k]; ok && !seen[k] {
 			out = append(out, k, rep)
 		}
+	}
+	if !hasDaemon {
+		out = append(out, "--daemon")
 	}
 	if req != nil && req.NoProbe != nil && *req.NoProbe && !hasNoProbe {
 		out = append(out, "--no-probe")
