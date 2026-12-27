@@ -263,6 +263,46 @@
     };
   }
 
+  // Prevent detached zero-volume audio unlock probes (e.g. upstream sound unlock playing a
+  // silent WAV with volume=0 on first pointerdown/keydown) from hijacking mobile OS audio
+  // focus and pausing background music apps. On iOS Safari HTMLMediaElement.volume is read-only
+  // (always returns 1), so track the JS-assigned intended volume in a WeakMap.
+  if (typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype) {
+    var intendedMediaVolume = typeof WeakMap !== 'undefined' ? new WeakMap() : null;
+    var volDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'volume');
+    if (volDesc && volDesc.set && intendedMediaVolume) {
+      Object.defineProperty(HTMLMediaElement.prototype, 'volume', {
+        get: function () {
+          return volDesc.get ? volDesc.get.call(this) : 1;
+        },
+        set: function (v) {
+          var num = Number(v);
+          if (!isNaN(num)) intendedMediaVolume.set(this, num);
+          try {
+            return volDesc.set.call(this, v);
+          } catch (e) {}
+        },
+        configurable: true,
+      });
+    }
+    var origMediaPlay = HTMLMediaElement.prototype.play;
+    if (typeof origMediaPlay === 'function') {
+      HTMLMediaElement.prototype.play = function () {
+        try {
+          var isAudio = typeof HTMLAudioElement !== 'undefined' && this instanceof HTMLAudioElement;
+          var isDetached = this.isConnected === false;
+          var hasIntended = intendedMediaVolume && intendedMediaVolume.has(this);
+          var silentIntended = hasIntended ? intendedMediaVolume.get(this) <= 0 : false;
+          var isSilent = silentIntended || this.volume === 0 || this.muted === true;
+          if (isAudio && isDetached && isSilent) {
+            return Promise.resolve();
+          }
+        } catch (e) {}
+        return origMediaPlay.apply(this, arguments);
+      };
+    }
+  }
+
   // =========================================================================
   // 2. Cross-device fault detection, offline circuit breaker, and floating status/refresh orb
   // =========================================================================

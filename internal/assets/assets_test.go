@@ -271,6 +271,18 @@ Object.defineProperty(FakeIframe.prototype, 'srcdoc', {
   set(v) { this._srcdoc = v; },
   configurable: true
 });
+let mediaPlayCalls = 0;
+function FakeMedia() { FakeEl.call(this); this.isConnected = false; this.muted = false; this.src = ''; }
+FakeMedia.prototype = Object.create(FakeEl.prototype);
+// Simulate iOS Safari read-only volume (getter always returns 1 even after setter is called with 0)
+Object.defineProperty(FakeMedia.prototype, 'volume', {
+  get() { return 1; },
+  set() {},
+  configurable: true
+});
+FakeMedia.prototype.play = function() { mediaPlayCalls++; return Promise.resolve(); };
+function FakeAudio() { FakeMedia.call(this); }
+FakeAudio.prototype = Object.create(FakeMedia.prototype);
 function FakeXHR() { this.readyState = 0; this._listeners = {}; }
 FakeXHR.prototype.open = function(m, u) { this._opened = [m, u]; this.readyState = 1; };
 FakeXHR.prototype.send = function() { this._sent = true; };
@@ -304,9 +316,12 @@ const sandbox = {
   Element: FakeEl,
   HTMLImageElement: FakeImg,
   HTMLIFrameElement: FakeIframe,
+  HTMLMediaElement: FakeMedia,
+  HTMLAudioElement: FakeAudio,
   XMLHttpRequest: FakeXHR,
   WebSocket: FakeWS,
   RTCPeerConnection: FakeRTC,
+  WeakMap,
   fetch: rawFetch,
   localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
   sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
@@ -410,6 +425,23 @@ sandbox.fetch('/exa.seat_management_pb.SeatManagementService/RecordError', { met
   // Subsequent same-origin API call must NOT be short-circuited by offline downMode
   const apiResp = await sandbox.fetch('/api/ping');
   assert.strictEqual(apiResp.status, 200);
+
+  // 7. Detached zero-volume audio unlock probe is suppressed (even when volume getter stays 1 like iOS Safari),
+  //    while non-zero volume playback and DOM-connected audio elements pass through normally.
+  const probeAudio = new sandbox.HTMLAudioElement();
+  probeAudio.src = 'blob:https://agy.example.com/silent-wav';
+  probeAudio.volume = 0;
+  await probeAudio.play();
+  assert.strictEqual(mediaPlayCalls, 0, 'detached zero-volume unlock probe must not call native play()');
+  probeAudio.volume = 0.8;
+  await probeAudio.play();
+  assert.strictEqual(mediaPlayCalls, 1, 'non-zero volume playback on reused Audio must pass through');
+  const domAudio = new sandbox.HTMLAudioElement();
+  domAudio.isConnected = true;
+  domAudio.volume = 0;
+  await domAudio.play();
+  assert.strictEqual(mediaPlayCalls, 2, 'DOM-connected audio element must pass through');
+
   process.exit(0);
 }).catch((err) => {
   console.error(err);
