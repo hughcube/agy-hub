@@ -3839,6 +3839,7 @@
       try {
         var u = new URL(raw, location.origin);
         if (u.origin !== location.origin) return '';
+        if (u.pathname.indexOf('/') !== 0 || u.pathname.indexOf('//') === 0) return '';
         return u.pathname + u.search + u.hash;
       } catch (e) {
         return '';
