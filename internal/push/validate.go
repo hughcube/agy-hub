@@ -170,7 +170,52 @@ func isPublicAddr(addr netip.Addr) bool {
 	return false
 }
 
-// verifyEndpointPublicDNS resolves the push endpoint hostname locally and ensures EVERY resolved IP is public.
+func isKnownPushGatewayHost(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "" {
+		return false
+	}
+	switch h {
+	case "web.push.apple.com", "fcm.googleapis.com", "android.googleapis.com":
+		return true
+	}
+	for _, suffix := range []string{
+		".push.apple.com",
+		".fcm.googleapis.com",
+		".push.services.mozilla.com",
+		".notify.windows.com",
+	} {
+		if strings.HasSuffix(h, suffix) && len(h) > len(suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// isFakeIPAddr reports whether addr falls in RFC 2544 (198.18.0.0/15), the standard
+// synthetic Fake-IP pool used by local TUN proxies (Mihomo/Clash/sing-box/Surge).
+func isFakeIPAddr(addr netip.Addr) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
+		return false
+	}
+	a := addr.Unmap()
+	if !a.Is4() {
+		return false
+	}
+	b := a.As4()
+	return b[0] == 198 && (b[1] == 18 || b[1] == 19)
+}
+
+func isAllowedPushDestinationIP(host string, addr netip.Addr) bool {
+	if isPublicAddr(addr) {
+		return true
+	}
+	// Only permit TUN Fake-IP (198.18.0.0/15) for verified official Web Push gateway domains;
+	// true loopback/private/link-local addresses remain strictly blocked for all hosts.
+	return isKnownPushGatewayHost(host) && isFakeIPAddr(addr)
+}
+
+// verifyEndpointPublicDNS resolves the push endpoint hostname locally and ensures EVERY resolved IP is allowed.
 func verifyEndpointPublicDNS(ctx context.Context, endpoint string) error {
 	u, err := ValidateEndpointURL(endpoint)
 	if err != nil {
@@ -191,7 +236,7 @@ func verifyEndpointPublicDNS(ctx context.Context, endpoint string) error {
 		return errors.New("push endpoint resolved to no IP addresses")
 	}
 	for _, ip := range ips {
-		if !isPublicAddr(ip) {
+		if !isAllowedPushDestinationIP(host, ip) {
 			return errors.New("push endpoint resolved to non-public IP")
 		}
 	}
@@ -239,7 +284,7 @@ func newSafePushHTTPClient() *http.Client {
 				return nil, errors.New("blocked push destination: no IP resolved")
 			}
 			for _, ip := range ips {
-				if !isPublicAddr(ip) {
+				if !isAllowedPushDestinationIP(host, ip) {
 					return nil, errors.New("blocked push destination: non-public IP resolved")
 				}
 			}

@@ -58,7 +58,9 @@ self.addEventListener('push', function (event) {
 
 self.addEventListener('notificationclick', function (event) {
   event.notification.close();
-  var rawUrl = event.notification && event.notification.data ? event.notification.data.url : '/';
+  var d = (event.notification && event.notification.data) || {};
+  // Support both agy-hub push payloads (`data.url`) and native agy --hub notifications (`data.path` / `data.cascadeId`).
+  var rawUrl = d.url || d.path || (typeof d.cascadeId === 'string' && d.cascadeId ? '/c/' + d.cascadeId : '/');
   var targetPath = sanitizeSameOriginPath(rawUrl);
   var targetObj = new URL(targetPath, self.location.origin);
   var targetUrl = targetObj.href;
