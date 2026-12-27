@@ -40,7 +40,11 @@ self.addEventListener('push', function (event) {
       if (parsed && typeof parsed === 'object') {
         if (typeof parsed.title === 'string' && parsed.title) payload.title = parsed.title;
         if (typeof parsed.body === 'string' && parsed.body) payload.body = parsed.body;
-        if (typeof parsed.url === 'string') payload.url = sanitizeSameOriginPath(parsed.url);
+        var rawTarget =
+          (typeof parsed.url === 'string' && parsed.url) ||
+          (typeof parsed.path === 'string' && parsed.path) ||
+          (isSafeCascadeID(parsed.cascadeId) ? '/c/' + parsed.cascadeId : '');
+        if (rawTarget) payload.url = sanitizeSameOriginPath(rawTarget);
         if (typeof parsed.tag === 'string' && parsed.tag) payload.tag = parsed.tag;
       }
     } catch (e) {
@@ -90,7 +94,9 @@ self.addEventListener('notificationclick', function (event) {
         if (curObj.origin !== self.location.origin) {
           return tryClient(idx + 1);
         }
-        var sameRoute = targetPath === '/' || curObj.pathname === targetObj.pathname;
+        var sameRoute =
+          targetPath === '/' ||
+          curObj.pathname + curObj.search + curObj.hash === targetObj.pathname + targetObj.search + targetObj.hash;
         var navPromise;
         if (!sameRoute) {
           if (typeof c.navigate === 'function') {
@@ -109,7 +115,9 @@ self.addEventListener('notificationclick', function (event) {
           .then(function (nc) {
             var targetClient = nc || c;
             if (typeof targetClient.focus === 'function') {
-              return targetClient.focus();
+              return targetClient.focus().catch(function () {
+                return undefined;
+              });
             }
             return undefined;
           })

@@ -3,6 +3,7 @@
 package keys
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -71,6 +72,8 @@ func readRegularPrivateKeyNoFollow(keyPath string) ([]byte, error) {
 
 func lockKeyACLUnix(_ string) error { return nil }
 
+var errUnsafeKeyTarget = errors.New("unsafe private key target")
+
 func lockKeyACLNative(keyPath string) error {
 	tok := windows.GetCurrentProcessToken()
 	u, err := tok.GetTokenUser()
@@ -116,7 +119,10 @@ func lockKeyACLNative(keyPath string) error {
 		return err
 	}
 	if info.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) != 0 {
-		return fmt.Errorf("refusing to set DACL on reparse point or directory: %s", keyPath)
+		return fmt.Errorf("%w: refusing to set DACL on reparse point or directory: %s", errUnsafeKeyTarget, keyPath)
+	}
+	if info.NumberOfLinks > 1 {
+		return fmt.Errorf("%w: refusing to set DACL on hardlinked private key: %s", errUnsafeKeyTarget, keyPath)
 	}
 	if err := windows.SetSecurityInfo(
 		h,
@@ -137,6 +143,8 @@ func lockKeyACLWindows(keyPath string, _ bool) error {
 	// no icacls /L inheritance-copy quirk, and zero TOCTOU / intermediate reset window).
 	if err := lockKeyACLNative(keyPath); err == nil {
 		return nil
+	} else if errors.Is(err, errUnsafeKeyTarget) {
+		return err
 	} else {
 		slog.Warn("native Win32 DACL hardening failed; falling back to PowerShell SetAccessControl",
 			"path", keyPath, "error", err)

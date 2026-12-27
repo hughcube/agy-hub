@@ -214,7 +214,7 @@
           (typeof HTMLSourceElement !== 'undefined' && this instanceof HTMLSourceElement))
       ) {
         v = rwSrcset(v);
-      } else if (kl === 'srcdoc' && this instanceof HTMLIFrameElement) {
+      } else if (kl === 'srcdoc' && typeof HTMLIFrameElement !== 'undefined' && this instanceof HTMLIFrameElement) {
         v = rwDoc(v);
       }
       return sa.call(this, k, v);
@@ -1230,6 +1230,10 @@
     var lpFired = false;
     fabEl.addEventListener('contextmenu', function (e) {
       e.preventDefault();
+      if (lpFired) {
+        lpFired = false;
+        return;
+      }
       openPanel();
     });
     fabEl.addEventListener('pointerdown', function (e) {
@@ -1454,9 +1458,11 @@
           var container = sampleRow.closest('aside,nav');
           if (container) return container;
         }
+        var sidebar = document.querySelector('aside,nav');
+        if (sidebar) return sidebar;
       }
     } catch (e) {}
-    return document.body || null;
+    return null;
   }
 
   function syncStaleRowObserver() {
@@ -1783,6 +1789,9 @@
     if (bannerEl) bannerEl.style.display = 'none';
   }
 
+  var onPanelOpenPushRefresh = null;
+  var sessionStalePendingReload = false;
+
   function openPanel() {
     unloading = false;
     try {
@@ -1801,6 +1810,11 @@
     updateSyncIndicators();
     runHealthCheck(true);
     fetchSyncStatus(true);
+    if (typeof onPanelOpenPushRefresh === 'function') {
+      try {
+        onPanelOpenPushRefresh();
+      } catch (e) {}
+    }
   }
 
   function updatePanelMeta(txt) {
@@ -2026,6 +2040,7 @@
 
   function fetchSyncStatus(forceNow) {
     if (!rawFetch || unloading || downMode || isPlannedRestart()) return;
+    if (sessionStalePendingReload && !forceNow) return;
     if (syncInFlight) {
       if (forceNow) syncPendingRefetch = true;
       return;
@@ -2738,6 +2753,7 @@
                 if (allowBypass) {
                   reloadDismissedForHash = '';
                 } else if (reloadDismissedForHash && reloadDismissedForHash === (nextHash || '__any__')) {
+                  sessionStalePendingReload = true;
                   stopRecoveryPoll(false, false);
                   var dismissedMsg =
                     'Status: Session rotated (dismissed by user)' +
@@ -2747,6 +2763,10 @@
                   if (forPanel || (panelEl && panelEl.style.display === 'flex')) updatePanelMeta(dismissedMsg);
                   return dismissedMsg;
                 }
+                if (!allowBypass && sessionStalePendingReload && bannerKind === 'draft_rotated' && bannerEl && bannerEl.style.display === 'flex') {
+                  stopRecoveryPoll(false, false);
+                  return 'Status: Session rotated — tap Reload';
+                }
                 var willReload = guardedReload(
                   tokenMissingOnBoot
                     ? 'Session ready'
@@ -2755,6 +2775,9 @@
                       : 'Server restarted — session refreshed',
                   { bypassThrottle: allowBypass }
                 );
+                if (!willReload) {
+                  sessionStalePendingReload = true;
+                }
                 // Only silently drop queued waiters when the page is actually reloading;
                 // otherwise settle them with 503 so pending fetch() promises never hang forever.
                 stopRecoveryPoll(false, wasPlanned && willReload);
@@ -3472,6 +3495,7 @@
     // Auto-reset leaving flag after 5s in case user cancels leave prompt or triggers an in-page download
     unloadResetTmr = setTimeout(function () {
       unloading = false;
+      if (fabEl) fabEl.classList.remove('spin');
     }, 5000);
   }
 
@@ -4594,7 +4618,7 @@
 
     function reportPresence(visible) {
       if (!pushSubscribed || !pushSuppressWhenVisible) return;
-      if (downMode || unloading || (typeof isPlannedRestart === 'function' && isPlannedRestart())) return;
+      if (downMode || (visible && unloading) || (typeof isPlannedRestart === 'function' && isPlannedRestart())) return;
       var cid = typeof currentConversationId === 'function' ? currentConversationId() : '';
       try {
         postJSON('/__agy_push/presence', { cid: cid, visible: !!visible }, !visible).catch(function () {});
@@ -4618,6 +4642,14 @@
       refreshPushState(true);
       return true;
     }
+
+    onPanelOpenPushRefresh = function () {
+      if (!pushToggleBtn || !pushHintEl) {
+        bindPushUI();
+      } else {
+        refreshPushState(false);
+      }
+    };
 
     function startPushModule() {
       if (!bindPushUI()) {
@@ -4671,10 +4703,17 @@
     var sentinel = null;
     var requesting = false;
     var lastFailAt = 0;
+    var pageHidden = false;
+    var policyDenied = false;
+
+    function detachInteractionListeners() {
+      window.removeEventListener('pointerdown', acquireWakeLock);
+      window.removeEventListener('keydown', acquireWakeLock);
+    }
 
     function acquireWakeLock() {
-      if (sentinel || requesting) return;
-      if (document.visibilityState !== 'visible') return;
+      if (sentinel || requesting || policyDenied) return;
+      if (pageHidden || document.visibilityState !== 'visible') return;
       if (window.isSecureContext === false) return;
       if (lastFailAt && Date.now() - lastFailAt < 2000) return;
       requesting = true;
@@ -4683,7 +4722,7 @@
           .then(function (lock) {
             requesting = false;
             if (!lock) return;
-            if (document.visibilityState !== 'visible') {
+            if (pageHidden || document.visibilityState !== 'visible') {
               try {
                 if (typeof lock.release === 'function') lock.release().catch(function () {});
               } catch (e) {}
@@ -4697,9 +4736,13 @@
               });
             }
           })
-          .catch(function () {
+          .catch(function (err) {
             requesting = false;
             lastFailAt = Date.now();
+            if (err && err.name === 'NotAllowedError') {
+              policyDenied = true;
+              detachInteractionListeners();
+            }
           });
       } catch (e) {
         requesting = false;
@@ -4719,17 +4762,23 @@
 
     document.addEventListener('visibilitychange', function () {
       if (document.visibilityState === 'visible') {
+        pageHidden = false;
         lastFailAt = 0;
         acquireWakeLock();
       } else {
+        pageHidden = true;
         releaseWakeLock();
       }
     });
     window.addEventListener('pageshow', function () {
+      pageHidden = false;
       lastFailAt = 0;
       acquireWakeLock();
     });
-    window.addEventListener('pagehide', releaseWakeLock);
+    window.addEventListener('pagehide', function () {
+      pageHidden = true;
+      releaseWakeLock();
+    });
     // Fallback retry on user interaction in case initial load request was deferred by browser policy.
     window.addEventListener('pointerdown', acquireWakeLock, { passive: true });
     window.addEventListener('keydown', acquireWakeLock, { passive: true });

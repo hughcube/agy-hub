@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -306,5 +307,44 @@ func TestProjectsCacheAndDiskCacheRejectSymlinks(t *testing.T) {
 	}
 	if got := sc.LoadDiskGZ("v1", "/main.js"); got != nil {
 		t.Fatalf("expected LoadDiskGZ to reject symlinked cache file, got %q", string(got))
+	}
+}
+
+func TestArtifactXMLReceivesSandboxCSP(t *testing.T) {
+	for _, ct := range []string{"application/xml; charset=utf-8", "application/mathml+xml", "application/atom+xml", "image/svg+xml"} {
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", ct)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<x xmlns="http://www.w3.org/1999/xhtml"><script>alert(1)</script></x>`))
+		}))
+		u, _ := url.Parse(up.URL)
+		port, _ := strconv.Atoi(u.Port())
+
+		cfg := config.Default()
+		cfg.HubHost = u.Hostname()
+		cfg.HubPort = port
+		auth := NewAuthStore(cfg.HubHost, cfg.HubPort)
+		auth.SetSessionForTest("sess-xml-test")
+		srv := NewServer(cfg, nil, auth, Hooks{})
+
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4401/static/artifacts/payload.xml", nil)
+		req.Host = "127.0.0.1:4401"
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		srv.Stop(context.Background())
+		up.Close()
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("ct=%s: expected 200, got %d", ct, rec.Code)
+		}
+		if csp := rec.Header().Get("Content-Security-Policy"); csp != "sandbox; default-src 'none'" {
+			t.Fatalf("ct=%s: expected sandbox CSP for artifact, got %q", ct, csp)
+		}
+		if nosniff := rec.Header().Get("X-Content-Type-Options"); nosniff != "nosniff" {
+			t.Fatalf("ct=%s: expected nosniff for artifact, got %q", ct, nosniff)
+		}
+		if xfo := rec.Header().Get("X-Frame-Options"); xfo != "DENY" {
+			t.Fatalf("ct=%s: expected X-Frame-Options DENY for artifact, got %q", ct, xfo)
+		}
 	}
 }

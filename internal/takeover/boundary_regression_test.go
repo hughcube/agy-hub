@@ -402,3 +402,21 @@ func TestScanDaemonFilesAndWriteEventRejectSymlinks(t *testing.T) {
 		t.Fatalf("expected writeTakeoverEvent to refuse symlinked eventsDir, got %q", got)
 	}
 }
+
+func TestSplitCmdlineArgsEscapedQuotesPreserveSubcommand(t *testing.T) {
+	// Win32 escaped trailing backslash before closing quote (`\\"` -> literal `\` + close quote).
+	cmd := `"C:\Program Files\agy\agy.exe" --dir "D:\work\dir\\" server`
+	args := splitCmdlineArgs(cmd)
+	if len(args) != 4 {
+		t.Fatalf("expected 4 args, got %#v", args)
+	}
+	if args[0] != `C:\Program Files\agy\agy.exe` || args[2] != `D:\work\dir\` || args[3] != "server" {
+		t.Fatalf("unexpected parsed args: %#v", args)
+	}
+	// Escaped quote inside double-quoted arg must not leave quote unbalanced.
+	cmd2 := `"C:\Program Files\agy\agy.exe" --note "say \"hi\"" server`
+	args2 := splitCmdlineArgs(cmd2)
+	if len(args2) != 4 || args2[2] != `say "hi"` || args2[3] != "server" {
+		t.Fatalf("unexpected escaped-quote args: %#v", args2)
+	}
+}

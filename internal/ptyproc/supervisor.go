@@ -168,6 +168,13 @@ func trimLongTail(tail string, onLine func(string)) string {
 			cut++
 		}
 	}
+	// Never flush through a short unterminated CSI/OSC escape sequence spanning read boundaries,
+	// while keeping pending strictly bounded if the child emits non-CSI escapes (e.g. \x1b=) or huge unterminated OSC.
+	if escIdx := strings.LastIndexByte(tail[:cut], '\x1b'); escIdx > 0 && cut-escIdx <= 256 {
+		if escIdx+1 == len(tail) || tail[escIdx+1] == '[' || tail[escIdx+1] == ']' {
+			cut = escIdx
+		}
+	}
 	if flush := strings.TrimSpace(tail[:cut]); flush != "" {
 		onLine(flush)
 	}

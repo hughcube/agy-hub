@@ -1,9 +1,15 @@
 package syncer
 
 import (
+	"context"
 	"database/sql"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -112,5 +118,76 @@ func TestSyncerPrewarmConcurrentWriteNoFalsePositiveStale(t *testing.T) {
 	})
 	if stale3[cid2].diff != 2 {
 		t.Fatalf("expected subsequent external diff=2 without inflation, got %+v", stale3[cid2])
+	}
+}
+
+func TestSyncOnceDBQueryFailureFailClosedWithActiveObserver(t *testing.T) {
+	tmp := t.TempDir()
+	convsDir := filepath.Join(tmp, "conversations")
+	if err := os.MkdirAll(convsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Create a corrupt SQLite file so queryCandidates fails while hasLocalDB is true.
+	badDB := filepath.Join(tmp, "corrupt_state.db")
+	if err := os.WriteFile(badDB, []byte("not-a-valid-sqlite-database"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cid := "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"trajectorySummaries":{"` + cid + `":{"stepCount":5,"status":"CASCADE_RUN_STATUS_IDLE"}}}`))
+	}))
+	defer hubSrv.Close()
+	u, _ := url.Parse(hubSrv.URL)
+	port, _ := strconv.Atoi(u.Port())
+
+	cfg := config.Default()
+	cfg.HubHost = u.Hostname()
+	cfg.HubPort = port
+	paths := &config.ResolvedPaths{SummaryDBFile: badDB, ConversationsDir: convsDir}
+	auth := &stubAuth{sess: "sess-fail-closed"}
+	sup := NewSupervisor(cfg, paths, auth, nil, nil)
+
+	// Pre-populate stale prior-cycle state (same session) and attach an active summaries observer.
+	prevSteps := 99
+	sup.lastSession = "sess-fail-closed"
+	sup.lastDBSteps = map[string]dbStepInfo{cid: {steps: &prevSteps, sortTS: 100}}
+	sup.staleByCID = map[string]staleEntry{cid: {diff: 1, sortTS: 100}}
+	observed := false
+	sup.SetSummariesObserver(func(s map[string]any) {
+		if len(s) > 0 {
+			observed = true
+		}
+	}, func() bool { return true })
+
+	sup.SyncOnce(context.Background(), false)
+
+	if !observed {
+		t.Fatal("expected active summaries observer to still receive live Hub summaries")
+	}
+	if sup.lastDBSig != nil {
+		t.Fatalf("SyncOnce must NOT cache lastDBSig when SQLite query failed, got %+v", sup.lastDBSig)
+	}
+	if !strings.HasPrefix(sup.StatusSnapshot().SyncLastError, "sqlite:") {
+		t.Fatalf("SyncOnce must preserve sqlite error on failure, got %q", sup.StatusSnapshot().SyncLastError)
+	}
+	if got := sup.staleByCID[cid].diff; got != 1 {
+		t.Fatalf("SyncOnce must NOT overwrite staleByCID using stale prior lastDBSteps, got diff=%d", got)
+	}
+}
+
+func TestLRUCacheEnsureMinCapPreventsHighCountChurn(t *testing.T) {
+	c := newLRUCache[int](4)
+	c.EnsureMinCap(10, 20)
+	for i := 0; i < 10; i++ {
+		c.Put(strconv.Itoa(i), i)
+	}
+	if c.Len() != 10 {
+		t.Fatalf("expected expanded LRU cache len=10, got %d", c.Len())
+	}
+	c.EnsureMinCap(100, 20)
+	if c.cap != 20 {
+		t.Fatalf("expected EnsureMinCap to clamp at hardCap=20, got %d", c.cap)
 	}
 }

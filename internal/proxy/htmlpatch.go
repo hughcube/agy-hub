@@ -877,6 +877,9 @@ func BuildWaitingResponse(wantHTML bool, hubState string, ps probe.Status, reqHo
 			"required_ok":    ps.Required,
 			"elapsed_secs":   ps.ElapsedSecs,
 		}
+		if ps.URL != "" {
+			probeObj["url"] = config.RedactSecrets(ps.URL)
+		}
 		if ps.LastError != "" {
 			probeObj["last_error"] = config.RedactSecrets(ps.LastError)
 		}
@@ -888,30 +891,353 @@ func BuildWaitingResponse(wantHTML bool, hubState string, ps probe.Status, reqHo
 		return "application/json; charset=utf-8", b
 	}
 
-	title := "Starting Antigravity Hub…"
+	badgeCls := "warn"
+	badgeTxt := "正在启动"
+	heading := "正在启动 Antigravity"
+	desc := "守护进程正在初始化，就绪后将自动进入。"
 	switch hubState {
 	case "waiting_network", "probe_timeout":
-		title = "Waiting for network…"
+		badgeTxt = "等待网络"
+		heading = "正在等待网络就绪"
+		desc = "正在持续检测网络连通性，稳定后将自动启动并进入。"
 	case "soft_restarting", "restarting":
-		title = "Refreshing Antigravity Hub…"
+		badgeTxt = "平滑重启"
+		heading = "正在刷新 Antigravity"
+		desc = "本地服务正在平滑重启，就绪后将自动进入。"
+	case "host_offline":
+		badgeCls = ""
+		badgeTxt = "服务离线"
+		heading = "正在等待 Antigravity 上线"
+		desc = "本机守护进程未启动、处于休眠或反向隧道正在重连，就绪后将自动进入。"
 	}
-	elapsedRow := ""
+
+	badgeAttr := "badge"
+	if badgeCls != "" {
+		badgeAttr = "badge " + badgeCls
+	}
+	stateText := hubState
+	if stateText == "" {
+		stateText = "starting"
+	}
+	checksText := "—"
+	checksHidden := ` hidden`
+	barWidth := 0
+	if ps.Required > 0 {
+		checksText = fmt.Sprintf("%d/%d", ps.Streak, ps.Required)
+		checksHidden = ""
+		barWidth = ps.Streak * 100 / ps.Required
+		if barWidth > 100 {
+			barWidth = 100
+		}
+		if barWidth < 0 {
+			barWidth = 0
+		}
+	}
+	elapsedText := "—"
+	elapsedHidden := ` hidden`
 	if ps.ElapsedSecs > 0 {
-		elapsedRow = fmt.Sprintf(`<div><span>Elapsed</span><code>%.1fs</code></div>`, ps.ElapsedSecs)
+		elapsedText = fmt.Sprintf("%.1fs", ps.ElapsedSecs)
+		elapsedHidden = ""
 	}
-	errRow := ""
+	errText := ""
+	errHidden := ` hidden`
 	if ps.LastError != "" {
-		errRow = fmt.Sprintf(`<div><span>Last error</span><code>%s</code></div>`, html.EscapeString(config.RedactSecrets(ps.LastError)))
+		errText = config.RedactSecrets(ps.LastError)
+		errHidden = ""
 	}
-	rawHTML := fmt.Sprintf(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=auto"><noscript><meta http-equiv="refresh" content="3"></noscript><title>%s</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0d0f17;color:#e5e7eb;font-family:system-ui,-apple-system,sans-serif}.card{max-width:460px;width:90vw;padding:24px;border-radius:16px;background:#141724;border:1px solid rgba(255,255,255,.08);box-shadow:0 16px 48px rgba(0,0,0,.45)}h1{margin:0 0 12px;font-size:18px;font-weight:600}.meta{display:grid;gap:8px;font-size:13px;color:#9ca3af;margin:14px 0}.meta div{display:flex;justify-content:space-between;gap:12px}code{color:#cbd5e1;font-size:12px;word-break:break-all}.actions{display:flex;gap:10px;margin-top:16px}button,a{padding:8px 14px;border-radius:8px;font-size:13px;cursor:pointer;text-decoration:none;border:1px solid rgba(255,255,255,.12);background:#1f2438;color:#fff}</style></head><body><div class="card"><h1>%s</h1><div class="meta"><div><span>Hub state</span><code>%s</code></div><div><span>Target</span><code>%s</code></div><div><span>Checks</span><code>%d/%d</code></div>%s%s</div><div class="actions"><button onclick="location.reload()">Reload</button><a href="/">Home</a></div></div><script>(function(){var busy=false;function poll(){if(busy)return;busy=true;var c=typeof AbortController!=='undefined'?new AbortController():null;var t=c?setTimeout(function(){try{c.abort();}catch(e){}},3500):0;fetch('/__agy_health',{cache:'no-store',signal:c?c.signal:undefined}).then(function(r){if(t)clearTimeout(t);busy=false;if(r.ok)location.reload();}).catch(function(){if(t)clearTimeout(t);busy=false;});}setTimeout(poll,800);setInterval(poll,3000);})();</script></body></html>`,
-		html.EscapeString(title),
-		html.EscapeString(title),
-		html.EscapeString(hubState),
-		html.EscapeString(config.RedactSecrets(ps.URL)),
-		ps.Streak,
-		ps.Required,
-		elapsedRow,
-		errRow,
+
+	rawHTML := fmt.Sprintf(`<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0d0f17" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f8fafc" media="(prefers-color-scheme: light)">
+<noscript><meta http-equiv="refresh" content="3"></noscript>
+<title>%s — Antigravity</title>
+<style>
+:root{
+  color-scheme:dark light;
+  --bg:#0d0f17;
+  --card:#141724;
+  --card-border:rgba(255,255,255,.08);
+  --card-shadow:0 20px 56px rgba(0,0,0,.5);
+  --surface:rgba(255,255,255,.035);
+  --surface-border:rgba(255,255,255,.07);
+  --fg:#e5e7eb;
+  --fg-muted:#9ca3af;
+  --fg-subtle:#6b7280;
+  --code:#cbd5e1;
+  --accent:#2678f5;
+  --accent-hi:#4ca2ff;
+  --sec-bg:rgba(255,255,255,.06);
+  --sec-hover:rgba(255,255,255,.11);
+  --sec-border:rgba(255,255,255,.1);
+  --track:rgba(255,255,255,.08);
+  --warn-fg:#60a5fa;--warn-bg:rgba(38,120,245,.14);--warn-bd:rgba(76,162,255,.3);--warn-dot:#4ca2ff;
+  --amber-fg:#fbbf24;--amber-bg:rgba(245,158,11,.13);--amber-bd:rgba(245,158,11,.3);--amber-dot:#f59e0b;
+  --ok-fg:#34d399;--ok-bg:rgba(16,185,129,.13);--ok-bd:rgba(16,185,129,.32);--ok-dot:#10b981;
+}
+@media (prefers-color-scheme: light){
+  :root{
+    --bg:#f8fafc;
+    --card:#ffffff;
+    --card-border:rgba(15,23,42,.08);
+    --card-shadow:0 16px 40px rgba(15,23,42,.08);
+    --surface:#f8fafc;
+    --surface-border:rgba(15,23,42,.07);
+    --fg:#0f172a;
+    --fg-muted:#475569;
+    --fg-subtle:#64748b;
+    --code:#1e293b;
+    --sec-bg:#f1f5f9;
+    --sec-hover:#e2e8f0;
+    --sec-border:rgba(15,23,42,.1);
+    --track:rgba(15,23,42,.08);
+    --warn-fg:#1d4ed8;--warn-bg:rgba(38,120,245,.1);--warn-bd:rgba(38,120,245,.25);--warn-dot:#2678f5;
+    --amber-fg:#b45309;--amber-bg:rgba(245,158,11,.12);--amber-bd:rgba(245,158,11,.28);--amber-dot:#d97706;
+    --ok-fg:#047857;--ok-bg:rgba(16,185,129,.12);--ok-bd:rgba(16,185,129,.28);--ok-dot:#059669;
+  }
+}
+*{box-sizing:border-box}
+body{margin:0;min-height:100dvh;display:grid;place-items:center;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;padding:calc(env(safe-area-inset-top,0px) + 20px) 16px calc(env(safe-area-inset-bottom,0px) + 20px)}
+.card{width:min(440px,100%%);background:var(--card);border:1px solid var(--card-border);border-radius:18px;padding:24px;box-shadow:var(--card-shadow)}
+.head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px}
+.brand{display:inline-flex;align-items:center;gap:9px;font-size:14px;font-weight:600;color:var(--fg);letter-spacing:-.01em}
+.brand svg{width:22px;height:22px;flex:none}
+.badge{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:500;color:var(--amber-fg);background:var(--amber-bg);border:1px solid var(--amber-bd);border-radius:999px;padding:3px 10px}
+.badge.warn{color:var(--warn-fg);background:var(--warn-bg);border-color:var(--warn-bd)}
+.badge.ok{color:var(--ok-fg);background:var(--ok-bg);border-color:var(--ok-bd)}
+.dot{width:6px;height:6px;border-radius:50%%;background:var(--amber-dot);animation:pulse 1.5s ease-in-out infinite}
+.badge.warn .dot{background:var(--warn-dot)}
+.badge.ok .dot{background:var(--ok-dot);animation:none}
+@keyframes pulse{0%%,100%%{opacity:1;transform:scale(1)}50%%{opacity:.35;transform:scale(.85)}}
+h1{margin:0 0 6px;font-size:18px;font-weight:600;letter-spacing:-.015em}
+.desc{margin:0;font-size:13px;color:var(--fg-muted);line-height:1.6}
+.meta{margin-top:16px;padding:12px 14px;border-radius:12px;background:var(--surface);border:1px solid var(--surface-border);display:grid;gap:8px;font-size:12.5px}
+.row{display:flex;align-items:baseline;justify-content:space-between;gap:12px}
+.row[hidden]{display:none}
+.k{color:var(--fg-muted);flex:none}
+.v{color:var(--code);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;text-align:right;word-break:break-all}
+.bar{height:3px;border-radius:999px;background:var(--track);overflow:hidden;margin-top:2px}
+.bar[hidden]{display:none}
+.bar>i{display:block;height:100%%;background:linear-gradient(90deg,var(--accent),var(--accent-hi));border-radius:999px;transition:width .35s ease}
+.log{margin-top:10px;font-size:12px;color:var(--fg-muted);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;line-height:1.5;word-break:break-word}
+.acts{display:flex;gap:10px;margin-top:18px}
+button{flex:1;display:inline-flex;align-items:center;justify-content:center;border-radius:10px;padding:9px 14px;font-size:13px;font-weight:500;cursor:pointer;transition:opacity .15s,background .15s,filter .15s;-webkit-tap-highlight-color:transparent}
+.pri{border:0;background:var(--accent);color:#fff}
+.pri:hover{filter:brightness(1.08)}
+.pri:disabled{opacity:.6;cursor:wait}
+.sec{background:var(--sec-bg);color:var(--fg);border:1px solid var(--sec-border)}
+.sec:hover{background:var(--sec-hover)}
+.hint{margin-top:14px;font-size:11.5px;color:var(--fg-subtle);text-align:center}
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="head">
+    <div class="brand">
+      <svg viewBox="0 0 96 96" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+        <defs>
+          <linearGradient id="ag_g" x1="16" y1="16" x2="84" y2="86" gradientUnits="userSpaceOnUse">
+            <stop offset="0%%" stop-color="#34A853"/>
+            <stop offset="35%%" stop-color="#FBBC05"/>
+            <stop offset="68%%" stop-color="#EA4335"/>
+            <stop offset="100%%" stop-color="#4285F4"/>
+          </linearGradient>
+        </defs>
+        <g transform="translate(-7.738 -8.945)">
+          <path d="M89.6992 93.695C94.3659 97.195 101.366 94.8617 94.9492 88.445C75.6992 69.7783 79.7825 18.445 55.8659 18.445C31.9492 18.445 36.0325 69.7783 16.7825 88.445C9.78251 95.445 17.3658 97.195 22.0325 93.695C40.1159 81.445 38.9492 59.8617 55.8659 59.8617C72.7825 59.8617 71.6159 81.445 89.6992 93.695Z" fill="url(#ag_g)"/>
+        </g>
+      </svg>
+      <span>Antigravity</span>
+    </div>
+    <div class="%s" id="badge"><span class="dot"></span><span id="badgeTxt">%s</span></div>
+  </div>
+  <h1 id="title">%s</h1>
+  <p class="desc" id="desc">%s</p>
+  <div class="meta">
+    <div class="row"><span class="k">Hub 状态</span><code class="v" id="mState">%s</code></div>
+    <div class="row" id="rowChecks"%s><span class="k">网络拨测</span><code class="v" id="mChecks">%s</code></div>
+    <div class="bar" id="barWrap"%s><i id="barFill" style="width:%d%%"></i></div>
+    <div class="row" id="rowElapsed"%s><span class="k">已等待</span><code class="v" id="mElapsed">%s</code></div>
+    <div class="row" id="rowErr"%s><span class="k">最近错误</span><code class="v" id="mErr">%s</code></div>
+  </div>
+  <div class="log" id="st">准备开始探测 /__agy_health …</div>
+  <div class="acts">
+    <button type="button" class="pri" id="btnCheck">立即探测</button>
+    <button type="button" class="sec" id="btnReload">刷新页面</button>
+  </div>
+  <div class="hint" id="hint">每 3 秒自动探测一次 · 就绪后自动进入</div>
+</div>
+<script>
+(function(){
+  var INTERVAL = 3;
+  var tries = 0, countdown = INTERVAL, busy = false, done = false, timer = null;
+  var st = document.getElementById('st');
+  var hint = document.getElementById('hint');
+  var badge = document.getElementById('badge');
+  var badgeTxt = document.getElementById('badgeTxt');
+  var titleEl = document.getElementById('title');
+  var descEl = document.getElementById('desc');
+  var mState = document.getElementById('mState');
+  var rowChecks = document.getElementById('rowChecks');
+  var mChecks = document.getElementById('mChecks');
+  var barWrap = document.getElementById('barWrap');
+  var barFill = document.getElementById('barFill');
+  var rowElapsed = document.getElementById('rowElapsed');
+  var mElapsed = document.getElementById('mElapsed');
+  var rowErr = document.getElementById('rowErr');
+  var mErr = document.getElementById('mErr');
+  var btnCheck = document.getElementById('btnCheck');
+  var btnReload = document.getElementById('btnReload');
+
+  function setBadge(cls, txt) {
+    badge.className = 'badge' + (cls ? ' ' + cls : '');
+    badgeTxt.textContent = txt;
+  }
+
+  function applyState(state) {
+    mState.textContent = state || 'unknown';
+    if (state === 'host_offline') {
+      setBadge('', '服务离线');
+      titleEl.textContent = '正在等待 Antigravity 上线';
+      descEl.textContent = '本机守护进程未启动、处于休眠或反向隧道正在重连，就绪后将自动进入。';
+    } else if (state === 'waiting_network' || state === 'probe_timeout') {
+      setBadge('warn', '等待网络');
+      titleEl.textContent = '正在等待网络就绪';
+      descEl.textContent = '正在持续检测网络连通性，稳定后将自动启动并进入。';
+    } else if (state === 'soft_restarting' || state === 'restarting') {
+      setBadge('warn', '平滑重启');
+      titleEl.textContent = '正在刷新 Antigravity';
+      descEl.textContent = '本地服务正在平滑重启，就绪后将自动进入。';
+    } else {
+      setBadge('warn', '正在启动');
+      titleEl.textContent = '正在启动 Antigravity';
+      descEl.textContent = '守护进程正在初始化，就绪后将自动进入。';
+    }
+  }
+
+  function updateProbe(p) {
+    if (p && p.required_ok > 0) {
+      var cur = p.consecutive_ok || 0;
+      rowChecks.hidden = false;
+      barWrap.hidden = false;
+      mChecks.textContent = cur + '/' + p.required_ok;
+      barFill.style.width = Math.max(0, Math.min(100, Math.round(cur * 100 / p.required_ok))) + '%%';
+    } else {
+      rowChecks.hidden = true;
+      barWrap.hidden = true;
+    }
+    if (p && p.elapsed_secs > 0) {
+      rowElapsed.hidden = false;
+      mElapsed.textContent = Number(p.elapsed_secs).toFixed(1) + 's';
+    } else {
+      rowElapsed.hidden = true;
+    }
+    if (p && p.last_error) {
+      rowErr.hidden = false;
+      mErr.textContent = p.last_error;
+    } else {
+      rowErr.hidden = true;
+    }
+  }
+
+  function updateHint() {
+    if (done) return;
+    hint.textContent = (busy ? '正在探测…' : ('将在 ' + countdown + ' 秒后自动探测')) + ' · 已尝试 ' + tries + ' 次';
+  }
+
+  function probe() {
+    if (busy || done) return;
+    busy = true;
+    btnCheck.disabled = true;
+    tries++;
+    countdown = INTERVAL;
+    updateHint();
+    var t0 = Date.now();
+    var ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    var abortTmr = ac ? setTimeout(function(){ try { ac.abort(); } catch(e){} }, 4000) : null;
+
+    fetch('/__agy_health', { cache: 'no-store', signal: ac ? ac.signal : undefined })
+      .then(function(r){
+        if (abortTmr) clearTimeout(abortTmr);
+        var ms = Date.now() - t0;
+        if (r.ok) {
+          done = true;
+          if (timer) clearInterval(timer);
+          setBadge('ok', '已连接');
+          mState.textContent = 'running';
+          rowErr.hidden = true;
+          st.textContent = '服务已就绪 (' + ms + 'ms)，正在自动进入…';
+          hint.textContent = '即将自动刷新页面';
+          setTimeout(function(){ location.reload(); }, 250);
+          return;
+        }
+        return r.json().catch(function(){ return null; }).then(function(d){
+          if (d && d.hub_state === 'host_offline') {
+            applyState('host_offline');
+            updateProbe(null);
+            st.textContent = '第 ' + tries + ' 次探测 (' + ms + 'ms)：网关正常，等待本机隧道连接 (HTTP ' + r.status + ')';
+          } else if (d && d.hub_state) {
+            applyState(d.hub_state);
+            updateProbe(d.probe || null);
+            st.textContent = '第 ' + tries + ' 次探测 (' + ms + 'ms)：本机已在线，等待服务就绪 (HTTP ' + r.status + ')';
+          } else {
+            setBadge('', '等待恢复');
+            updateProbe(null);
+            st.textContent = '第 ' + tries + ' 次探测 (' + ms + 'ms)：上游暂不可用 (HTTP ' + r.status + ')';
+          }
+        });
+      })
+      .catch(function(){
+        if (abortTmr) clearTimeout(abortTmr);
+        setBadge('', '网络不可达');
+        st.textContent = '第 ' + tries + ' 次探测：无法连接服务，请检查网络或稍后重试';
+      })
+      .then(function(){
+        if (done) return;
+        busy = false;
+        btnCheck.disabled = false;
+        countdown = INTERVAL;
+        updateHint();
+      });
+  }
+
+  btnCheck.onclick = function(){ probe(); };
+  btnReload.onclick = function(){ location.reload(); };
+  document.addEventListener('visibilitychange', function(){
+    if (!document.hidden && !busy && !done) probe();
+  });
+
+  setTimeout(probe, 600);
+  timer = setInterval(function(){
+    if (busy || done) return;
+    countdown--;
+    if (countdown <= 0) {
+      probe();
+    } else {
+      updateHint();
+    }
+  }, 1000);
+})();
+</script>
+</body>
+</html>`,
+		html.EscapeString(heading),
+		badgeAttr,
+		html.EscapeString(badgeTxt),
+		html.EscapeString(heading),
+		html.EscapeString(desc),
+		html.EscapeString(stateText),
+		checksHidden,
+		html.EscapeString(checksText),
+		checksHidden,
+		barWidth,
+		elapsedHidden,
+		html.EscapeString(elapsedText),
+		errHidden,
+		html.EscapeString(errText),
 	)
 	_ = reqHost
 	_ = reqPort

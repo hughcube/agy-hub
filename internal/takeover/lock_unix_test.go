@@ -133,6 +133,12 @@ func TestInterpretLsofResult(t *testing.T) {
 		t.Fatalf("expected (false, nil) for lsof exit 2 empty output, got (%v, %v)", sup2, owners2)
 	}
 
+	// Exit code 2 + non-empty partial/unrelated output -> MUST still fail closed (false, nil)
+	sup2b, owners2b := interpretLsofResult(nil, errExit2, []byte("p9999\nn/tmp/other.lock\n"), realPath)
+	if sup2b || owners2b != nil {
+		t.Fatalf("expected (false, nil) for lsof exit 2 with non-empty output, got (%v, %v)", sup2b, owners2b)
+	}
+
 	// Context timeout/cancel -> unsupported (false, nil)
 	sup3, owners3 := interpretLsofResult(context.DeadlineExceeded, errExit1, []byte("p123\nn"+realPath+"\n"), realPath)
 	if sup3 || owners3 != nil {

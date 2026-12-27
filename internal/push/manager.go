@@ -755,9 +755,12 @@ func (m *Manager) sendOne(ctx context.Context, sub Subscription, plaintext []byt
 	if err != nil {
 		return 0, err
 	}
-	if err := verifyEndpointPublicDNS(ctx, sub.Endpoint); err != nil {
+	epURL, err := url.Parse(strings.TrimSpace(sub.Endpoint))
+	if err != nil {
 		return 0, err
 	}
+	epHost := strings.TrimSpace(epURL.Hostname())
+
 	encrypted, err := EncryptPayload(plaintext, uaPub, authRaw)
 	if err != nil {
 		return 0, err
@@ -771,6 +774,11 @@ func (m *Manager) sendOne(ctx context.Context, sub Subscription, plaintext []byt
 		return 0, err
 	}
 	if proxyURL, pErr := http.ProxyFromEnvironment(req); pErr == nil && proxyURL != nil && proxyURL.Hostname() != "" {
+		// Prevent DNS-rebinding SSRF via an outbound proxy: only official push gateways may traverse
+		// an environment proxy (which also avoids false blocks when local DNS is poisoned).
+		if !isKnownPushGatewayHost(epHost) {
+			return 0, errors.New("custom push endpoint cannot be routed through outbound proxy (add host to NO_PROXY for direct delivery)")
+		}
 		port := proxyURL.Port()
 		if port == "" {
 			switch strings.ToLower(proxyURL.Scheme) {
@@ -787,6 +795,10 @@ func (m *Manager) sendOne(ctx context.Context, sub Subscription, plaintext []byt
 			proxyAddr = "[" + proxyAddr + "]"
 		}
 		req = req.WithContext(context.WithValue(req.Context(), proxyBypassCtxKey{}, proxyAddr+":"+port))
+	} else {
+		if err := verifyEndpointPublicDNS(ctx, sub.Endpoint); err != nil {
+			return 0, err
+		}
 	}
 	req.Header.Set("Content-Encoding", "aes128gcm")
 	req.Header.Set("Content-Type", "application/octet-stream")

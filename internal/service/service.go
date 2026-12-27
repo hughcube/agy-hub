@@ -171,7 +171,7 @@ func isSymlink(path string) bool {
 
 func removeIfNotSymlink(path string) {
 	if !isSymlink(path) {
-		_ = os.Remove(path)
+		_ = RemoveFileWithRetry(path)
 	}
 }
 
@@ -387,18 +387,25 @@ func RequestSelfRestart(paths *config.ResolvedPaths, req RestartRequest) error {
 }
 
 func ReadRestartFlag(paths *config.ResolvedPaths) *RestartRequest {
+	req, _ := ReadRestartFlagWithBytes(paths)
+	return req
+}
+
+// ReadRestartFlagWithBytes atomically reads restart.flag once and returns both the parsed request
+// and the exact raw bytes so callers avoid a second-read TOCTOU race when cleaning up the flag.
+func ReadRestartFlagWithBytes(paths *config.ResolvedPaths) (*RestartRequest, []byte) {
 	if isSymlink(paths.RestartFlag) {
-		return nil
+		return nil, nil
 	}
-	b, err := os.ReadFile(paths.RestartFlag)
+	b, err := fsguard.ReadRegularFileNoFollow(paths.RestartFlag, 64*1024)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	var req RestartRequest
 	if json.Unmarshal(b, &req) != nil {
-		return &RestartRequest{RequestedAt: float64(time.Now().UnixNano()) / 1e9}
+		return &RestartRequest{RequestedAt: float64(time.Now().UnixNano()) / 1e9}, b
 	}
-	return &req
+	return &req, b
 }
 
 func IsPortOpen(host string, port int) bool {
@@ -507,14 +514,18 @@ func startDaemonInternal(cfg *config.Config, paths *config.ResolvedPaths, runArg
 
 	emit("config_validated", map[string]any{"mode": cfg.LaunchMode, "config": paths.ConfigFile})
 
-	if handoff {
-		if st, err := os.Lstat(paths.StopFlag); err == nil && !isUnsafeLink(paths.StopFlag) && st.Mode().IsRegular() {
-			return &StartResult{OK: true, Elapsed: time.Since(t0).Seconds()}
-		}
-		if len(consumedRestartBytes) > 0 && !isUnsafeLink(paths.RestartFlag) {
+	cleanupConsumedRestart := func() {
+		if handoff && len(consumedRestartBytes) > 0 && !isUnsafeLink(paths.RestartFlag) {
 			if cur, err := os.ReadFile(paths.RestartFlag); err == nil && string(cur) == string(consumedRestartBytes) {
 				_ = RemoveFileWithRetry(paths.RestartFlag)
 			}
+		}
+	}
+
+	if handoff {
+		if st, err := os.Lstat(paths.StopFlag); err == nil && !isUnsafeLink(paths.StopFlag) && st.Mode().IsRegular() {
+			cleanupConsumedRestart()
+			return &StartResult{OK: true, Elapsed: time.Since(t0).Seconds()}
 		}
 	} else {
 		removeIfNotSymlink(paths.StopFlag)
@@ -549,6 +560,9 @@ func startDaemonInternal(cfg *config.Config, paths *config.ResolvedPaths, runArg
 		confirmedPID = pid
 	}
 	daemonCTime := procutil.GetPIDCreateTime(confirmedPID)
+	// Remove consumed restart.flag only after the replacement daemon has been spawned (and ideally
+	// acquired the instance lock) so a concurrent `agy-hub stop` never hits a blind window.
+	cleanupConsumedRestart()
 	// Release .start.lock only once the new daemon is confirmed holding the instance lock so slow
 	// startups cannot race with a concurrent `agy-hub start` spawning a duplicate daemon.
 	if confirmedLock {
@@ -747,7 +761,7 @@ func StopDaemon(paths *config.ResolvedPaths, timeout time.Duration, onProgress P
 				for time.Now().Before(deadline) {
 					if !IsLockHeld(paths.LockFile) {
 						removeIfNotSymlink(paths.StopFlag)
-						emit("stop_done", map[string]any{"pid": 0, "forced": false})
+						emit("stop_done", map[string]any{"pid": 0, "force_killed": false})
 						return &StopResult{
 							OK:         true,
 							WasRunning: true,
@@ -766,12 +780,58 @@ func StopDaemon(paths *config.ResolvedPaths, timeout time.Duration, onProgress P
 				Error:      "no valid PID file found, but instance lock is still held",
 			}
 		}
-		// If a self-handoff restart is currently mid-transition (restart.flag present), write stop.flag
-		// instead of removing it so the exiting daemon aborts handoff cleanly.
+		// If a self-handoff restart or startup is currently mid-transition (restart.flag present or .start.lock held),
+		// write stop.flag and wait briefly for transition to settle so the replacement daemon is either aborted or stopped cleanly.
+		startLockPath := filepath.Join(paths.RunDir, ".start.lock")
+		restartFlagExists := false
 		if st, err := os.Lstat(paths.RestartFlag); err == nil && !isUnsafeLink(paths.RestartFlag) && st.Mode().IsRegular() {
+			restartFlagExists = true
+		}
+		if restartFlagExists || IsLockHeld(startLockPath) {
 			_ = atomicWrite(paths.StopFlag, []byte(fmt.Sprintf("%d\n", time.Now().Unix())), 0o600)
-			emit("stop_not_running", nil)
-			return &StopResult{OK: true, WasRunning: false, Elapsed: time.Since(t0).Seconds()}
+			waitEnd := time.Now().Add(3 * time.Second)
+			for time.Now().Before(waitEnd) {
+				if IsLockHeld(paths.LockFile) {
+					// Replacement daemon already acquired the lock; leave stop.flag for it to exit cleanly and wait.
+					if !IsLockHeld(startLockPath) {
+						break
+					}
+				} else if !IsLockHeld(startLockPath) {
+					if _, serr := os.Lstat(paths.RestartFlag); errors.Is(serr, os.ErrNotExist) {
+						// Handoff aborted cleanly before acquiring instance lock; safe to remove stop.flag.
+						removeIfNotSymlink(paths.StopFlag)
+						emit("stop_not_running", nil)
+						return &StopResult{OK: true, WasRunning: false, Elapsed: time.Since(t0).Seconds()}
+					}
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			if !IsLockHeld(paths.LockFile) {
+				removeIfNotSymlink(paths.StopFlag)
+				emit("stop_not_running", nil)
+				return &StopResult{OK: true, WasRunning: false, Elapsed: time.Since(t0).Seconds()}
+			}
+			// Wait for the replacement daemon to honor stop.flag and release the instance lock.
+			lockWait := timeout
+			if lockWait <= 0 {
+				lockWait = 5 * time.Second
+			}
+			lockDeadline := time.Now().Add(lockWait)
+			for time.Now().Before(lockDeadline) {
+				if !IsLockHeld(paths.LockFile) {
+					removeIfNotSymlink(paths.StopFlag)
+					emit("stop_done", map[string]any{"pid": 0, "force_killed": false})
+					return &StopResult{OK: true, WasRunning: true, Elapsed: time.Since(t0).Seconds()}
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			removeIfNotSymlink(paths.StopFlag)
+			return &StopResult{
+				OK:         false,
+				WasRunning: true,
+				Elapsed:    time.Since(t0).Seconds(),
+				Error:      "replacement daemon during self-handoff did not stop within timeout",
+			}
 		}
 		removeIfNotSymlink(paths.StopFlag)
 		emit("stop_not_running", nil)

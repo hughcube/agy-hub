@@ -188,7 +188,10 @@ func RegisterAutostart(paths *config.ResolvedPaths, exe string, extraArgs []stri
 	// If a manual daemon is already running for this profile (and we are not inside its tree),
 	// stop it cleanly before handing lifecycle ownership to launchd/systemd to prevent an infinite
 	// lock-contention crash-restart loop.
-	if IsLockHeld(paths.LockFile) && !IsInsideDaemonTree(paths) {
+	if IsLockHeld(paths.LockFile) {
+		if IsInsideDaemonTree(paths) {
+			return "", fmt.Errorf("cannot register autostart from inside the running agy-hub daemon tree; run `agy-hub register` from an external terminal")
+		}
 		res := StopDaemon(paths, 15*time.Second, nil)
 		if !res.OK {
 			return "", fmt.Errorf("cannot register autostart while existing daemon failed to stop: %s", res.Error)
@@ -279,8 +282,13 @@ WantedBy=default.target
 	if err := fsguard.AtomicWriteFile(unitPath, []byte(unit), 0o644); err != nil {
 		return "", err
 	}
-	_ = exec.Command("systemctl", "--user", "daemon-reload").Run()
-	if out, err := exec.Command("systemctl", "--user", "enable", "--now", paths.LinuxServiceName).CombinedOutput(); err != nil {
+	ctxReload, cancelReload := context.WithTimeout(context.Background(), 10*time.Second)
+	_ = exec.CommandContext(ctxReload, "systemctl", "--user", "daemon-reload").Run()
+	cancelReload()
+	ctxEnable, cancelEnable := context.WithTimeout(context.Background(), 10*time.Second)
+	out, err := exec.CommandContext(ctxEnable, "systemctl", "--user", "enable", "--now", paths.LinuxServiceName).CombinedOutput()
+	cancelEnable()
+	if err != nil {
 		return unitPath, fmt.Errorf("systemctl enable failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 	return unitPath, nil
@@ -301,9 +309,13 @@ func UnregisterAutostart(paths *config.ResolvedPaths) (bool, error) {
 	if _, err := os.Stat(p); err != nil {
 		return false, nil
 	}
-	_ = exec.Command("systemctl", "--user", "disable", "--now", paths.LinuxServiceName).Run()
+	ctxDisable, cancelDisable := context.WithTimeout(context.Background(), 10*time.Second)
+	_ = exec.CommandContext(ctxDisable, "systemctl", "--user", "disable", "--now", paths.LinuxServiceName).Run()
+	cancelDisable()
 	err := os.Remove(p)
-	_ = exec.Command("systemctl", "--user", "daemon-reload").Run()
+	ctxReload, cancelReload := context.WithTimeout(context.Background(), 10*time.Second)
+	_ = exec.CommandContext(ctxReload, "systemctl", "--user", "daemon-reload").Run()
+	cancelReload()
 	return true, err
 }
 

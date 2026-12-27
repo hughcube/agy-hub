@@ -168,10 +168,14 @@ func interpretLsofResult(ctxErr, err error, out []byte, realPath string) (bool, 
 	if ctxErr != nil {
 		return false, nil
 	}
-	if err != nil && len(bytes.TrimSpace(out)) == 0 {
+	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-			return true, nil
+			if len(bytes.TrimSpace(out)) == 0 {
+				return true, nil
+			}
+			pids := parseLsofOwners(string(out), realPath, filepath.EvalSymlinks)
+			return true, pids
 		}
 		return false, nil
 	}

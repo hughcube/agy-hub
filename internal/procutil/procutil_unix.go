@@ -241,10 +241,12 @@ func GetProcessIdentity(pid int) *ProcessIdentity {
 		exePath, _ := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
 		exePath = strings.TrimSuffix(exePath, " (deleted)")
 		rawCmd, _ := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
-		parts := bytes.Split(rawCmd, []byte{0})
-		args := make([]string, 0, len(parts))
-		for _, p := range parts {
-			if len(p) > 0 {
+		trimmedCmd := bytes.TrimSuffix(rawCmd, []byte{0})
+		var args []string
+		if len(trimmedCmd) > 0 {
+			parts := bytes.Split(trimmedCmd, []byte{0})
+			args = make([]string, 0, len(parts))
+			for _, p := range parts {
 				args = append(args, string(p))
 			}
 		}

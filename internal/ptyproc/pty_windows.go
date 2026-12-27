@@ -119,6 +119,17 @@ func SpawnPTY(args []string, env []string, cwd string) (*PTYProcess, error) {
 	if len(args) == 0 {
 		return nil, fmt.Errorf("empty command args")
 	}
+	for _, p := range []*windows.LazyProc{
+		procCreatePseudoConsole,
+		procClosePseudoConsole,
+		procInitializeProcThreadAttrList,
+		procUpdateProcThreadAttribute,
+		procDeleteProcThreadAttributeList,
+	} {
+		if err := p.Find(); err != nil {
+			return nil, fmt.Errorf("Windows ConPTY API %s unavailable (requires Windows 10 1809+): %w", p.Name, err)
+		}
+	}
 
 	var rIn, wIn, rOut, wOut windows.Handle
 	if err := windows.CreatePipe(&rIn, &wIn, nil, 0); err != nil {

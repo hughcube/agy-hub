@@ -575,3 +575,32 @@ func TestManagerLifecycleAndTransitions(t *testing.T) {
 		t.Fatal("expected dead subscription to be removed")
 	}
 }
+
+func TestSendOneBlocksCustomEndpointOverOutboundProxy(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:18080")
+	t.Setenv("https_proxy", "http://127.0.0.1:18080")
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+
+	tmp := t.TempDir()
+	cfg := config.Default().Push
+	mgr := NewManager(cfg, "https://agy.example.com", filepath.Join(tmp, "vapid.json"), filepath.Join(tmp, "subs.json"))
+	uaPriv, err := ecdh.P256().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uaPub := uaPriv.PublicKey().Bytes()
+	authRaw := make([]byte, 16)
+	if _, err := rand.Read(authRaw); err != nil {
+		t.Fatal(err)
+	}
+	sub := Subscription{
+		Endpoint: "https://evil-rebinding.example.com/push/123",
+		P256dh:   base64.RawURLEncoding.EncodeToString(uaPub),
+		Auth:     base64.RawURLEncoding.EncodeToString(authRaw),
+	}
+	_, err = mgr.sendOne(context.Background(), sub, []byte(`{"title":"t"}`), mgr.privKey, mgr.pubRaw, "mailto:test@example.com")
+	if err == nil || !strings.Contains(err.Error(), "outbound proxy") {
+		t.Fatalf("expected custom endpoint over outbound proxy to be rejected, got err=%v", err)
+	}
+}

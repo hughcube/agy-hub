@@ -129,3 +129,42 @@ func TestValidateProbeProxyAndRedaction(t *testing.T) {
 		t.Fatalf("RedactProxyURL(\"direct\") = %q, want \"direct\"", got)
 	}
 }
+
+func TestRedactSecretsExtendedRules(t *testing.T) {
+	// 1. Authorization without scheme prefix
+	gotAuth := RedactSecrets("Authorization: raw_secret_token_999")
+	if strings.Contains(gotAuth, "raw_secret_token_999") {
+		t.Fatalf("expected schemeless Authorization to be redacted, got %q", gotAuth)
+	}
+	// 2. signature and credential keys
+	gotSig := RedactSecrets(`{"signature":"sig_abc_123","credential":"cred_xyz_789"}`)
+	if strings.Contains(gotSig, "sig_abc_123") || strings.Contains(gotSig, "cred_xyz_789") {
+		t.Fatalf("expected signature/credential to be redacted, got %q", gotSig)
+	}
+	// 3. Set-Cookie with comma must not leak trailing cookie values
+	gotCookie := RedactSecrets("Set-Cookie: a=secret1, b=secret2\nnext=ok")
+	if strings.Contains(gotCookie, "secret1") || strings.Contains(gotCookie, "secret2") {
+		t.Fatalf("expected full Set-Cookie header line to be redacted, got %q", gotCookie)
+	}
+	// 4. JSON cookie field must remain valid JSON
+	gotJSONCookie := RedactSecrets(`{"session_cookie":"my_secret_cookie","ok":true}`)
+	if strings.Contains(gotJSONCookie, "my_secret_cookie") || !strings.Contains(gotJSONCookie, `"[REDACTED]"`) {
+		t.Fatalf("expected JSON cookie value to be redacted with quotes preserved, got %q", gotJSONCookie)
+	}
+	// 5. Query/kv cookie= must NOT swallow trailing params or log fields
+	gotQueryCookie := RedactSecrets("https://example.com/cb?cookie=sec123&keep=1")
+	if strings.Contains(gotQueryCookie, "sec123") || !strings.Contains(gotQueryCookie, "&keep=1") {
+		t.Fatalf("expected cookie= redaction to preserve &keep=1, got %q", gotQueryCookie)
+	}
+	// 6. Hyphenated JSON keys & multi-word Authorization value & non-string JSON authorization
+	gotHyphen := RedactSecrets(`{"x-auth-token":"sec_tok","x-hub-signature":"sec_sig","my-cookie":"sec_ck","authorization":"Bearer tok1 tok2"}`)
+	for _, leaked := range []string{"sec_tok", "sec_sig", "sec_ck", "tok1", "tok2"} {
+		if strings.Contains(gotHyphen, leaked) {
+			t.Fatalf("expected %q to be redacted in %q", leaked, gotHyphen)
+		}
+	}
+	gotBoolAuth := RedactSecrets(`{"authorization":false,"ok":true}`)
+	if gotBoolAuth != `{"authorization":false,"ok":true}` {
+		t.Fatalf("expected boolean authorization JSON to remain untouched, got %q", gotBoolAuth)
+	}
+}
