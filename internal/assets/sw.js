@@ -15,10 +15,16 @@ function sanitizeSameOriginPath(raw) {
   try {
     var u = new URL(raw, self.location.origin);
     if (u.origin !== self.location.origin) return '/';
+    // Re-check post-normalization pathname so dot-segment collapses like "/.//evil.com" cannot yield "//evil.com".
+    if (u.pathname.indexOf('/') !== 0 || u.pathname.indexOf('//') === 0) return '/';
     return u.pathname + u.search + u.hash;
   } catch (e) {
     return '/';
   }
+}
+
+function isSafeCascadeID(id) {
+  return typeof id === 'string' && id.length > 0 && id.length <= 128 && id !== '.' && id !== '..' && /^[A-Za-z0-9._-]+$/.test(id);
 }
 
 self.addEventListener('push', function (event) {
@@ -60,7 +66,7 @@ self.addEventListener('notificationclick', function (event) {
   event.notification.close();
   var d = (event.notification && event.notification.data) || {};
   // Support both agy-hub push payloads (`data.url`) and native agy --hub notifications (`data.path` / `data.cascadeId`).
-  var rawUrl = d.url || d.path || (typeof d.cascadeId === 'string' && d.cascadeId ? '/c/' + d.cascadeId : '/');
+  var rawUrl = d.url || d.path || (isSafeCascadeID(d.cascadeId) ? '/c/' + d.cascadeId : '/');
   var targetPath = sanitizeSameOriginPath(rawUrl);
   var targetObj = new URL(targetPath, self.location.origin);
   var targetUrl = targetObj.href;

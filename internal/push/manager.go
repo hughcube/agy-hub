@@ -40,6 +40,10 @@ const (
 
 var safeCIDRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
+func isSafeCID(cid string) bool {
+	return cid != "" && cid != "." && cid != ".." && len(cid) <= 128 && safeCIDRe.MatchString(cid)
+}
+
 // Subscription represents a browser PushSubscription persisted on disk.
 type Subscription struct {
 	ID        string `json:"id"`
@@ -84,9 +88,12 @@ type convState struct {
 	waiting      bool
 	errored      bool
 	runningSince time.Time
-	lastNotified time.Time
-	lastKind     string
 	title        string
+}
+
+type notifyStamp struct {
+	at   time.Time
+	kind string
 }
 
 // Manager handles VAPID keys, PushSubscription storage, trajectory state transition detection, and RFC 8291 delivery.
@@ -105,9 +112,10 @@ type Manager struct {
 	pubRaw       []byte
 	pubB64       string
 	subs         map[string]Subscription // keyed by endpoint
-	seeded       bool
-	convs        map[string]*convState
-	presenceCID  map[string]time.Time
+	seeded         bool
+	convs          map[string]*convState
+	notifyCooldown map[string]notifyStamp
+	presenceCID    map[string]time.Time
 	lastTestAt   time.Time
 	initErr      error
 	sendOverride func(ctx context.Context, sub Subscription, payload []byte) (int, error)
@@ -124,9 +132,10 @@ func NewManager(cfg config.PushConfig, publicURL, vapidKeyPath, subsFilePath str
 		nowFn:       time.Now,
 		sendSem:     make(chan struct{}, maxSendWorkers),
 		baseCtx:     context.Background(),
-		subs:        map[string]Subscription{},
-		convs:       map[string]*convState{},
-		presenceCID: map[string]time.Time{},
+		subs:           map[string]Subscription{},
+		convs:          map[string]*convState{},
+		notifyCooldown: map[string]notifyStamp{},
+		presenceCID:    map[string]time.Time{},
 	}
 	if cfg.Enabled {
 		if err := m.ensureVAPIDLocked(); err != nil {
@@ -295,11 +304,15 @@ type ClassifiedTrajectory struct {
 	Running      bool
 	Waiting      bool
 	Errored      bool
+	UserCanceled bool
+	IsSubagent   bool
+	RootCID      string
 	Title        string
 	LastModified time.Time
 }
 
-// ClassifyTrajectory maps raw GetAllCascadeTrajectories summary fields into notification states.
+// ClassifyTrajectory maps raw GetAllCascadeTrajectories summary fields into notification states,
+// aligned with native agy --hub WebNotificationService semantics (filtering subagent noise & user cancels).
 func ClassifyTrajectory(raw any) ClassifiedTrajectory {
 	sm, ok := raw.(map[string]any)
 	if !ok {
@@ -330,23 +343,52 @@ func ClassifyTrajectory(raw any) ClassifiedTrajectory {
 		}
 	}
 
+	// Detect subagent trajectories from trajectoryMetadata (parentConversationId / non-empty subagentSpec / nestingDepth > 0).
+	var isSubagent bool
+	var rootCID string
+	if meta, ok := sm["trajectoryMetadata"].(map[string]any); ok {
+		parentCID := strings.TrimSpace(asString(meta["parentConversationId"]))
+		root := strings.TrimSpace(asString(meta["rootConversationId"]))
+		if parentCID != "" {
+			isSubagent = true
+		}
+		if specMap, ok := meta["subagentSpec"].(map[string]any); ok && len(specMap) > 0 {
+			isSubagent = true
+		}
+		if depth, ok := meta["nestingDepth"].(float64); ok && depth > 0 {
+			isSubagent = true
+		}
+		if isSubagent {
+			if isSafeCID(root) {
+				rootCID = root
+			} else if isSafeCID(parentCID) {
+				rootCID = parentCID
+			}
+		}
+	}
+
 	// Keep CANCELING classified as active/running so it never prematurely fires a "complete" notification.
 	running := status == "CASCADE_RUN_STATUS_RUNNING" ||
 		status == "CASCADE_RUN_STATUS_BUSY" ||
 		status == "CASCADE_RUN_STATUS_CANCELING" ||
 		hasRunningSubagents
 
-	errored := !running && (interrupted || killed ||
+	userCanceled := !running && strings.Contains(termReason, "USER_CANCELED")
+
+	errored := !running && !userCanceled && (interrupted || killed ||
 		strings.Contains(termReason, "ERROR") ||
 		strings.Contains(termReason, "FAIL") ||
 		strings.Contains(termReason, "CANCEL"))
 
-	waiting := !running && !errored && (status == "CASCADE_RUN_STATUS_IDLE" || status == "") && notFullyIdle
+	waiting := !running && !userCanceled && !errored && (status == "CASCADE_RUN_STATUS_IDLE" || status == "") && notFullyIdle
 
 	return ClassifiedTrajectory{
 		Running:      running,
 		Waiting:      waiting,
 		Errored:      errored,
+		UserCanceled: userCanceled,
+		IsSubagent:   isSubagent,
+		RootCID:      rootCID,
 		Title:        title,
 		LastModified: lastMod,
 	}
@@ -446,47 +488,85 @@ func (m *Manager) ObserveSummaries(summaries map[string]any) {
 		isFreshNew := !exists && !ct.LastModified.IsZero() && now.Sub(ct.LastModified) <= freshEventWindow && ct.LastModified.Sub(now) <= freshEventWindow
 		canFireNonComplete := exists || isFreshNew
 
+		// User-initiated cancel is silently absorbed (matching native agy --hub behavior).
+		if ct.UserCanceled {
+			continue
+		}
+
+		// Subagents do not emit their own complete/error alerts (avoiding multi-subagent spam);
+		// if a subagent pauses for approval (waiting), route the notification to its root/parent conversation.
+		notifyCID := cid
+		notifyTitle := prev.title
+		if ct.IsSubagent {
+			if !ct.Waiting {
+				continue
+			}
+			if isSafeCID(ct.RootCID) {
+				notifyCID = ct.RootCID
+				if rootSt, ok := m.convs[ct.RootCID]; ok && rootSt.title != "" {
+					notifyTitle = rootSt.title
+				} else if rawRoot, ok := summaries[ct.RootCID]; ok {
+					if rt := ClassifyTrajectory(rawRoot).Title; rt != "" {
+						notifyTitle = rt
+					}
+				}
+			}
+		}
+
 		var kind, title, body string
 		switch {
 		case canFireNonComplete && ct.Waiting && !wasWaiting && m.cfg.NotifyOnWaiting:
 			kind = "waiting"
 			title = "等待你的确认"
-			body = formatBody(prev.title, "任务暂停，需要你审批或回复")
+			body = formatBody(notifyTitle, "任务暂停，需要你审批或回复")
 		case canFireNonComplete && ct.Errored && !wasErrored && m.cfg.NotifyOnError:
 			kind = "error"
 			title = "任务已中断"
-			body = formatBody(prev.title, "执行异常或已中止，点击查看详情")
+			body = formatBody(notifyTitle, "执行异常或已中止，点击查看详情")
 		case (wasRunning || wasWaiting) && !ct.Waiting && !ct.Errored && m.cfg.NotifyOnComplete:
 			if !startedAt.IsZero() && minDur > 0 && now.Sub(startedAt) < minDur {
 				continue
 			}
 			kind = "complete"
 			title = "任务已完成"
-			body = formatBody(prev.title, "点击查看结果")
+			body = formatBody(notifyTitle, "点击查看结果")
 		default:
 			continue
 		}
 
-		if cooldown > 0 && !prev.lastNotified.IsZero() && prev.lastKind == kind && now.Sub(prev.lastNotified) < cooldown {
-			continue
+		if cooldown > 0 {
+			if stamp, ok := m.notifyCooldown[notifyCID]; ok && stamp.kind == kind && now.Sub(stamp.at) < cooldown {
+				continue
+			}
 		}
-		if m.isSuppressedLocked(cid, now) {
+		if m.isSuppressedLocked(notifyCID, now) {
 			continue
 		}
 
-		prev.lastNotified = now
-		prev.lastKind = kind
+		if len(m.notifyCooldown) >= maxTrackedConvs {
+			for k, st := range m.notifyCooldown {
+				if now.Sub(st.at) >= cooldown {
+					delete(m.notifyCooldown, k)
+				}
+			}
+		}
+		m.notifyCooldown[notifyCID] = notifyStamp{at: now, kind: kind}
+
+		safeTargetCID := ""
 		targetURL := "/"
-		if len(cid) <= 128 && safeCIDRe.MatchString(cid) {
-			targetURL = "/c/" + cid
+		tag := "agy-hub"
+		if isSafeCID(notifyCID) {
+			safeTargetCID = notifyCID
+			targetURL = "/c/" + notifyCID
+			tag = "agy-" + notifyCID
 		}
 		toDispatch = append(toDispatch, NotificationPayload{
 			Title: title,
 			Body:  body,
 			URL:   targetURL,
-			Tag:   "agy-" + cid,
+			Tag:   tag,
 			Kind:  kind,
-			CID:   cid,
+			CID:   safeTargetCID,
 		})
 	}
 	m.mu.Unlock()

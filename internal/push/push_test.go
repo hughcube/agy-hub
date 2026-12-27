@@ -180,11 +180,21 @@ func TestValidateEndpointSSRFGuards(t *testing.T) {
 	if !isAllowedPushDestinationIP("web.push.apple.com", fakeIP) {
 		t.Error("expected TUN Fake-IP 198.18.1.52 to be allowed for web.push.apple.com")
 	}
+	if !isAllowedPushDestinationIP("web.push.apple.com.", fakeIP) {
+		t.Error("expected single trailing dot official gateway to be allowed")
+	}
 	if !isAllowedPushDestinationIP("fcm.googleapis.com", fakeIP) {
 		t.Error("expected TUN Fake-IP 198.18.1.52 to be allowed for fcm.googleapis.com")
 	}
-	if isAllowedPushDestinationIP("evil.example.com", fakeIP) {
-		t.Error("expected TUN Fake-IP 198.18.1.52 to be rejected for non-gateway host")
+	for _, spoof := range []string{"evil.example.com", "evilpush.apple.com", "web.push.apple.com.evil.com", "web.push.apple.com.."} {
+		if isAllowedPushDestinationIP(spoof, fakeIP) {
+			t.Errorf("expected TUN Fake-IP to be rejected for spoofed host %q", spoof)
+		}
+	}
+	for _, lit := range []string{"https://198.18.1.52/push", "https://[::ffff:198.18.1.52]/push"} {
+		if _, err := ValidateEndpointURL(lit); err == nil {
+			t.Errorf("expected direct Fake-IP literal %q to be rejected", lit)
+		}
 	}
 	for _, priv := range []string{"127.0.0.1", "10.0.0.1", "192.168.1.1", "169.254.169.254", "::1"} {
 		if isAllowedPushDestinationIP("web.push.apple.com", netip.MustParseAddr(priv)) {
@@ -400,7 +410,129 @@ func TestManagerLifecycleAndTransitions(t *testing.T) {
 		t.Fatal("timed out waiting for resumed completion notification")
 	}
 
-	// 6) Foreground visible presence suppresses notification when SuppressWhenVisible=true.
+	// 6) Subagent completion/error must NOT spam; subagent waiting routes to root conversation.
+	mgr.ObserveSummaries(map[string]any{
+		"c-root": map[string]any{"status": "CASCADE_RUN_STATUS_RUNNING", "summary": "Main Task"},
+		"c-sub-1": map[string]any{
+			"status":             "CASCADE_RUN_STATUS_RUNNING",
+			"trajectoryMetadata": map[string]any{"parentConversationId": "c-root", "rootConversationId": "c-root", "nestingDepth": float64(1)},
+		},
+	})
+	curTime = curTime.Add(20 * time.Second)
+	mgr.ObserveSummaries(map[string]any{
+		"c-root": map[string]any{"status": "CASCADE_RUN_STATUS_RUNNING", "summary": "Main Task"},
+		"c-sub-1": map[string]any{
+			"status":             "CASCADE_RUN_STATUS_IDLE",
+			"trajectoryMetadata": map[string]any{"parentConversationId": "c-root", "rootConversationId": "c-root", "nestingDepth": float64(1)},
+		},
+	})
+	select {
+	case got := <-sentCh:
+		t.Fatalf("subagent completion must not trigger push, got: %+v", got)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	// Subagent waiting for permission approval routes notification directly to /c/c-root with parent title,
+	// and a second sibling subagent entering waiting within CooldownSecs is debounced against c-root.
+	mgr.ObserveSummaries(map[string]any{
+		"c-root": map[string]any{"status": "CASCADE_RUN_STATUS_RUNNING", "summary": "Main Task"},
+		"c-sub-2": map[string]any{
+			"status":             "CASCADE_RUN_STATUS_IDLE",
+			"notFullyIdle":       true,
+			"lastModifiedTime":   curTime.Add(-2 * time.Second).UTC().Format(time.RFC3339),
+			"trajectoryMetadata": map[string]any{"parentConversationId": "c-root", "rootConversationId": "c-root", "nestingDepth": float64(1)},
+		},
+	})
+	select {
+	case got := <-sentCh:
+		if got.Kind != "waiting" || got.URL != "/c/c-root" || !strings.Contains(got.Body, "Main Task") {
+			t.Fatalf("expected subagent waiting routed to /c/c-root, got: %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for subagent approval notification")
+	}
+	curTime = curTime.Add(2 * time.Second)
+	mgr.ObserveSummaries(map[string]any{
+		"c-root": map[string]any{"status": "CASCADE_RUN_STATUS_RUNNING", "summary": "Main Task"},
+		"c-sub-3": map[string]any{
+			"status":             "CASCADE_RUN_STATUS_IDLE",
+			"notFullyIdle":       true,
+			"lastModifiedTime":   curTime.Add(-1 * time.Second).UTC().Format(time.RFC3339),
+			"trajectoryMetadata": map[string]any{"parentConversationId": "c-root", "rootConversationId": "c-root", "nestingDepth": float64(1)},
+		},
+	})
+	select {
+	case got := <-sentCh:
+		t.Fatalf("sibling subagent waiting within c-root cooldown must be debounced, got: %+v", got)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	// Root conversation with null/empty subagentSpec must NOT be misclassified as subagent.
+	mgr.ObserveSummaries(map[string]any{
+		"c-root-empty-spec": map[string]any{
+			"status":             "CASCADE_RUN_STATUS_RUNNING",
+			"summary":            "Root With Empty Spec",
+			"trajectoryMetadata": map[string]any{"subagentSpec": map[string]any{}, "nestingDepth": float64(0)},
+		},
+	})
+	curTime = curTime.Add(20 * time.Second)
+	mgr.ObserveSummaries(map[string]any{
+		"c-root-empty-spec": map[string]any{
+			"status":             "CASCADE_RUN_STATUS_IDLE",
+			"summary":            "Root With Empty Spec",
+			"trajectoryMetadata": map[string]any{"subagentSpec": nil, "nestingDepth": float64(0)},
+		},
+	})
+	select {
+	case got := <-sentCh:
+		if got.Kind != "complete" || got.URL != "/c/c-root-empty-spec" {
+			t.Fatalf("expected root with empty/null subagentSpec to fire complete, got: %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for root-empty-spec completion notification")
+	}
+
+	// User-initiated cancel (EXECUTOR_TERMINATION_REASON_USER_CANCELED) must NOT fire error/complete,
+	// and a subsequent normal turn on the same conversation MUST still fire complete.
+	mgr.ObserveSummaries(map[string]any{
+		"c-user-cancel": map[string]any{"status": "CASCADE_RUN_STATUS_RUNNING", "summary": "User Stop"},
+	})
+	curTime = curTime.Add(20 * time.Second)
+	mgr.ObserveSummaries(map[string]any{
+		"c-user-cancel": map[string]any{
+			"status":                          "CASCADE_RUN_STATUS_IDLE",
+			"interrupted":                     true,
+			"latestExecutorTerminationReason": "EXECUTOR_TERMINATION_REASON_USER_CANCELED",
+			"summary":                         "User Stop",
+		},
+	})
+	select {
+	case got := <-sentCh:
+		t.Fatalf("USER_CANCELED must not trigger push, got: %+v", got)
+	case <-time.After(60 * time.Millisecond):
+	}
+	curTime = curTime.Add(5 * time.Second)
+	mgr.ObserveSummaries(map[string]any{
+		"c-user-cancel": map[string]any{"status": "CASCADE_RUN_STATUS_RUNNING", "summary": "User Stop"},
+	})
+	curTime = curTime.Add(20 * time.Second)
+	mgr.ObserveSummaries(map[string]any{
+		"c-user-cancel": map[string]any{
+			"status":                          "CASCADE_RUN_STATUS_IDLE",
+			"latestExecutorTerminationReason": "EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL",
+			"summary":                         "User Stop",
+		},
+	})
+	select {
+	case got := <-sentCh:
+		if got.Kind != "complete" || got.URL != "/c/c-user-cancel" {
+			t.Fatalf("expected subsequent turn after USER_CANCELED to fire complete, got: %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for post-cancel completion notification")
+	}
+
+	// 7) Foreground visible presence suppresses notification when SuppressWhenVisible=true.
 	mgr.RecordPresence("c-vis", true)
 	mgr.ObserveSummaries(map[string]any{
 		"c-vis": map[string]any{"status": "CASCADE_RUN_STATUS_RUNNING", "summary": "Active Tab"},
