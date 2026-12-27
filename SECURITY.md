@@ -14,3 +14,23 @@
 ## Reporting a Vulnerability
 
 Please report security issues privately via GitHub Security Advisories instead of opening a public issue.
+
+## Code Signing Policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+### Scope & Build Provenance
+
+- **Signed Artifacts**: Official Windows release executables (`agy-hub-windows-amd64.exe` and `agy-hub-windows-arm64.exe`) built exclusively from tagged commits on GitHub-hosted runners via [`.github/workflows/release.yml`](.github/workflows/release.yml) and published on [GitHub Releases](https://github.com/hughcube/agy-hub/releases).
+- **Excluded Artifacts**: Pull-request builds, local development builds, and third-party binaries are never signed with release keys.
+- **Integrity Verification**: `SHA256SUMS.txt` is generated strictly after signing so `agy-hub upgrade` verifies the final signed release binaries.
+
+### Team Roles
+
+- **Committers & Reviewers**: Repository maintainers (`@hughcube`) responsible for source code changes and pull-request review.
+- **Approvers**: Repository maintainers (`@hughcube`) authorized to approve release signing requests in SignPath. Multi-factor authentication (MFA) is enforced on GitHub and SignPath accounts.
+
+### Privacy Policy
+
+- This software runs locally on the user's machine and does not collect or transmit personal telemetry to third-party servers.
+- The signing workflow transmits only compiled Windows release binaries and GitHub Actions provenance metadata to SignPath for cryptographic signing.

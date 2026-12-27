@@ -50,10 +50,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+
+      - name: Generate Windows PE resources
+        run: |
+          go run github.com/tc-hib/go-winres@v0.3.3 make \
+            --in cmd/agy-hub/winres/winres.json \
+            --out cmd/agy-hub/rsrc \
+            --arch amd64,arm64 \
+            --product-version=git-tag \
+            --file-version=git-tag
 
       - name: Verify CGO_ENABLED=0 cross-compilation matrix
         run: |

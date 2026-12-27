@@ -201,6 +201,8 @@ agy-hub completion [bash|zsh|fish|powershell]
 
 ## Security & Contributing
 
-- Security model and disclosure policy: [`SECURITY.md`](SECURITY.md)
+- Security model, disclosure & code signing policy: [`SECURITY.md`](SECURITY.md)
 - Contributing guide: [`CONTRIBUTING.md`](CONTRIBUTING.md)
 - License: [MIT](LICENSE)
+
+Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
