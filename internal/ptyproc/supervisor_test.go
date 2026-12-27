@@ -564,3 +564,87 @@ func TestCompactPTYLogLineAndNoisyFilter(t *testing.T) {
 		t.Fatal("banner line must never be classified as noisy")
 	}
 }
+
+func TestSkipNetworkProbeInterruptsWaitingAndProceedsToStart(t *testing.T) {
+	tmp := t.TempDir()
+	// Non-executable stub lets ResolveAgyExecutable succeed so we can observe the transition
+	// from waiting_network -> starting (and then spawn error) without needing a real agy binary.
+	badExe := filepath.Join(tmp, "stub_agy_skip_probe")
+	if err := os.WriteFile(badExe, []byte("stub"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.AgyBin = badExe
+	cfg.NetworkProbe.Enabled = true
+	cfg.NetworkProbe.URL = "http://127.0.0.1:1/unreachable"
+	cfg.NetworkProbe.Method = "HEAD"
+	cfg.NetworkProbe.ConsecutiveSuccesses = 40
+	cfg.NetworkProbe.SuccessIntervalSecs = 10
+	cfg.NetworkProbe.FailIntervalSecs = 10
+	cfg.NetworkProbe.TimeoutSecs = 1
+	cfg.NetworkProbe.MaxWaitSecs = 60
+	cfg.NetworkProbe.Proxy = "direct"
+
+	waitingCh := make(chan struct{}, 1)
+	startingCh := make(chan struct{}, 1)
+	var sup *Supervisor
+	sup = NewSupervisor(cfg, nil, &mockAuth{}, nil, func() {
+		switch sup.State() {
+		case "waiting_network":
+			select {
+			case waitingCh <- struct{}{}:
+			default:
+			}
+		case "starting":
+			select {
+			case startingCh <- struct{}{}:
+			default:
+			}
+		}
+	}, nil, nil)
+	sup.SetAutostart(true) // force strict probing mode
+
+	// Before Start: state is "init", must reject skip.
+	if ok, reason := sup.SkipNetworkProbe(); ok || reason != "init" {
+		t.Fatalf("expected (false, init) before start, got (%v, %q)", ok, reason)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		sup.Stop()
+	}()
+	sup.Start(ctx)
+
+	select {
+	case <-waitingCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("supervisor did not enter waiting_network, state=%q", sup.State())
+	}
+
+	t0 := time.Now()
+	if ok, reason := sup.SkipNetworkProbe(); !ok || reason != "starting" {
+		t.Fatalf("expected (true, starting) during waiting_network, got (%v, %q)", ok, reason)
+	}
+
+	select {
+	case <-startingCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("supervisor did not leave waiting_network after SkipNetworkProbe, state=%q", sup.State())
+	}
+	if time.Since(t0) > 2500*time.Millisecond {
+		t.Fatalf("SkipNetworkProbe took too long to interrupt probe: %v", time.Since(t0))
+	}
+	if ps := sup.ProbeSnapshot(); ps.State != "skipped" {
+		t.Fatalf("expected probe state=skipped after bypass, got %q", ps.State)
+	}
+
+	// Simulate running state: SkipNetworkProbe must never disrupt a running hub.
+	sup.mu.Lock()
+	sup.state = "running"
+	sup.mu.Unlock()
+	if ok, reason := sup.SkipNetworkProbe(); ok || reason != "running" {
+		t.Fatalf("expected (false, running) when already running, got (%v, %q)", ok, reason)
+	}
+}
