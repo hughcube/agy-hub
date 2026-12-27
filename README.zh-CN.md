@@ -200,6 +200,8 @@ agy-hub completion [bash|zsh|fish|powershell]
 
 ## 安全与贡献
 
-- 安全模型与漏洞反馈：[`SECURITY.md`](SECURITY.md)
+- 安全模型、漏洞反馈与代码签名策略：[`SECURITY.md`](SECURITY.md)
 - 参与贡献指南：[`CONTRIBUTING.md`](CONTRIBUTING.md)
 - 开源协议：[MIT](LICENSE)
+
+Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).

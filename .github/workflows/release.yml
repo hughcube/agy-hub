@@ -45,10 +45,23 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+
+      - name: Generate Windows PE resources (icon, manifest, version info)
+        shell: bash
+        run: |
+          set -euo pipefail
+          go run github.com/tc-hib/go-winres@v0.3.3 make \
+            --in cmd/agy-hub/winres/winres.json \
+            --out cmd/agy-hub/rsrc \
+            --arch amd64,arm64 \
+            --product-version=git-tag \
+            --file-version=git-tag
 
       - name: Build multi-platform static binaries
         shell: bash
@@ -59,7 +72,7 @@ jobs:
           DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           LDFLAGS="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.date=${DATE}"
 
-          mkdir -p dist
+          mkdir -p dist dist-unsigned-windows
           for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
             GOOS="${target%/*}"
             GOARCH="${target#*/}"
@@ -68,8 +81,74 @@ jobs:
             OUT="dist/agy-hub-${GOOS}-${GOARCH}${EXT}"
             echo "Building ${OUT} (${VERSION})..."
             CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -trimpath -ldflags="${LDFLAGS}" -o "${OUT}" ./cmd/agy-hub
+            if [ "$GOOS" = "windows" ]; then
+              cp "${OUT}" "dist-unsigned-windows/agy-hub-${GOOS}-${GOARCH}${EXT}"
+            fi
+          done
 
-            # Package tar.gz (Unix) / zip (Windows) with LICENSE and example config
+      - name: Check SignPath signing configuration
+        id: signpath-check
+        shell: bash
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+        run: |
+          set -euo pipefail
+          if [ -n "${SIGNPATH_API_TOKEN}" ] && [ -n "${SIGNPATH_ORGANIZATION_ID}" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "SignPath secrets not configured; proceeding with unsigned Windows binaries."
+          fi
+
+      - name: Upload unsigned Windows binaries for SignPath
+        if: startsWith(github.ref, 'refs/tags/v') && steps.signpath-check.outputs.enabled == 'true'
+        id: upload-unsigned-windows
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-unsigned
+          path: dist-unsigned-windows/*.exe
+          retention-days: 7
+
+      - name: Sign Windows binaries via SignPath Foundation
+        if: startsWith(github.ref, 'refs/tags/v') && steps.signpath-check.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'agy-hub' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ steps.upload-unsigned-windows.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: ./dist-signed-windows
+
+      - name: Stage signed Windows binaries
+        if: startsWith(github.ref, 'refs/tags/v') && steps.signpath-check.outputs.enabled == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            BIN="agy-hub-windows-${arch}.exe"
+            SIGNED="$(find ./dist-signed-windows -type f -name "${BIN}" | head -n 1)"
+            if [ -z "${SIGNED}" ]; then
+              echo "Error: signed binary ${BIN} not found in ./dist-signed-windows" >&2
+              exit 1
+            fi
+            cp "${SIGNED}" "dist/${BIN}"
+          done
+
+      - name: Package archives and generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME:-dev}"
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            EXT=""
+            if [ "$GOOS" = "windows" ]; then EXT=".exe"; fi
+            OUT="dist/agy-hub-${GOOS}-${GOARCH}${EXT}"
+
             STAGE="dist/pkg-${GOOS}-${GOARCH}"
             mkdir -p "${STAGE}"
             cp "${OUT}" "${STAGE}/agy-hub${EXT}"

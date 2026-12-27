@@ -5,6 +5,7 @@
 *.exe
 *.out
 *.test
+*.syso
 
 # Local config, keys & runtime files
 config.json
