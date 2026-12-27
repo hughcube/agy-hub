@@ -271,6 +271,7 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 			ReadinessProvider: func() (string, probe.Status) {
 				return hubSup.ReadinessStatus()
 			},
+			SkipNetworkProbe: hubSup.SkipNetworkProbe,
 			HubVersionProvider: func() string {
 				if v := strings.TrimSpace(hubSup.ServerVersion()); v != "" {
 					return v

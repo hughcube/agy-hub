@@ -2764,3 +2764,106 @@ func TestHandleWebSocketReturns503WhenShuttingDown(t *testing.T) {
 		t.Fatalf("expected 503 when WebSocket registration fails, got %d", resp.StatusCode)
 	}
 }
+
+func TestProbeSkipEndpointGatesAndWaitingPageButton(t *testing.T) {
+	srv, _, _ := newTestProxyServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	var skipAllowed atomic.Bool
+	skipAllowed.Store(true)
+	var skipCalls atomic.Int32
+	srv.hooks.SkipNetworkProbe = func() (bool, string) {
+		skipCalls.Add(1)
+		if skipAllowed.Load() {
+			return true, "starting"
+		}
+		return false, "running"
+	}
+
+	// 1. GET must be rejected with 405 Method Not Allowed.
+	reqGet := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4401/__agy_probe/skip", nil)
+	reqGet.Host = "127.0.0.1:4401"
+	recGet := httptest.NewRecorder()
+	srv.ServeHTTP(recGet, reqGet)
+	if recGet.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for GET /__agy_probe/skip, got %d", recGet.Code)
+	}
+
+	// 2. Missing Origin must be rejected with 403 Forbidden.
+	reqNoOrigin := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4401/__agy_probe/skip", nil)
+	reqNoOrigin.Host = "127.0.0.1:4401"
+	reqNoOrigin.Header.Set("X-Agy-Action", "skip-probe")
+	recNoOrigin := httptest.NewRecorder()
+	srv.ServeHTTP(recNoOrigin, reqNoOrigin)
+	if recNoOrigin.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 without Origin, got %d", recNoOrigin.Code)
+	}
+
+	// 3. Cross-site Sec-Fetch-Site must be rejected with 403 Forbidden.
+	reqCross := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4401/__agy_probe/skip", nil)
+	reqCross.Host = "127.0.0.1:4401"
+	reqCross.Header.Set("Origin", "http://127.0.0.1:4401")
+	reqCross.Header.Set("Sec-Fetch-Site", "cross-site")
+	reqCross.Header.Set("X-Agy-Action", "skip-probe")
+	recCross := httptest.NewRecorder()
+	srv.ServeHTTP(recCross, reqCross)
+	if recCross.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for Sec-Fetch-Site: cross-site, got %d", recCross.Code)
+	}
+
+	// 4. Missing X-Agy-Action header must be rejected with 403 Forbidden.
+	reqNoAct := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4401/__agy_probe/skip", nil)
+	reqNoAct.Host = "127.0.0.1:4401"
+	reqNoAct.Header.Set("Origin", "http://127.0.0.1:4401")
+	recNoAct := httptest.NewRecorder()
+	srv.ServeHTTP(recNoAct, reqNoAct)
+	if recNoAct.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 without X-Agy-Action, got %d", recNoAct.Code)
+	}
+	if skipCalls.Load() != 0 {
+		t.Fatalf("rejected requests must never invoke SkipNetworkProbe, got %d calls", skipCalls.Load())
+	}
+
+	// 5. Valid same-origin POST with X-Agy-Action: skip-probe succeeds with 202 Accepted.
+	reqOK := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4401/__agy_probe/skip", nil)
+	reqOK.Host = "127.0.0.1:4401"
+	reqOK.Header.Set("Origin", "http://127.0.0.1:4401")
+	reqOK.Header.Set("Sec-Fetch-Site", "same-origin")
+	reqOK.Header.Set("X-Agy-Action", "skip-probe")
+	recOK := httptest.NewRecorder()
+	srv.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted on valid probe skip, got %d body=%s", recOK.Code, recOK.Body.String())
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(recOK.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload["ok"] != true || payload["skipped"] != true || payload["hub_state"] != "starting" {
+		t.Fatalf("unexpected probe skip response: %+v", payload)
+	}
+
+	// 6. When not in probing state, returns 409 Conflict without disturbing running hub.
+	skipAllowed.Store(false)
+	reqConflict := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4401/__agy_probe/skip", nil)
+	reqConflict.Host = "127.0.0.1:4401"
+	reqConflict.Header.Set("Origin", "http://127.0.0.1:4401")
+	reqConflict.Header.Set("X-Agy-Action", "skip-probe")
+	recConflict := httptest.NewRecorder()
+	srv.ServeHTTP(recConflict, reqConflict)
+	if recConflict.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict when hub already running, got %d body=%s", recConflict.Code, recConflict.Body.String())
+	}
+
+	// 7. Waiting page exposes visible Start Now button during waiting_network and hides it during host_offline.
+	_, waitNet := BuildWaitingResponse(true, "waiting_network", probe.Status{Streak: 4, Required: 41}, "127.0.0.1", "4401")
+	waitNetStr := string(waitNet)
+	if !strings.Contains(waitNetStr, `id="btnStart">立即启动</button>`) || !strings.Contains(waitNetStr, "/__agy_probe/skip") {
+		t.Fatalf("expected visible btnStart and /__agy_probe/skip in waiting_network HTML")
+	}
+	_, waitOff := BuildWaitingResponse(true, "host_offline", probe.Status{}, "127.0.0.1", "4401")
+	if !strings.Contains(string(waitOff), `id="btnStart" hidden`) {
+		t.Fatalf("expected btnStart to be hidden in host_offline HTML")
+	}
+}

@@ -95,6 +95,7 @@ var (
 // Hooks wires ProxyServer to HubSupervisor, SummarySyncSupervisor, and TakeoverCoordinator.
 type Hooks struct {
 	ReadinessProvider  func() (string, probe.Status)
+	SkipNetworkProbe   func() (bool, string)
 	HubVersionProvider func() string
 	SyncStatusProvider func(cid string) map[string]any
 	HubRefreshHandler  func(ctx context.Context, force, reloadAnyway, confirmRestart bool) (int, map[string]any)
@@ -687,6 +688,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if isWrite {
 		requireOrigin := r.URL.Path == "/__agy_health/refresh" ||
+			r.URL.Path == "/__agy_probe/skip" ||
 			r.URL.Path == "/__agy_hub/refresh" ||
 			r.URL.Path == "/__agy_takeover/inspect" ||
 			r.URL.Path == "/__agy_takeover/execute" ||
@@ -752,6 +754,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleHealth(w, r, reqHost, reqPort, true)
+		return
+	case p == "/__agy_probe/skip":
+		s.handleProbeSkip(w, r)
 		return
 	case p == "/__agy_projects":
 		s.handleProjects(w, r)
@@ -1311,6 +1316,54 @@ func (s *Server) checkFiveGateJSON(w http.ResponseWriter, r *http.Request) ([]by
 		return nil, false
 	}
 	return body, true
+}
+
+func (s *Server) handleProbeSkip(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		writePlain(w, http.StatusMethodNotAllowed, "Method Not Allowed")
+		return
+	}
+	// Gate 1 (Host) & Gate 2 (strict same-origin Origin/Referer) already enforced in ServeHTTP.
+	// Gate 3: Fetch Metadata guard when browser sends Sec-Fetch-Site.
+	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" && sfs != "same-origin" && sfs != "none" {
+		writePlain(w, http.StatusForbidden, "Forbidden Cross-Site Request")
+		return
+	}
+	// Gate 4: Explicit custom action header (non-simple CORS preflight barrier; sessionToken does not exist yet during probe).
+	if strings.TrimSpace(r.Header.Get("X-Agy-Action")) != "skip-probe" {
+		writePlain(w, http.StatusForbidden, "Forbidden")
+		return
+	}
+	// Gate 5: Strict <= 4KB body limit (wire + decompressed).
+	if _, status, errCode := ReadBoundedBody(r, MaxBuiltinJSONBytes, MaxBuiltinJSONBytes); status != 0 {
+		if status == http.StatusRequestEntityTooLarge {
+			drainBodyFor413(r)
+		}
+		writeJSON(w, status, map[string]any{"error": errCode})
+		return
+	}
+	if s.hooks.SkipNetworkProbe == nil {
+		writeJSON(w, http.StatusNotImplemented, map[string]any{"ok": false, "error": "probe_skip_not_configured"})
+		return
+	}
+	accepted, reason := s.hooks.SkipNetworkProbe()
+	if !accepted {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"ok":        false,
+			"skipped":   false,
+			"reason":    reason,
+			"hub_state": reason,
+		})
+		return
+	}
+	s.invalidateHubProbeCache()
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"ok":        true,
+		"skipped":   true,
+		"reason":    reason,
+		"hub_state": "starting",
+	})
 }
 
 func (s *Server) handleHubRefresh(w http.ResponseWriter, r *http.Request) {

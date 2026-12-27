@@ -236,6 +236,8 @@ type Supervisor struct {
 	pidCreateTime        string
 	proc                 *PTYProcess
 	activeRunCancel      context.CancelFunc
+	probeCancel          context.CancelFunc
+	probeSkipped         bool
 	state                string
 	restarts             int
 	serverVersion        string
@@ -368,6 +370,39 @@ func (s *Supervisor) markSessionReady(runCtx context.Context) {
 	if notifyReady && s.onSessionReady != nil {
 		s.onSessionReady()
 	}
+}
+
+func (s *Supervisor) isProbeSkipped() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.probeSkipped
+}
+
+// SkipNetworkProbe interrupts an active network stability probe (or probe_timeout backoff)
+// and launches `agy --hub` immediately. Returns (accepted, reason).
+func (s *Supervisor) SkipNetworkProbe() (bool, string) {
+	s.mu.Lock()
+	if s.ctx != nil && s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return false, "stopping"
+	}
+	st := s.state
+	if st != "waiting_network" && st != "probe_timeout" {
+		s.mu.Unlock()
+		return false, st
+	}
+	if s.probeSkipped {
+		s.mu.Unlock()
+		return true, "already_starting"
+	}
+	s.probeSkipped = true
+	cancel := s.probeCancel
+	s.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	return true, "starting"
 }
 
 // RestartStatus returns (reloading, cooldownRemainingSecs).
@@ -681,19 +716,75 @@ func (s *Supervisor) runLoop(ctx context.Context) {
 
 		shouldProbe := !skipThisProbe && s.cfg.NetworkProbe.Enabled && (attemptIdx == 0 || s.cfg.NetworkProbe.OnRestart)
 		if shouldProbe {
-			s.setState("waiting_network")
+			probeCtx, probeCancel := context.WithCancel(ctx)
+			s.mu.Lock()
+			changed := s.state != "waiting_network"
+			s.state = "waiting_network"
+			s.probeCancel = probeCancel
+			s.probeSkipped = false
+			s.mu.Unlock()
+			if changed && s.onStateChange != nil {
+				s.onStateChange()
+			}
+
 			warmFast := !s.isAutostart() && attemptIdx == 0
-			ok := s.prober.WaitUntilStableWithMode(ctx, envMap, warmFast, func(probe.Status) {
+			ok := s.prober.WaitUntilStableWithMode(probeCtx, envMap, warmFast, func(probe.Status) {
+				if s.isProbeSkipped() {
+					return
+				}
 				if s.onStateChange != nil {
 					s.onStateChange()
 				}
 			})
-			if !ok {
+			probeCancel()
+
+			s.mu.Lock()
+			skipped := s.probeSkipped
+			s.probeCancel = nil
+			s.probeSkipped = false
+			s.mu.Unlock()
+
+			if ctx.Err() != nil {
+				break
+			}
+			if !ok && skipped {
+				s.prober.MarkSkipped()
+				slog.Info("network stability probe bypassed by operator; starting agy hub immediately")
+				if s.onStateChange != nil {
+					s.onStateChange()
+				}
+			} else if !ok {
+				backoffCtx, backoffCancel := context.WithCancel(ctx)
+				s.mu.Lock()
+				changed = s.state != "probe_timeout"
+				s.state = "probe_timeout"
+				s.probeCancel = backoffCancel
+				s.probeSkipped = false
+				s.mu.Unlock()
+				if changed && s.onStateChange != nil {
+					s.onStateChange()
+				}
+
+				sleepCtx(backoffCtx, time.Duration(config.BackoffSteps[len(config.BackoffSteps)-1])*time.Second)
+				backoffCancel()
+
+				s.mu.Lock()
+				skippedBackoff := s.probeSkipped
+				s.probeCancel = nil
+				s.probeSkipped = false
+				s.mu.Unlock()
+
 				if ctx.Err() != nil {
 					break
 				}
-				s.setState("probe_timeout")
-				sleepCtx(ctx, time.Duration(config.BackoffSteps[len(config.BackoffSteps)-1])*time.Second)
+				if skippedBackoff {
+					s.prober.MarkSkipped()
+					slog.Info("probe timeout backoff bypassed by operator; starting agy hub immediately")
+					if s.onStateChange != nil {
+						s.onStateChange()
+					}
+					skipProbeOnce = true
+				}
 				continue
 			}
 		}

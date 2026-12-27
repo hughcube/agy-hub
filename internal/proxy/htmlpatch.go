@@ -899,7 +899,7 @@ func BuildWaitingResponse(wantHTML bool, hubState string, ps probe.Status, reqHo
 	case "waiting_network", "probe_timeout":
 		badgeTxt = "等待网络"
 		heading = "正在等待网络就绪"
-		desc = "正在持续检测网络连通性，稳定后将自动启动并进入。"
+		desc = "正在持续检测网络连通性，稳定后将自动启动并进入，也可点击“立即启动”跳过等待。"
 	case "soft_restarting", "restarting":
 		badgeTxt = "平滑重启"
 		heading = "正在刷新 Antigravity"
@@ -914,6 +914,13 @@ func BuildWaitingResponse(wantHTML bool, hubState string, ps probe.Status, reqHo
 	badgeAttr := "badge"
 	if badgeCls != "" {
 		badgeAttr = "badge " + badgeCls
+	}
+	canStartNow := hubState == "waiting_network" || hubState == "probe_timeout"
+	startHidden := ` hidden`
+	checkBtnCls := "pri"
+	if canStartNow {
+		startHidden = ""
+		checkBtnCls = "sec"
 	}
 	stateText := hubState
 	if stateText == "" {
@@ -1023,13 +1030,15 @@ h1{margin:0 0 6px;font-size:18px;font-weight:600;letter-spacing:-.015em}
 .bar[hidden]{display:none}
 .bar>i{display:block;height:100%%;background:linear-gradient(90deg,var(--accent),var(--accent-hi));border-radius:999px;transition:width .35s ease}
 .log{margin-top:10px;font-size:12px;color:var(--fg-muted);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;line-height:1.5;word-break:break-word}
-.acts{display:flex;gap:10px;margin-top:18px}
-button{flex:1;display:inline-flex;align-items:center;justify-content:center;border-radius:10px;padding:9px 14px;font-size:13px;font-weight:500;cursor:pointer;transition:opacity .15s,background .15s,filter .15s;-webkit-tap-highlight-color:transparent}
+.acts{display:flex;gap:8px;margin-top:18px}
+button{flex:1;display:inline-flex;align-items:center;justify-content:center;border-radius:10px;padding:9px 10px;font-size:13px;font-weight:500;cursor:pointer;white-space:nowrap;transition:opacity .15s,background .15s,filter .15s;-webkit-tap-highlight-color:transparent}
+button[hidden]{display:none}
 .pri{border:0;background:var(--accent);color:#fff}
 .pri:hover{filter:brightness(1.08)}
 .pri:disabled{opacity:.6;cursor:wait}
 .sec{background:var(--sec-bg);color:var(--fg);border:1px solid var(--sec-border)}
 .sec:hover{background:var(--sec-hover)}
+.sec:disabled{opacity:.6;cursor:wait}
 .hint{margin-top:14px;font-size:11.5px;color:var(--fg-subtle);text-align:center}
 </style>
 </head>
@@ -1065,7 +1074,8 @@ button{flex:1;display:inline-flex;align-items:center;justify-content:center;bord
   </div>
   <div class="log" id="st">准备开始探测 /__agy_health …</div>
   <div class="acts">
-    <button type="button" class="pri" id="btnCheck">立即探测</button>
+    <button type="button" class="pri" id="btnStart"%s>立即启动</button>
+    <button type="button" class="%s" id="btnCheck">立即探测</button>
     <button type="button" class="sec" id="btnReload">刷新页面</button>
   </div>
   <div class="hint" id="hint">每 3 秒自动探测一次 · 就绪后自动进入</div>
@@ -1073,7 +1083,7 @@ button{flex:1;display:inline-flex;align-items:center;justify-content:center;bord
 <script>
 (function(){
   var INTERVAL = 3;
-  var tries = 0, countdown = INTERVAL, busy = false, done = false, timer = null;
+  var tries = 0, countdown = INTERVAL, busy = false, starting = false, done = false, timer = null;
   var st = document.getElementById('st');
   var hint = document.getElementById('hint');
   var badge = document.getElementById('badge');
@@ -1089,6 +1099,7 @@ button{flex:1;display:inline-flex;align-items:center;justify-content:center;bord
   var mElapsed = document.getElementById('mElapsed');
   var rowErr = document.getElementById('rowErr');
   var mErr = document.getElementById('mErr');
+  var btnStart = document.getElementById('btnStart');
   var btnCheck = document.getElementById('btnCheck');
   var btnReload = document.getElementById('btnReload');
 
@@ -1097,29 +1108,44 @@ button{flex:1;display:inline-flex;align-items:center;justify-content:center;bord
     badgeTxt.textContent = txt;
   }
 
+  function setStartVisible(show) {
+    if (!btnStart) return;
+    btnStart.hidden = !show;
+    btnCheck.className = show ? 'sec' : 'pri';
+    if (!show) {
+      starting = false;
+      btnStart.disabled = false;
+      btnStart.textContent = '立即启动';
+    }
+  }
+
   function applyState(state) {
     mState.textContent = state || 'unknown';
     if (state === 'host_offline') {
       setBadge('', '服务离线');
+      setStartVisible(false);
       titleEl.textContent = '正在等待 Antigravity 上线';
       descEl.textContent = '本机守护进程未启动、处于休眠或反向隧道正在重连，就绪后将自动进入。';
     } else if (state === 'waiting_network' || state === 'probe_timeout') {
       setBadge('warn', '等待网络');
+      setStartVisible(true);
       titleEl.textContent = '正在等待网络就绪';
-      descEl.textContent = '正在持续检测网络连通性，稳定后将自动启动并进入。';
+      descEl.textContent = '正在持续检测网络连通性，稳定后将自动启动并进入，也可点击“立即启动”跳过等待。';
     } else if (state === 'soft_restarting' || state === 'restarting') {
       setBadge('warn', '平滑重启');
+      setStartVisible(false);
       titleEl.textContent = '正在刷新 Antigravity';
       descEl.textContent = '本地服务正在平滑重启，就绪后将自动进入。';
     } else {
       setBadge('warn', '正在启动');
+      setStartVisible(false);
       titleEl.textContent = '正在启动 Antigravity';
       descEl.textContent = '守护进程正在初始化，就绪后将自动进入。';
     }
   }
 
   function updateProbe(p) {
-    if (p && p.required_ok > 0) {
+    if (p && p.required_ok > 0 && p.state !== 'skipped' && p.state !== 'ready') {
       var cur = p.consecutive_ok || 0;
       rowChecks.hidden = false;
       barWrap.hidden = false;
@@ -1129,7 +1155,7 @@ button{flex:1;display:inline-flex;align-items:center;justify-content:center;bord
       rowChecks.hidden = true;
       barWrap.hidden = true;
     }
-    if (p && p.elapsed_secs > 0) {
+    if (p && p.elapsed_secs > 0 && p.state !== 'skipped') {
       rowElapsed.hidden = false;
       mElapsed.textContent = Number(p.elapsed_secs).toFixed(1) + 's';
     } else {
@@ -1146,6 +1172,50 @@ button{flex:1;display:inline-flex;align-items:center;justify-content:center;bord
   function updateHint() {
     if (done) return;
     hint.textContent = (busy ? '正在探测…' : ('将在 ' + countdown + ' 秒后自动探测')) + ' · 已尝试 ' + tries + ' 次';
+  }
+
+  function startNow() {
+    if (starting || done || !btnStart || btnStart.hidden) return;
+    starting = true;
+    btnStart.disabled = true;
+    btnStart.textContent = '正在启动…';
+    var ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    var abortTmr = ac ? setTimeout(function(){ try { ac.abort(); } catch(e){} }, 5000) : null;
+
+    fetch('/__agy_probe/skip', {
+      method: 'POST',
+      cache: 'no-store',
+      headers: { 'X-Agy-Action': 'skip-probe' },
+      signal: ac ? ac.signal : undefined
+    })
+      .then(function(r){
+        if (abortTmr) clearTimeout(abortTmr);
+        if (r.ok) {
+          applyState('starting');
+          updateProbe(null);
+          st.textContent = '已跳过网络拨测，正在立即启动服务…';
+          setTimeout(function(){ if (!done) probe(); }, 450);
+          return;
+        }
+        if (r.status === 409) {
+          setStartVisible(false);
+          probe();
+          return;
+        }
+        starting = false;
+        btnStart.disabled = false;
+        btnStart.textContent = '立即启动';
+        st.textContent = '立即启动请求失败 (HTTP ' + r.status + ')，请稍后重试';
+      })
+      .catch(function(){
+        if (abortTmr) clearTimeout(abortTmr);
+        starting = false;
+        if (btnStart && !btnStart.hidden) {
+          btnStart.disabled = false;
+          btnStart.textContent = '立即启动';
+        }
+        st.textContent = '立即启动请求未能到达服务，请检查网络后重试';
+      });
   }
 
   function probe() {
@@ -1167,6 +1237,7 @@ button{flex:1;display:inline-flex;align-items:center;justify-content:center;bord
           done = true;
           if (timer) clearInterval(timer);
           setBadge('ok', '已连接');
+          setStartVisible(false);
           mState.textContent = 'running';
           rowErr.hidden = true;
           st.textContent = '服务已就绪 (' + ms + 'ms)，正在自动进入…';
@@ -1185,6 +1256,7 @@ button{flex:1;display:inline-flex;align-items:center;justify-content:center;bord
             st.textContent = '第 ' + tries + ' 次探测 (' + ms + 'ms)：本机已在线，等待服务就绪 (HTTP ' + r.status + ')';
           } else {
             setBadge('', '等待恢复');
+            setStartVisible(false);
             updateProbe(null);
             st.textContent = '第 ' + tries + ' 次探测 (' + ms + 'ms)：上游暂不可用 (HTTP ' + r.status + ')';
           }
@@ -1204,6 +1276,7 @@ button{flex:1;display:inline-flex;align-items:center;justify-content:center;bord
       });
   }
 
+  if (btnStart) btnStart.onclick = function(){ startNow(); };
   btnCheck.onclick = function(){ probe(); };
   btnReload.onclick = function(){ location.reload(); };
   document.addEventListener('visibilitychange', function(){
@@ -1238,6 +1311,8 @@ button{flex:1;display:inline-flex;align-items:center;justify-content:center;bord
 		html.EscapeString(elapsedText),
 		errHidden,
 		html.EscapeString(errText),
+		startHidden,
+		checkBtnCls,
 	)
 	_ = reqHost
 	_ = reqPort

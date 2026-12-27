@@ -406,6 +406,23 @@ func (p *Prober) Snapshot() Status {
 	return cp
 }
 
+// MarkSkipped records that pre-flight stability probing was explicitly bypassed by the operator.
+func (p *Prober) MarkSkipped() Status {
+	now := float64(time.Now().UnixNano()) / 1e9
+	p.mu.Lock()
+	p.status.State = "skipped"
+	p.status.ReadyAt = &now
+	p.status.LastError = ""
+	if p.status.StartedAt != nil && *p.status.StartedAt > 0 {
+		if el := now - *p.status.StartedAt; el >= 0 {
+			p.status.ElapsedSecs = el
+		}
+	}
+	snap := p.status
+	p.mu.Unlock()
+	return snap
+}
+
 // WithProbeProxyEnv returns an isolated env map applying an explicit network_probe.proxy override
 // ("direct" or proxy URL) without mutating the caller's map or leaking proxy vars into `agy --hub`.
 func WithProbeProxyEnv(env map[string]string, probeProxy string) map[string]string {
