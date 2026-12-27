@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"math/big"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -171,6 +172,23 @@ func TestValidateEndpointSSRFGuards(t *testing.T) {
 	for _, u := range good {
 		if _, err := ValidateEndpointURL(u); err != nil {
 			t.Errorf("expected endpoint %q to be accepted, got: %v", u, err)
+		}
+	}
+
+	// Fake-IP (198.18.0.0/15) must be allowed ONLY for verified official push gateways, never for arbitrary hosts or real private IPs.
+	fakeIP := netip.MustParseAddr("198.18.1.52")
+	if !isAllowedPushDestinationIP("web.push.apple.com", fakeIP) {
+		t.Error("expected TUN Fake-IP 198.18.1.52 to be allowed for web.push.apple.com")
+	}
+	if !isAllowedPushDestinationIP("fcm.googleapis.com", fakeIP) {
+		t.Error("expected TUN Fake-IP 198.18.1.52 to be allowed for fcm.googleapis.com")
+	}
+	if isAllowedPushDestinationIP("evil.example.com", fakeIP) {
+		t.Error("expected TUN Fake-IP 198.18.1.52 to be rejected for non-gateway host")
+	}
+	for _, priv := range []string{"127.0.0.1", "10.0.0.1", "192.168.1.1", "169.254.169.254", "::1"} {
+		if isAllowedPushDestinationIP("web.push.apple.com", netip.MustParseAddr(priv)) {
+			t.Errorf("expected real private/loopback IP %s to remain blocked even for official gateway", priv)
 		}
 	}
 }
