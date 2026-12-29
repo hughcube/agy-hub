@@ -586,8 +586,15 @@
       }
       try {
         window[name] = new Proxy(OrigCtor, {
-          construct: function (target, args, newTarget) {
-            var ctx = Reflect.construct(target, args, newTarget);
+          construct: function (target, args) {
+            // Invoke native WebIDL constructor directly without passing Proxy as newTarget;
+            // Safari/WebKit rejects proxied newTarget on AudioContext with TypeError.
+            var ctx =
+              !args || args.length === 0
+                ? new target()
+                : args.length === 1
+                  ? new target(args[0])
+                  : Reflect.construct(target, args);
             try {
               if (isDocHidden() && ctx && ctx.state !== 'closed' && typeof ctx.suspend === 'function') {
                 guardSuspendingCtx = true;
