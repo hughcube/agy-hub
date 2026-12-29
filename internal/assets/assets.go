@@ -230,8 +230,8 @@ func initIcons() {
 		logoIconHash8 = shaHex(logoIconPNG, 8)
 
 		manifest := map[string]any{
-			"name":             "Antigravity Hub",
-			"short_name":       "AGY Hub",
+			"name":             "Antigravity",
+			"short_name":       "Antigravity",
 			"start_url":        "/",
 			"display":          "standalone",
 			"background_color": "#0d0f17",
