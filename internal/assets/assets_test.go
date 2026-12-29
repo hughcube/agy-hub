@@ -349,6 +349,23 @@ FakeXHR.prototype.dispatchEvent = function(ev) {
   for (const fn of (this._listeners[name] || [])) fn(ev);
   return true;
 };
+function FakeMediaDevices() {}
+FakeMediaDevices.prototype.getUserMedia = function(constraints) {
+  if (constraints && constraints.audio && constraints.audio._fail) {
+    return Promise.reject(new Error('mic_busy'));
+  }
+  const trackListeners = {};
+  const track = {
+    readyState: 'live',
+    addEventListener(k, fn) { (trackListeners[k] = trackListeners[k] || []).push(fn); },
+    stop() { this.readyState = 'ended'; },
+    emitEnded() {
+      this.readyState = 'ended';
+      for (const fn of (trackListeners.ended || [])) fn();
+    }
+  };
+  return Promise.resolve({ getAudioTracks: () => (constraints && constraints.audio ? [track] : []) });
+};
 function FakeEvent(type) { this.type = type; }
 
 const listeners = {};
@@ -359,24 +376,7 @@ const sandbox = {
   navigator: {
     sendBeacon: () => { throw new Error('must not leak cross-origin beacon'); },
     audioSession: { type: 'auto' },
-    mediaDevices: {
-      getUserMedia(constraints) {
-        if (constraints && constraints.audio && constraints.audio._fail) {
-          return Promise.reject(new Error('mic_busy'));
-        }
-        const trackListeners = {};
-        const track = {
-          readyState: 'live',
-          addEventListener(k, fn) { (trackListeners[k] = trackListeners[k] || []).push(fn); },
-          stop() { this.readyState = 'ended'; },
-          emitEnded() {
-            this.readyState = 'ended';
-            for (const fn of (trackListeners.ended || [])) fn();
-          }
-        };
-        return Promise.resolve({ getAudioTracks: () => (constraints && constraints.audio ? [track] : []) });
-      }
-    },
+    mediaDevices: new FakeMediaDevices(),
     mediaSession: {
       playbackState: 'playing',
       metadata: { title: 'Upstream Video' },
@@ -406,6 +406,7 @@ const sandbox = {
   HTMLAudioElement: FakeAudio,
   HTMLVideoElement: FakeVideo,
   AudioContext: FakeAudioContext,
+  MediaDevices: FakeMediaDevices,
   XMLHttpRequest: FakeXHR,
   WebSocket: FakeWS,
   RTCPeerConnection: FakeRTC,

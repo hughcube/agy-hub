@@ -319,13 +319,14 @@
       return n || m || String(err);
     }
 
-    if (
-      typeof navigator !== 'undefined' &&
-      navigator.mediaDevices &&
-      typeof navigator.mediaDevices.getUserMedia === 'function' &&
-      !navigator.mediaDevices.getUserMedia.__agyWrapped
-    ) {
-      var origGetUserMedia = navigator.mediaDevices.getUserMedia;
+    var mdTarget =
+      typeof MediaDevices !== 'undefined' && MediaDevices.prototype && typeof MediaDevices.prototype.getUserMedia === 'function'
+        ? MediaDevices.prototype
+        : typeof navigator !== 'undefined' && navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function'
+          ? navigator.mediaDevices
+          : null;
+    if (mdTarget && !mdTarget.getUserMedia.__agyWrapped) {
+      var origGetUserMedia = mdTarget.getUserMedia;
       var wrappedGetUserMedia = function (constraints) {
         var wantsAudio = Boolean(constraints && typeof constraints === 'object' && constraints.audio);
         if (!wantsAudio) {
@@ -410,10 +411,10 @@
       };
       wrappedGetUserMedia.__agyWrapped = true;
       try {
-        navigator.mediaDevices.getUserMedia = wrappedGetUserMedia;
+        mdTarget.getUserMedia = wrappedGetUserMedia;
       } catch (e) {
         try {
-          Object.defineProperty(navigator.mediaDevices, 'getUserMedia', {
+          Object.defineProperty(mdTarget, 'getUserMedia', {
             value: wrappedGetUserMedia,
             configurable: true,
             writable: true,
