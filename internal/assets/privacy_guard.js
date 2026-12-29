@@ -266,7 +266,9 @@
   // Converged Media & Audio Focus Guard:
   // 1. Keeps iOS Safari/PWA navigator.audioSession.type in 'ambient' (never escalating to
   //    'playback') so this non-player Web App mixes cleanly without killing background music
-  //    or hijacking Lock Screen / Control Center Now Playing controls.
+  //    or hijacking Lock Screen / Control Center Now Playing controls, while temporarily
+  //    switching to 'play-and-record' during active getUserMedia({ audio }) microphone capture
+  //    and restoring 'ambient' once all captured audio tracks end or stop.
   // 2. Suppresses detached zero-volume <audio> unlock probes (tracking JS-assigned volume via
   //    WeakMap because iOS Safari HTMLMediaElement.volume is read-only and always returns 1).
   // 3. Respects explicit user-initiated <video> playback (no forced mute on manual players);
@@ -277,14 +279,132 @@
   //    AudioContexts (symmetrically resumed on foreground without async races), and clears
   //    MediaSession state, metadata, and action handlers cleanly.
   (function installMediaAudioFocusGuard() {
-    function ensureAmbientAudioSession() {
+    var activeMicSessions = 0;
+
+    function setAudioSessionType(nextType) {
       try {
         if (typeof navigator !== 'undefined' && navigator.audioSession && 'type' in navigator.audioSession) {
-          if (navigator.audioSession.type !== 'ambient') {
-            navigator.audioSession.type = 'ambient';
+          if (navigator.audioSession.type !== nextType) {
+            navigator.audioSession.type = nextType;
           }
         }
       } catch (e) {}
+    }
+
+    function ensureAmbientAudioSession() {
+      if (activeMicSessions > 0) return;
+      setAudioSessionType('ambient');
+    }
+
+    function acquireMicAudioSession() {
+      activeMicSessions++;
+      setAudioSessionType('play-and-record');
+      var released = false;
+      return function releaseMicAudioSession() {
+        if (released) return;
+        released = true;
+        if (activeMicSessions > 0) activeMicSessions--;
+        if (activeMicSessions === 0) {
+          ensureAmbientAudioSession();
+        }
+      };
+    }
+
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator.mediaDevices &&
+      typeof navigator.mediaDevices.getUserMedia === 'function' &&
+      !navigator.mediaDevices.getUserMedia.__agyWrapped
+    ) {
+      var origGetUserMedia = navigator.mediaDevices.getUserMedia;
+      var wrappedGetUserMedia = function (constraints) {
+        var wantsAudio = Boolean(constraints && typeof constraints === 'object' && constraints.audio);
+        if (!wantsAudio) {
+          return origGetUserMedia.apply(this, arguments);
+        }
+        var release = acquireMicAudioSession();
+        var ret;
+        try {
+          ret = origGetUserMedia.apply(this, arguments);
+        } catch (err) {
+          release();
+          throw err;
+        }
+        if (!ret || typeof ret.then !== 'function') {
+          release();
+          return ret;
+        }
+        return ret.then(
+          function (stream) {
+            try {
+              var tracks =
+                stream && typeof stream.getAudioTracks === 'function' ? stream.getAudioTracks() : [];
+              var liveTracks = [];
+              for (var i = 0; i < tracks.length; i++) {
+                if (tracks[i] && tracks[i].readyState !== 'ended') {
+                  liveTracks.push(tracks[i]);
+                }
+              }
+              if (liveTracks.length === 0) {
+                release();
+                return stream;
+              }
+              var remaining = liveTracks.length;
+              var watchTrack = function (trk) {
+                var trackDone = false;
+                var onDone = function () {
+                  if (trackDone) return;
+                  trackDone = true;
+                  remaining--;
+                  if (remaining <= 0) {
+                    release();
+                  }
+                };
+                if (typeof trk.addEventListener === 'function') {
+                  try {
+                    trk.addEventListener('ended', onDone, { once: true });
+                  } catch (e) {}
+                }
+                // Explicit track.stop() does not fire 'ended' in browsers; wrap stop() so session always restores.
+                if (typeof trk.stop === 'function') {
+                  var origStop = trk.stop;
+                  try {
+                    trk.stop = function () {
+                      try {
+                        return origStop.apply(this, arguments);
+                      } finally {
+                        onDone();
+                      }
+                    };
+                  } catch (e) {}
+                }
+              };
+              for (var j = 0; j < liveTracks.length; j++) {
+                watchTrack(liveTracks[j]);
+              }
+            } catch (e) {
+              release();
+            }
+            return stream;
+          },
+          function (err) {
+            release();
+            throw err;
+          }
+        );
+      };
+      wrappedGetUserMedia.__agyWrapped = true;
+      try {
+        navigator.mediaDevices.getUserMedia = wrappedGetUserMedia;
+      } catch (e) {
+        try {
+          Object.defineProperty(navigator.mediaDevices, 'getUserMedia', {
+            value: wrappedGetUserMedia,
+            configurable: true,
+            writable: true,
+          });
+        } catch (e2) {}
+      }
     }
 
     function isDocHidden() {

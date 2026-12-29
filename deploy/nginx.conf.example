@@ -27,6 +27,10 @@ server {
     # auth_basic "Antigravity Hub";
     # auth_basic_user_file /etc/nginx/htpasswd/agy;
 
+    # Note: if your Nginx global config sets Permissions-Policy, allow same-origin microphone
+    # access (e.g. `microphone=(self)`). Setting `microphone=()` hides/blocks voice dictation.
+    # add_header Permissions-Policy "geolocation=(), microphone=(self), camera=()" always;
+
     client_max_body_size 32m;
 
     # Edge-cache versioned immutable assets & SWR-revalidated static assets
