@@ -351,6 +351,24 @@ const sandbox = {
   navigator: {
     sendBeacon: () => { throw new Error('must not leak cross-origin beacon'); },
     audioSession: { type: 'auto' },
+    mediaDevices: {
+      getUserMedia(constraints) {
+        if (constraints && constraints.audio && constraints.audio._fail) {
+          return Promise.reject(new Error('mic_busy'));
+        }
+        const trackListeners = {};
+        const track = {
+          readyState: 'live',
+          addEventListener(k, fn) { (trackListeners[k] = trackListeners[k] || []).push(fn); },
+          stop() { this.readyState = 'ended'; },
+          emitEnded() {
+            this.readyState = 'ended';
+            for (const fn of (trackListeners.ended || [])) fn();
+          }
+        };
+        return Promise.resolve({ getAudioTracks: () => (constraints && constraints.audio ? [track] : []) });
+      }
+    },
     mediaSession: {
       playbackState: 'playing',
       metadata: { title: 'Upstream Video' },
@@ -607,6 +625,28 @@ sandbox.fetch('/exa.seat_management_pb.SeatManagementService/RecordError', { met
   assert.strictEqual(ctx.state, 'running', 'guard-suspended AudioContext must symmetrically resume on foreground');
   assert.strictEqual(appSuspendedCtx.state, 'suspended', 'app-suspended AudioContext must not auto-resume on foreground');
   assert.strictEqual(hiddenCtx.state, 'suspended', 'hidden-created AudioContext must not auto-resume on foreground');
+
+  // 7e. Microphone capture via getUserMedia({ audio }) switches iOS audioSession to 'play-and-record',
+  //     prevents ambient clamp during active capture, and restores 'ambient' on track.stop(), ended, or rejection.
+  const micStream = await sandbox.navigator.mediaDevices.getUserMedia({ audio: true });
+  assert.strictEqual(sandbox.navigator.audioSession.type, 'play-and-record', 'active mic capture must switch audioSession to play-and-record');
+  await probeAudio.play();
+  assert.strictEqual(sandbox.navigator.audioSession.type, 'play-and-record', 'media.play() during active mic capture must not clamp back to ambient');
+  micStream.getAudioTracks()[0].stop();
+  assert.strictEqual(sandbox.navigator.audioSession.type, 'ambient', 'stopping last mic track must restore ambient audioSession');
+
+  let micRejected = false;
+  try {
+    await sandbox.navigator.mediaDevices.getUserMedia({ audio: { _fail: true } });
+  } catch (e) {
+    micRejected = true;
+  }
+  assert.strictEqual(micRejected, true);
+  assert.strictEqual(sandbox.navigator.audioSession.type, 'ambient', 'rejected getUserMedia must restore ambient audioSession');
+
+  const vidOnlyStream = await sandbox.navigator.mediaDevices.getUserMedia({ video: true });
+  assert.ok(vidOnlyStream);
+  assert.strictEqual(sandbox.navigator.audioSession.type, 'ambient', 'video-only getUserMedia must keep ambient audioSession');
 
   process.exit(0);
 }).catch((err) => {
