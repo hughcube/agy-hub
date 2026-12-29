@@ -324,7 +324,15 @@ FakeAudio.prototype = Object.create(FakeMedia.prototype);
 function FakeVideo() { FakeMedia.call(this); }
 FakeVideo.prototype = Object.create(FakeMedia.prototype);
 class FakeAudioContext {
-  constructor() { this.state = 'running'; this.suspendCalls = 0; }
+  constructor(opts) {
+    // Simulate Safari/WebKit strict WebIDL new.target check (rejects proxied newTarget).
+    if (new.target !== FakeAudioContext) {
+      throw new TypeError('Illegal constructor');
+    }
+    this.opts = opts;
+    this.state = 'running';
+    this.suspendCalls = 0;
+  }
   suspend() { this.suspendCalls++; this.state = 'suspended'; return Promise.resolve(); }
   resume() { this.state = 'running'; return Promise.resolve(); }
   setSinkId() {}
@@ -578,8 +586,9 @@ sandbox.fetch('/exa.seat_management_pb.SeatManagementService/RecordError', { met
   // 7c. AudioContext Proxy preserves prototype/instanceof/setSinkId, suspends on background,
   //     blocks hidden construction / hidden resume(), respects app-initiated suspend(), and symmetrically resumes on foreground.
   assert.strictEqual(typeof sandbox.AudioContext.prototype.setSinkId, 'function');
-  const ctx = new sandbox.AudioContext();
+  const ctx = new sandbox.AudioContext({ sampleRate: 16000 });
   assert.ok(ctx instanceof FakeAudioContext);
+  assert.deepStrictEqual(ctx.opts, { sampleRate: 16000 });
   const appSuspendedCtx = new sandbox.AudioContext();
   appSuspendedCtx.suspend(); // app explicitly suspended before background
 
