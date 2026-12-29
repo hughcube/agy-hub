@@ -49,8 +49,8 @@ func TestOriginalIconsGenerated(t *testing.T) {
 	if !bytes.HasPrefix(png2, []byte{0x89, 'P', 'N', 'G'}) || len(h3) != 8 {
 		t.Fatal("invalid logo png")
 	}
-	if !bytes.Contains(man, []byte("Antigravity Hub")) || len(h4) != 8 {
-		t.Fatal("invalid manifest")
+	if !bytes.Contains(man, []byte(`"name":"Antigravity"`)) || !bytes.Contains(man, []byte(`"short_name":"Antigravity"`)) || len(h4) != 8 {
+		t.Fatalf("invalid manifest: %s", string(man))
 	}
 }
 
