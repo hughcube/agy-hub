@@ -310,6 +310,15 @@
       };
     }
 
+    function formatAudioErr(err) {
+      if (!err) return 'unknown';
+      if (typeof err === 'string') return err;
+      var n = err.name ? String(err.name) : '';
+      var m = err.message ? String(err.message) : '';
+      if (n && m) return n + ': ' + m;
+      return n || m || String(err);
+    }
+
     if (
       typeof navigator !== 'undefined' &&
       navigator.mediaDevices &&
@@ -328,6 +337,9 @@
           ret = origGetUserMedia.apply(this, arguments);
         } catch (err) {
           release();
+          try {
+            recErr('getUserMedia throw: ' + formatAudioErr(err));
+          } catch (e) {}
           throw err;
         }
         if (!ret || typeof ret.then !== 'function') {
@@ -389,6 +401,9 @@
           },
           function (err) {
             release();
+            try {
+              recErr('getUserMedia reject: ' + formatAudioErr(err));
+            } catch (e) {}
             throw err;
           }
         );
@@ -589,12 +604,44 @@
           construct: function (target, args) {
             // Invoke native WebIDL constructor directly without passing Proxy as newTarget;
             // Safari/WebKit rejects proxied newTarget on AudioContext with TypeError.
-            var ctx =
-              !args || args.length === 0
-                ? new target()
-                : args.length === 1
-                  ? new target(args[0])
-                  : Reflect.construct(target, args);
+            var ctx;
+            try {
+              ctx =
+                !args || args.length === 0
+                  ? new target()
+                  : args.length === 1
+                    ? new target(args[0])
+                    : Reflect.construct(target, args);
+            } catch (ctorErr) {
+              try {
+                recErr(name + '() error: ' + formatAudioErr(ctorErr));
+              } catch (e) {}
+              throw ctorErr;
+            }
+            try {
+              if (ctx && ctx.audioWorklet && typeof ctx.audioWorklet.addModule === 'function' && !ctx.audioWorklet.addModule.__agyWrapped) {
+                var origAddMod = ctx.audioWorklet.addModule;
+                var wrappedAddMod = function (modUrl) {
+                  var pMod = origAddMod.apply(this, arguments);
+                  if (pMod && typeof pMod.then === 'function') {
+                    return pMod.then(
+                      function (v) { return v; },
+                      function (modErr) {
+                        try {
+                          recErr('audioWorklet.addModule(' + String(modUrl || '').slice(0, 80) + ') error: ' + formatAudioErr(modErr));
+                        } catch (e) {}
+                        throw modErr;
+                      }
+                    );
+                  }
+                  return pMod;
+                };
+                wrappedAddMod.__agyWrapped = true;
+                try {
+                  ctx.audioWorklet.addModule = wrappedAddMod;
+                } catch (e) {}
+              }
+            } catch (e) {}
             try {
               if (isDocHidden() && ctx && ctx.state !== 'closed' && typeof ctx.suspend === 'function') {
                 guardSuspendingCtx = true;
@@ -1013,11 +1060,50 @@
   }
 
   function recErr(msg) {
-    if (!msg) return;
+    if (!msg || !errs) return;
     var s = String(msg).slice(0, 220);
     if (s.indexOf('ResizeObserver') !== -1) return;
     errs.unshift(new Date().toLocaleTimeString() + ' ' + s);
-    if (errs.length > 8) errs.length = 8;
+    if (errs.length > 12) errs.length = 12;
+  }
+
+  // Capture console.error diagnostics into the floating status panel for mobile debugging (e.g. iOS Safari without Web Inspector).
+  if (typeof console !== 'undefined' && typeof console.error === 'function' && !console.error.__agyWrapped) {
+    var origConsoleErr = console.error;
+    var wrappedConsoleErr = function () {
+      try {
+        var parts = [];
+        for (var ci = 0; ci < arguments.length && ci < 4; ci++) {
+          var arg = arguments[ci];
+          if (arg instanceof Error) {
+            parts.push((arg.name ? arg.name + ': ' : '') + (arg.message || ''));
+          } else if (typeof arg === 'string') {
+            parts.push(arg);
+          } else if (arg && typeof arg === 'object') {
+            if (arg.name || arg.message) {
+              parts.push((arg.name ? String(arg.name) + ': ' : '') + String(arg.message || ''));
+            } else {
+              try {
+                parts.push(JSON.stringify(arg).slice(0, 120));
+              } catch (je) {
+                parts.push(String(arg));
+              }
+            }
+          } else if (arg !== undefined && arg !== null) {
+            parts.push(String(arg));
+          }
+        }
+        var joined = parts.join(' ').trim();
+        if (joined) {
+          recErr('console.error: ' + joined);
+        }
+      } catch (e) {}
+      return origConsoleErr.apply(this, arguments);
+    };
+    wrappedConsoleErr.__agyWrapped = true;
+    try {
+      console.error = wrappedConsoleErr;
+    } catch (e) {}
   }
 
   function markResume() {
