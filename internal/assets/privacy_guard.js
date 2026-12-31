@@ -1203,11 +1203,12 @@
       '#__agy_panel .p-x svg{width:15px;height:15px;stroke:currentColor;fill:none;stroke-width:2.1;stroke-linecap:round;stroke-linejoin:round}',
       '#__agy_panel .p-x:hover{color:var(--foreground,#fff);background:rgba(255,255,255,.06)}',
       '#__agy_panel .acts{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:12px 0}',
-      '#__agy_panel .acts button{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:1px solid var(--border,rgba(255,255,255,.08));background:var(--secondary,rgba(255,255,255,.075));color:var(--foreground,#fff);border-radius:9px;padding:8px 10px;font-size:12.5px;font-weight:500;cursor:pointer;transition:background .15s,filter .15s}',
+      '#__agy_panel .acts button{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:1px solid var(--border,rgba(255,255,255,.08));background:var(--secondary,rgba(255,255,255,.075));color:var(--foreground,#fff);border-radius:9px;padding:8px 10px;font-size:12.5px;font-weight:500;cursor:pointer;-webkit-tap-highlight-color:transparent;transition:background .15s,border-color .15s,color .15s,transform .1s,filter .15s}',
       '#__agy_panel .acts button svg{width:13px;height:13px;flex:none;stroke:currentColor;fill:none;stroke-width:2.1;stroke-linecap:round;stroke-linejoin:round}',
+      '#__agy_panel .acts button.is-spin svg{animation:__agy_spin .7s linear infinite}',
       '#__agy_panel .acts button:hover{background:rgba(255,255,255,.12)}',
-      '#__agy_panel .acts button.pri{background:var(--primary,#2f71e3);border-color:transparent;color:var(--primary-foreground,#fff)}',
-      '#__agy_panel .acts button.pri:hover{filter:brightness(1.08)}',
+      '#__agy_panel .acts button:active,#__agy_panel .acts button.is-active{background:var(--primary,#2f71e3);border-color:transparent;color:var(--primary-foreground,#fff)}',
+      '#__agy_panel .acts button:active{transform:scale(.98)}',
       '#__agy_panel .cli-sync-sec{margin:10px 0;padding-top:10px;border-top:1px solid var(--border,rgba(255,255,255,.08))}',
       '#__agy_panel .cli-sync-hd{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;font-size:12px;font-weight:600;color:var(--secondary-foreground,#bcbdc6)}',
       '#__agy_panel .cli-sync-hint{font-size:11px;font-weight:400;color:var(--muted-foreground,#87888f);text-align:right}',
@@ -1303,7 +1304,7 @@
     panelEl.innerHTML =
       '<div class="card"><h3><span>连接与刷新</span><button type="button" class="p-x" aria-label="关闭">' +
       SVG_X +
-      '</button></h3><div class="acts"><button type="button" class="pri p-reload">' +
+      '</button></h3><div class="acts"><button type="button" class="p-reload">' +
       SVG_SYNC +
       '<span>刷新页面</span></button><button type="button" class="p-home">' +
       SVG_HOME +
@@ -1341,19 +1342,49 @@
         triggerCliSync({ fromPanel: true, reloadAnyway: true });
       };
     }
+    function clearActButtonStates() {
+      if (!panelEl) return;
+      var actBtns = panelEl.querySelectorAll('.acts button');
+      for (var i = 0; i < actBtns.length; i++) {
+        actBtns[i].classList.remove('is-active', 'is-spin');
+      }
+    }
+    function activateActButton(btn, spin) {
+      clearActButtonStates();
+      if (!btn) return;
+      btn.classList.add('is-active');
+      if (spin) btn.classList.add('is-spin');
+    }
     panelEl.querySelector('.p-reload').onclick = function () {
+      activateActButton(this, true);
       location.reload();
     };
     panelEl.querySelector('.p-home').onclick = function () {
+      activateActButton(this, false);
       location.href = '/';
     };
     panelEl.querySelector('.p-hard').onclick = function () {
+      activateActButton(this, true);
       var u = new URL(location.href);
       u.searchParams.set('_r', String(Date.now()));
       location.replace(u.toString());
     };
     panelEl.querySelector('.p-check').onclick = function () {
-      runHealthCheck(true);
+      var btn = this;
+      activateActButton(btn, false);
+      var startedAt = Date.now();
+      var done = function () {
+        var wait = Math.max(0, 220 - (Date.now() - startedAt));
+        setTimeout(function () {
+          btn.classList.remove('is-active');
+        }, wait);
+      };
+      var p = runHealthCheck(true);
+      if (p && typeof p.then === 'function') {
+        p.then(done, done);
+      } else {
+        done();
+      }
     };
     panelEl.querySelector('.p-toggle-fab').onclick = function () {
       if (!fabEl) return;
@@ -2020,6 +2051,10 @@
     ensureUI();
     if (!panelEl) return;
     panelOpenedAt = Date.now();
+    var actBtns = panelEl.querySelectorAll('.acts button');
+    for (var ai = 0; ai < actBtns.length; ai++) {
+      actBtns[ai].classList.remove('is-active', 'is-spin');
+    }
     panelEl.style.display = 'flex';
     updateSyncIndicators();
     runHealthCheck(true);

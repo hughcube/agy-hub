@@ -682,3 +682,21 @@ func TestTakeoverModalIncludesSyncOnlySecondaryAction(t *testing.T) {
 		}
 	}
 }
+
+func TestPanelActionButtonsHaveNoDefaultSelectedState(t *testing.T) {
+	c := NewPrivacyGuardCache([]string{"www.gstatic.com"}, []string{"accounts.google.com"}, "")
+	raw, _, _ := c.Get()
+	src := string(raw)
+	if strings.Contains(src, `class="pri p-reload"`) || strings.Contains(src, "#__agy_panel .acts button.pri") {
+		t.Fatalf("panel reload button must not be styled as default-selected primary")
+	}
+	for _, needle := range []string{
+		`class="p-reload"`,
+		"#__agy_panel .acts button:active,#__agy_panel .acts button.is-active",
+		"is-active",
+	} {
+		if !strings.Contains(src, needle) {
+			t.Fatalf("expected compiled privacy_guard.js to contain %q", needle)
+		}
+	}
+}
