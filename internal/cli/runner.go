@@ -83,9 +83,17 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 	if consumedRestartID != "" {
 		_ = os.Unsetenv("AGY_HUB_CONSUMED_RESTART_ID")
 	}
-	// Only remove stale stop.flag / restart.flag (>1s old) to avoid racing with an immediate external command.
-	if st, err := os.Lstat(paths.StopFlag); err == nil && !service.IsUnsafeLink(paths.StopFlag) && st.Mode().IsRegular() && time.Since(st.ModTime()) > time.Second {
-		_ = os.Remove(paths.StopFlag)
+	// Only remove stale stop.flag / restart.flag. During self-handoff (consumedRestartID != ""),
+	// preserve stop.flag up to 30s so a concurrent `agy-hub stop` issued while the replacement
+	// daemon is starting up is never dropped; for ordinary `agy-hub run`, keep the 1s stale window.
+	if st, err := os.Lstat(paths.StopFlag); err == nil && !service.IsUnsafeLink(paths.StopFlag) && st.Mode().IsRegular() {
+		staleAge := time.Second
+		if consumedRestartID != "" {
+			staleAge = 30 * time.Second
+		}
+		if time.Since(st.ModTime()) > staleAge {
+			_ = os.Remove(paths.StopFlag)
+		}
 	}
 	if st, err := os.Lstat(paths.RestartFlag); err == nil && !service.IsUnsafeLink(paths.RestartFlag) && st.Mode().IsRegular() {
 		if time.Since(st.ModTime()) > time.Second {
@@ -126,6 +134,7 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 		pushMgr   *push.Manager
 		proxySrv  *proxy.Server
 	)
+	syncEnabled := cfg.Sync.Enabled && cfg.Sync.IntervalSecs > 0
 
 	writeState := func() {
 		stateMu.Lock()
@@ -139,6 +148,10 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 			DaemonPID:      os.Getpid(),
 			StartedAt:      startedAt,
 			LaunchMode:     cfg.LaunchMode,
+			HubHost:        cfg.HubHost,
+			HubPort:        cfg.HubPort,
+			ProxyHost:      cfg.ProxyHost,
+			ProxyPort:      cfg.ProxyPort,
 			HubMode:        hubMode,
 			PermissionMode: cfg.Hub.PermissionMode,
 			Sandbox:        cfg.Hub.Sandbox || cfg.Hub.PermissionMode == "sandbox",
@@ -162,7 +175,7 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 		} else {
 			st.SSHState = "disabled"
 		}
-		if syncSup != nil {
+		if syncEnabled && syncSup != nil {
 			ss := syncSup.StatusSnapshot()
 			st.SyncLoaded = ss.SyncLoaded
 			st.SyncLastAt = ss.SyncLastAt
@@ -183,7 +196,7 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 		pushMgr.SetBaseContext(rootCtx)
 	}
 
-	if cfg.Sync.Enabled && cfg.Sync.IntervalSecs > 0 {
+	if syncEnabled {
 		syncSup = syncer.NewSupervisor(cfg, paths, auth, writeState, func(cids []string) {
 			if takeCoord != nil {
 				takeCoord.TriggerL1BackgroundRefresh(cids)
@@ -254,7 +267,7 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 			return syncSup != nil && syncSup.PrewarmCID(ctx, cid)
 		},
 		RefreshAndInspect: func(ctx context.Context) map[string]any {
-			if syncSup == nil {
+			if !syncEnabled || syncSup == nil {
 				return map[string]any{"ok": true, "synced": 0, "stale_count": 0, "hub_busy_count": 0}
 			}
 			return syncSup.RefreshAndInspect(ctx)
@@ -314,7 +327,7 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 			},
 			HubRefreshHandler: func(ctx context.Context, force, reloadAnyway, confirmRestart bool) (int, map[string]any) {
 				var refreshFn func(context.Context) map[string]any
-				if syncSup != nil {
+				if syncEnabled && syncSup != nil {
 					refreshFn = syncSup.RefreshAndInspect
 				}
 				return executeHubRefresh(ctx, hubSup.State, hubSup.RestartStatus, refreshFn, requestHubRestartWithInvalidation, force, reloadAnyway, confirmRestart)
@@ -404,12 +417,15 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 		proxySrv = proxy.NewServer(cfg, paths, auth, hooks)
 		if err := proxySrv.Start(); err != nil {
 			slog.Error("failed to start reverse proxy", "error", err)
+			sctx, scancel := context.WithTimeout(context.Background(), time.Second)
+			proxySrv.Stop(sctx)
+			scancel()
 			slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
 			closeLogs()
-			lock.Release()
 			if !service.IsUnsafeLink(paths.PIDFile) {
-				_ = os.Remove(paths.PIDFile)
+				_ = service.RemoveFileWithRetry(paths.PIDFile)
 			}
+			lock.Release()
 			return 1
 		}
 	}
@@ -426,6 +442,7 @@ func RunDaemon(cfg *config.Config, paths *config.ResolvedPaths, daemonMode, noPr
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
 
 	var restartReq *service.RestartRequest
 	var restartFlagBytes []byte
@@ -467,9 +484,20 @@ waitLoop:
 		wg.Add(1)
 		go func() { defer wg.Done(); tunSup.Stop() }()
 	}
-	if syncSup != nil {
+	if syncSup != nil || pushMgr != nil {
 		wg.Add(1)
-		go func() { defer wg.Done(); syncSup.Stop() }()
+		go func() {
+			defer wg.Done()
+			// Stop syncer before draining pushMgr so ObserveSummaries cannot spawn new broadcasts after Wait().
+			if syncSup != nil {
+				syncSup.Stop()
+			}
+			if pushMgr != nil {
+				pctx, pcancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer pcancel()
+				pushMgr.Stop(pctx)
+			}
+		}()
 	}
 	if proxySrv != nil {
 		wg.Add(1)

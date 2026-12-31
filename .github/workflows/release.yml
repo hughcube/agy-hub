@@ -32,11 +32,31 @@ jobs:
 
       - name: Run tests (Unix with race detector)
         if: runner.os != 'Windows'
-        run: go test -race ./...
+        run: go test -count=1 -race ./...
 
-      - name: Run tests (Windows)
+      - name: Run tests (Unix pure-Go CGO_ENABLED=0)
+        if: runner.os != 'Windows'
+        run: CGO_ENABLED=0 go test -count=1 ./...
+
+      - name: Run tests (Windows pure-Go CGO_ENABLED=0)
         if: runner.os == 'Windows'
-        run: go test ./...
+        env:
+          CGO_ENABLED: "0"
+        run: go test -count=1 ./...
+
+      - name: Verify embedded privacy_guard.js and sw.js syntax
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("fs");
+            const src = fs.readFileSync("internal/assets/privacy_guard.js", "utf8")
+              .replace(/__AGY_ALLOWED_HOSTS__/g, "[\"www.gstatic.com\"]")
+              .replace(/__AGY_BLOCKED_HOSTS__/g, "[\"csp.withgoogle.com\"]");
+            new Function(src);
+            const sw = fs.readFileSync("internal/assets/sw.js", "utf8");
+            new Function(sw);
+            console.log("frontend JS syntax OK");
+          '
 
   build-and-release:
     needs: test-before-release
@@ -161,7 +181,7 @@ jobs:
             rm -rf "${STAGE}"
           done
 
-          (cd dist && sha256sum agy-hub-* > SHA256SUMS.txt)
+          (cd dist && sha256sum agy-hub-* > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
           ls -lh dist/
 
       - name: Publish GitHub Release

@@ -203,6 +203,24 @@ func matchHashedKnownHostEntry(pattern, candidate string) bool {
 	return hmac.Equal(mac.Sum(nil), want)
 }
 
+// knownHostMatchTargets returns equivalent known_hosts tokens for targetHost (e.g. host and [host]:22).
+func knownHostMatchTargets(targetHost string) []string {
+	t := strings.TrimSpace(targetHost)
+	if t == "" {
+		return nil
+	}
+	out := []string{t}
+	if strings.HasPrefix(t, "[") && strings.HasSuffix(t, "]:22") {
+		bare := strings.TrimSuffix(strings.TrimPrefix(t, "["), "]:22")
+		if bare != "" {
+			out = append(out, bare)
+		}
+	} else if !strings.HasPrefix(t, "[") {
+		out = append(out, "["+t+"]:22")
+	}
+	return out
+}
+
 // mergeKnownHostsEntry updates or appends the entry for targetHost in an explicit known_hosts file
 // without clobbering unrelated host entries (including comma-separated multi-host lines).
 func mergeKnownHostsEntry(existing, targetHost, expectedLine string) string {
@@ -211,6 +229,7 @@ func mergeKnownHostsEntry(existing, targetHost, expectedLine string) string {
 	if len(lines) > 0 && lines[len(lines)-1] == "" {
 		lines = lines[:len(lines)-1]
 	}
+	targets := knownHostMatchTargets(targetHost)
 	inserted := false
 	out := make([]string, 0, len(lines)+1)
 	for _, ln := range lines {
@@ -232,10 +251,16 @@ func mergeKnownHostsEntry(existing, targetHost, expectedLine string) string {
 		hostTokens := strings.Split(fields[0], ",")
 		kept := make([]string, 0, len(hostTokens))
 		matched := false
-		lowTarget := strings.ToLower(strings.TrimSpace(targetHost))
 		for _, tok := range hostTokens {
 			t := strings.TrimSpace(tok)
-			if strings.EqualFold(t, targetHost) || matchHashedKnownHostEntry(t, lowTarget) {
+			tokMatched := false
+			for _, cand := range targets {
+				if strings.EqualFold(t, cand) || matchHashedKnownHostEntry(t, strings.ToLower(cand)) {
+					tokMatched = true
+					break
+				}
+			}
+			if tokMatched {
 				matched = true
 				continue
 			}
@@ -281,6 +306,11 @@ func generateED25519Pair(keyPath, pubPath string) (string, error) {
 
 	if err := writePrivateBytes(keyPath, privBytes); err != nil {
 		return "", err
+	}
+	// Remove any stale .pub after the new private key is safely on disk so a failed .pub write
+	// never leaves a mismatched old public key alongside the new private key (InitKeys rebuilds .pub).
+	if !isUnsafeLink(pubPath, false) {
+		_ = os.Remove(pubPath)
 	}
 	if err := atomicWriteFile(pubPath, []byte(pubLine+"\n"), 0o644); err != nil {
 		return "", err

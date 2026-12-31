@@ -2090,6 +2090,7 @@
   }
 
   var onPanelOpenPushRefresh = null;
+  var onRoutePresenceRefresh = null;
   var sessionStalePendingReload = false;
 
   function openPanel() {
@@ -4468,6 +4469,11 @@
       updateSyncIndicators();
       updateStaleRowBadges();
       fetchSyncStatus(true);
+      if (typeof onRoutePresenceRefresh === 'function') {
+        try {
+          onRoutePresenceRefresh();
+        } catch (e) {}
+      }
     }
   }
 
@@ -4795,6 +4801,9 @@
                     pushSubCount = res.data.subscription_count;
                   }
                   renderPushUI();
+                  if (pushSubscribed && document.visibilityState === 'visible') {
+                    reportPresence(true);
+                  }
                 });
               }
               return postJSON('/__agy_push/status', { endpoint: payload.endpoint }).then(function (res) {
@@ -4803,6 +4812,9 @@
                   pushSubCount = res.data.subscription_count;
                 }
                 renderPushUI();
+                if (pushSubscribed && document.visibilityState === 'visible') {
+                  reportPresence(true);
+                }
               });
             });
           });
@@ -4887,6 +4899,9 @@
           pushBusy = false;
           pushBusyAction = '';
           renderPushUI('已开启 · 可点右侧测试');
+          if (document.visibilityState === 'visible') {
+            reportPresence(true);
+          }
         })
         .catch(function (err) {
           pushBusy = false;
@@ -4990,6 +5005,12 @@
       }
     };
 
+    onRoutePresenceRefresh = function () {
+      if (document.visibilityState === 'visible') {
+        reportPresence(true);
+      }
+    };
+
     function startPushModule() {
       if (!bindPushUI()) {
         setTimeout(bindPushUI, 150);
@@ -5046,15 +5067,19 @@
     var policyDenied = false;
 
     function detachInteractionListeners() {
-      window.removeEventListener('pointerdown', acquireWakeLock);
-      window.removeEventListener('keydown', acquireWakeLock);
+      window.removeEventListener('click', onUserGestureWakeLock);
+      window.removeEventListener('keydown', onUserGestureWakeLock);
     }
 
-    function acquireWakeLock() {
+    function onUserGestureWakeLock() {
+      acquireWakeLock(true);
+    }
+
+    function acquireWakeLock(fromGesture) {
       if (sentinel || requesting || policyDenied) return;
       if (pageHidden || document.visibilityState !== 'visible') return;
       if (window.isSecureContext === false) return;
-      if (lastFailAt && Date.now() - lastFailAt < 2000) return;
+      if (!fromGesture && lastFailAt && Date.now() - lastFailAt < 2000) return;
       requesting = true;
       try {
         Promise.resolve(navigator.wakeLock.request('screen'))
@@ -5078,7 +5103,10 @@
           .catch(function (err) {
             requesting = false;
             lastFailAt = Date.now();
-            if (err && err.name === 'NotAllowedError') {
+            // Only treat NotAllowedError as permanent policy denial when it occurred inside an
+            // explicit user gesture; initial load rejections without a gesture keep the gesture
+            // listeners attached so the first tap/keypress can still acquire the wake lock.
+            if (fromGesture && err && err.name === 'NotAllowedError') {
               policyDenied = true;
               detachInteractionListeners();
             }
@@ -5103,7 +5131,7 @@
       if (document.visibilityState === 'visible') {
         pageHidden = false;
         lastFailAt = 0;
-        acquireWakeLock();
+        acquireWakeLock(false);
       } else {
         pageHidden = true;
         releaseWakeLock();
@@ -5112,16 +5140,17 @@
     window.addEventListener('pageshow', function () {
       pageHidden = false;
       lastFailAt = 0;
-      acquireWakeLock();
+      acquireWakeLock(false);
     });
     window.addEventListener('pagehide', function () {
       pageHidden = true;
       releaseWakeLock();
     });
-    // Fallback retry on user interaction in case initial load request was deferred by browser policy.
-    window.addEventListener('pointerdown', acquireWakeLock, { passive: true });
-    window.addEventListener('keydown', acquireWakeLock, { passive: true });
+    // Fallback retry on user activation in case initial load request was deferred by browser policy.
+    // Use click + keydown (not touch pointerdown, which is not a transient user activation per WHATWG HTML).
+    window.addEventListener('click', onUserGestureWakeLock, { passive: true });
+    window.addEventListener('keydown', onUserGestureWakeLock, { passive: true });
 
-    acquireWakeLock();
+    acquireWakeLock(false);
   })();
 })();

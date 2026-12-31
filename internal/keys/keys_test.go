@@ -332,6 +332,18 @@ func TestMergeKnownHostsReplacesHashedEntry(t *testing.T) {
 	}
 }
 
+func TestMergeKnownHostsReplacesBracketedPort22Variant(t *testing.T) {
+	existing := "[tunnel.example.com]:22 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOLDKEY\nother.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOTHER\n"
+	expected := "tunnel.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINEWKEY"
+	merged := mergeKnownHostsEntry(existing, "tunnel.example.com", expected)
+	if strings.Contains(merged, "[tunnel.example.com]:22") || strings.Contains(merged, "AAAAC3NzaC1lZDI1NTE5AAAAIOLDKEY") {
+		t.Fatalf("expected [host]:22 old entry to be replaced, got:\n%s", merged)
+	}
+	if !strings.Contains(merged, expected) || !strings.Contains(merged, "other.example.com") {
+		t.Fatalf("merged known_hosts missing expected/unrelated entries:\n%s", merged)
+	}
+}
+
 func TestEnsureKnownHostsFailsClosedOnOversizedFile(t *testing.T) {
 	tmp := t.TempDir()
 	kh := filepath.Join(tmp, "known_hosts")

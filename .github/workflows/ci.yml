@@ -42,9 +42,11 @@ jobs:
         if: runner.os != 'Windows'
         run: CGO_ENABLED=0 go test -count=1 ./...
 
-      - name: Go test (Windows)
+      - name: Go test (Windows pure-Go CGO_ENABLED=0)
         if: runner.os == 'Windows'
-        run: go test -v ./...
+        env:
+          CGO_ENABLED: "0"
+        run: go test -v -count=1 ./...
 
   cross-compile:
     runs-on: ubuntu-latest
@@ -86,7 +88,7 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Verify embedded privacy_guard.js syntax
+      - name: Verify embedded privacy_guard.js and sw.js syntax
         run: |
           node -e '
             const fs = require("fs");
@@ -94,5 +96,7 @@ jobs:
               .replace(/__AGY_ALLOWED_HOSTS__/g, "[\"www.gstatic.com\"]")
               .replace(/__AGY_BLOCKED_HOSTS__/g, "[\"csp.withgoogle.com\"]");
             new Function(src);
-            console.log("privacy_guard.js syntax OK (" + src.length + " chars)");
+            const sw = fs.readFileSync("internal/assets/sw.js", "utf8");
+            new Function(sw);
+            console.log("privacy_guard.js (" + src.length + " chars) & sw.js (" + sw.length + " chars) syntax OK");
           '

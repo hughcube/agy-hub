@@ -105,9 +105,11 @@ type Manager struct {
 	client    *http.Client
 	nowFn     func() time.Time
 	sendSem   chan struct{}
+	wg        sync.WaitGroup
 
-	mu           sync.Mutex
-	baseCtx      context.Context
+	mu             sync.Mutex
+	stopped        bool
+	baseCtx        context.Context
 	privKey      *ecdsa.PrivateKey
 	pubRaw       []byte
 	pubB64       string
@@ -282,8 +284,37 @@ func (m *Manager) RecordPresence(cid string, visible bool) {
 		}
 		return
 	}
-	if cid != "" {
+	if cid != "" && isSafeCID(cid) {
+		if _, exists := m.presenceCID[cid]; !exists && len(m.presenceCID) >= 256 {
+			var oldestKey string
+			var oldestTS time.Time
+			for k, t := range m.presenceCID {
+				if oldestKey == "" || t.Before(oldestTS) {
+					oldestKey = k
+					oldestTS = t
+				}
+			}
+			if oldestKey != "" {
+				delete(m.presenceCID, oldestKey)
+			}
+		}
 		m.presenceCID[cid] = now
+	}
+}
+
+// Stop prevents new asynchronous broadcasts and waits for in-flight broadcasts to drain up to ctx deadline.
+func (m *Manager) Stop(ctx context.Context) {
+	m.mu.Lock()
+	m.stopped = true
+	m.mu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		m.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
 	}
 }
 
@@ -409,7 +440,7 @@ func (m *Manager) ObserveSummaries(summaries map[string]any) {
 	now := m.nowFn()
 
 	m.mu.Lock()
-	if !m.cfg.Enabled || m.privKey == nil {
+	if m.stopped || !m.cfg.Enabled || m.privKey == nil {
 		m.mu.Unlock()
 		return
 	}
@@ -446,10 +477,34 @@ func (m *Manager) ObserveSummaries(summaries map[string]any) {
 		prev, exists := m.convs[cid]
 		if !exists {
 			if len(m.convs) >= maxTrackedConvs {
+				evicted := false
 				for k, v := range m.convs {
-					if !v.running {
+					if !v.running && !v.waiting {
 						delete(m.convs, k)
+						evicted = true
 						break
+					}
+				}
+				if !evicted {
+					for k, v := range m.convs {
+						if !v.running {
+							delete(m.convs, k)
+							evicted = true
+							break
+						}
+					}
+				}
+				if !evicted {
+					var oldestKey string
+					var oldestTS time.Time
+					for k, v := range m.convs {
+						if oldestKey == "" || v.runningSince.Before(oldestTS) {
+							oldestKey = k
+							oldestTS = v.runningSince
+						}
+					}
+					if oldestKey != "" {
+						delete(m.convs, oldestKey)
 					}
 				}
 			}
@@ -553,14 +608,29 @@ func (m *Manager) ObserveSummaries(summaries map[string]any) {
 			continue
 		}
 
-		if len(m.notifyCooldown) >= maxTrackedConvs {
-			for k, st := range m.notifyCooldown {
-				if now.Sub(st.at) >= cooldown {
-					delete(m.notifyCooldown, k)
+		if cooldown > 0 {
+			if len(m.notifyCooldown) >= maxTrackedConvs {
+				for k, st := range m.notifyCooldown {
+					if now.Sub(st.at) >= cooldown {
+						delete(m.notifyCooldown, k)
+					}
+				}
+				if len(m.notifyCooldown) >= maxTrackedConvs {
+					var oldestKey string
+					var oldestTS time.Time
+					for k, st := range m.notifyCooldown {
+						if oldestKey == "" || st.at.Before(oldestTS) {
+							oldestKey = k
+							oldestTS = st.at
+						}
+					}
+					if oldestKey != "" {
+						delete(m.notifyCooldown, oldestKey)
+					}
 				}
 			}
+			m.notifyCooldown[notifyCID] = notifyStamp{at: now, kind: kind}
 		}
-		m.notifyCooldown[notifyCID] = notifyStamp{at: now, kind: kind}
 
 		safeTargetCID := ""
 		targetURL := "/"
@@ -579,11 +649,18 @@ func (m *Manager) ObserveSummaries(summaries map[string]any) {
 			CID:   safeTargetCID,
 		})
 	}
+	if m.stopped || baseCtx.Err() != nil {
+		toDispatch = nil
+	}
+	if len(toDispatch) > 0 {
+		m.wg.Add(len(toDispatch))
+	}
 	m.mu.Unlock()
 
 	for _, note := range toDispatch {
 		n := note
 		go func() {
+			defer m.wg.Done()
 			ctx, cancel := context.WithTimeout(baseCtx, 20*time.Second)
 			defer cancel()
 			m.Broadcast(ctx, n)
@@ -920,6 +997,14 @@ func (m *Manager) saveSubscriptionsMapLocked(subs map[string]Subscription) error
 		return err
 	}
 	raw = append(raw, '\n')
+	if runtime.GOOS == "windows" {
+		if err := fsguard.AtomicWriteFileWithPrep(m.subsFile, raw, 0o600, func(tmpPath string) error {
+			return keys.LockKeyACL(tmpPath, true)
+		}); err != nil {
+			return err
+		}
+		return keys.LockKeyACL(m.subsFile, true)
+	}
 	return fsguard.AtomicWriteFile(m.subsFile, raw, 0o600)
 }
 

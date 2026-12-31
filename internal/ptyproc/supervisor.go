@@ -740,14 +740,16 @@ func (s *Supervisor) runLoop(ctx context.Context) {
 
 			s.mu.Lock()
 			skipped := s.probeSkipped
-			s.probeCancel = nil
-			s.probeSkipped = false
-			s.mu.Unlock()
-
 			if ctx.Err() != nil {
+				s.probeCancel = nil
+				s.probeSkipped = false
+				s.mu.Unlock()
 				break
 			}
 			if !ok && skipped {
+				s.probeCancel = nil
+				s.probeSkipped = false
+				s.mu.Unlock()
 				s.prober.MarkSkipped()
 				slog.Info("network stability probe bypassed by operator; starting agy hub immediately")
 				if s.onStateChange != nil {
@@ -755,7 +757,6 @@ func (s *Supervisor) runLoop(ctx context.Context) {
 				}
 			} else if !ok {
 				backoffCtx, backoffCancel := context.WithCancel(ctx)
-				s.mu.Lock()
 				changed = s.state != "probe_timeout"
 				s.state = "probe_timeout"
 				s.probeCancel = backoffCancel
@@ -786,10 +787,15 @@ func (s *Supervisor) runLoop(ctx context.Context) {
 					skipProbeOnce = true
 				}
 				continue
+			} else {
+				s.probeCancel = nil
+				s.probeSkipped = false
+				s.mu.Unlock()
 			}
 		}
 
-		probeTrulyReady := !shouldProbe || s.prober.Snapshot().State == "ready"
+		probeState := s.prober.Snapshot().State
+		probeTrulyReady := (!shouldProbe && probeState != "skipped") || probeState == "ready"
 		if probeTrulyReady && !s.networkReadyNotified {
 			s.networkReadyNotified = true
 			if s.onNetworkReady != nil {

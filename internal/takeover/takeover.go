@@ -112,6 +112,7 @@ type Coordinator struct {
 
 	l1Mu            sync.Mutex
 	l1Gen           uint64
+	l1ScanSeq       uint64
 	l1TS            time.Time
 	l1CIDs          []string
 	l1CurCache      map[string]l1CurEntry
@@ -135,6 +136,7 @@ type Coordinator struct {
 type l1CurEntry struct {
 	ts     time.Time
 	locked bool
+	seq    uint64
 }
 
 type l1BlockFlight struct {
@@ -414,6 +416,50 @@ func (c *Coordinator) pruneL1CurCacheLocked(now time.Time, maxSize int) {
 	}
 }
 
+// mergeL1CacheLocked merges a scanned slice into l1CIDs/l1CurCache per CID so disjoint concurrent
+// scans never drop each other's results while older scans for the same CID never overwrite newer ones.
+// Caller must hold c.l1Mu.
+func (c *Coordinator) mergeL1CacheLocked(gen, seq uint64, scannedSet map[string]bool, locked []string, now time.Time) bool {
+	if c.l1Gen != gen {
+		return false
+	}
+	lockedSet := make(map[string]bool, len(locked))
+	for _, id := range locked {
+		lockedSet[id] = true
+	}
+	applied := make(map[string]bool, len(scannedSet))
+	for cid := range scannedSet {
+		if prev, ok := c.l1CurCache[cid]; ok && prev.seq > seq {
+			continue
+		}
+		applied[cid] = true
+		c.l1CurCache[cid] = l1CurEntry{ts: now, locked: lockedSet[cid], seq: seq}
+	}
+	if len(applied) == 0 && len(scannedSet) > 0 {
+		return false
+	}
+	if now.After(c.l1TS) {
+		c.l1TS = now
+	}
+	merged := make([]string, 0, len(c.l1CIDs)+len(locked))
+	seenMerged := make(map[string]bool, len(c.l1CIDs)+len(locked))
+	for _, prev := range c.l1CIDs {
+		if !applied[prev] && !seenMerged[prev] {
+			seenMerged[prev] = true
+			merged = append(merged, prev)
+		}
+	}
+	for _, id := range locked {
+		if applied[id] && !seenMerged[id] {
+			seenMerged[id] = true
+			merged = append(merged, id)
+		}
+	}
+	c.l1CIDs = merged
+	c.pruneL1CurCacheLocked(now, 256)
+	return true
+}
+
 func (c *Coordinator) triggerL1BackgroundRefresh(cands []string) {
 	if len(cands) == 0 {
 		return
@@ -451,9 +497,11 @@ func (c *Coordinator) triggerL1BackgroundRefresh(cands []string) {
 	}
 	c.l1Refreshing = true
 	genBefore := c.l1Gen
+	c.l1ScanSeq++
+	seqBefore := c.l1ScanSeq
 	c.l1Mu.Unlock()
 
-	go func(batch []string, gen uint64) {
+	go func(batch []string, gen, seq uint64) {
 		defer func() {
 			if r := recover(); r != nil {
 				slog.Warn("takeover L1 background refresh panicked", "panic", r)
@@ -475,36 +523,11 @@ func (c *Coordinator) triggerL1BackgroundRefresh(cands []string) {
 			for _, id := range scanned {
 				scannedSet[id] = true
 			}
-			lockedSet := make(map[string]bool, len(locked))
-			for _, id := range locked {
-				lockedSet[id] = true
-			}
 
 			c.l1Mu.Lock()
 			genMatches := c.l1Gen == gen
 			if genMatches {
-				c.l1TS = now
-				// Always merge scanned slice results into l1CIDs so follow-up slices never wipe
-				// locked CIDs discovered in earlier slices or concurrent partial refreshes.
-				merged := make([]string, 0, len(c.l1CIDs)+len(locked))
-				seenMerged := make(map[string]bool, len(c.l1CIDs)+len(locked))
-				for _, prev := range c.l1CIDs {
-					if !scannedSet[prev] && !seenMerged[prev] {
-						seenMerged[prev] = true
-						merged = append(merged, prev)
-					}
-				}
-				for _, id := range locked {
-					if !seenMerged[id] {
-						seenMerged[id] = true
-						merged = append(merged, id)
-					}
-				}
-				c.l1CIDs = merged
-				for _, cid := range scanned {
-					c.l1CurCache[cid] = l1CurEntry{ts: now, locked: lockedSet[cid]}
-				}
-				c.pruneL1CurCacheLocked(now, 256)
+				c.mergeL1CacheLocked(gen, seq, scannedSet, locked, now)
 			}
 			// If InvalidateL1Cache bumped l1Gen mid-scan, discard stale remainder slices so we do
 			// not mark l1TS fresh with only a partial tail; still drain any freshly queued l1Pending.
@@ -529,6 +552,8 @@ func (c *Coordinator) triggerL1BackgroundRefresh(cands []string) {
 				batch = nextBatch
 				c.l1Pending = nil
 				gen = c.l1Gen
+				c.l1ScanSeq++
+				seq = c.l1ScanSeq
 				c.l1Mu.Unlock()
 				continue
 			}
@@ -536,7 +561,7 @@ func (c *Coordinator) triggerL1BackgroundRefresh(cands []string) {
 			c.l1Mu.Unlock()
 			return
 		}
-	}(clean, genBefore)
+	}(clean, genBefore, seqBefore)
 }
 
 // L1LockSnapshot returns (lockedCIDs, currentLocked) with non-blocking Stale-While-Revalidate semantics.
@@ -579,6 +604,8 @@ func (c *Coordinator) L1LockSnapshot(candidateCIDs []string, currentCID string, 
 			if flight == nil {
 				flight = &l1BlockFlight{done: make(chan struct{})}
 				c.l1BlockInFlight = flight
+				c.l1ScanSeq++
+				scanSeq := c.l1ScanSeq
 				c.l1Mu.Unlock()
 
 				func() {
@@ -592,10 +619,6 @@ func (c *Coordinator) L1LockSnapshot(candidateCIDs []string, currentCID string, 
 					}()
 					scanned := c.scanLockedCIDs(candidateCIDs)
 					nowScan := time.Now()
-					lockedSet := make(map[string]bool, len(scanned))
-					for _, id := range scanned {
-						lockedSet[id] = true
-					}
 					scannedSet := make(map[string]bool, min(len(candidateCIDs), MaxL1LockScan))
 					for _, id := range candidateCIDs[:min(len(candidateCIDs), MaxL1LockScan)] {
 						if IsValidCID(id) {
@@ -603,21 +626,17 @@ func (c *Coordinator) L1LockSnapshot(candidateCIDs []string, currentCID string, 
 						}
 					}
 					flight.scannedSet = scannedSet
-					lockedList = scanned
 					c.l1Mu.Lock()
-					if c.l1Gen == genBefore && c.l1TS.Equal(tsBefore) {
-						c.l1TS = nowScan
-						c.l1CIDs = make([]string, len(scanned))
-						copy(c.l1CIDs, scanned)
-						for id := range scannedSet {
-							c.l1CurCache[id] = l1CurEntry{ts: nowScan, locked: lockedSet[id]}
-						}
-						c.pruneL1CurCacheLocked(nowScan, 256)
+					if c.mergeL1CacheLocked(genBefore, scanSeq, scannedSet, scanned, nowScan) {
+						lockedList = make([]string, len(c.l1CIDs))
+						copy(lockedList, c.l1CIDs)
 						if curValid && scannedSet[curS] {
 							curEntry = c.l1CurCache[curS]
 							hasCurEntry = true
 						}
 						tsBefore = nowScan
+					} else {
+						lockedList = scanned
 					}
 					c.l1Mu.Unlock()
 				}()
@@ -637,7 +656,9 @@ func (c *Coordinator) L1LockSnapshot(candidateCIDs []string, currentCID string, 
 			c.l1Mu.Unlock()
 
 			if invalidated {
-				// Cache was invalidated while waiting; retry once to get a fresh scan instead of returning empty.
+				// Cache was invalidated while waiting; clear stale curEntry and retry once.
+				curEntry = l1CurEntry{}
+				hasCurEntry = false
 				continue
 			}
 
@@ -649,7 +670,27 @@ func (c *Coordinator) L1LockSnapshot(candidateCIDs []string, currentCID string, 
 				}
 			}
 			if len(missing) > 0 {
+				c.l1Mu.Lock()
+				c.l1ScanSeq++
+				missingSeq := c.l1ScanSeq
+				c.l1Mu.Unlock()
 				extraLocked := c.scanLockedCIDs(missing)
+				nowMissing := time.Now()
+				missingSet := make(map[string]bool, len(missing))
+				for _, id := range missing {
+					missingSet[id] = true
+				}
+				c.l1Mu.Lock()
+				if c.mergeL1CacheLocked(genBefore, missingSeq, missingSet, extraLocked, nowMissing) {
+					lockedList = make([]string, len(c.l1CIDs))
+					copy(lockedList, c.l1CIDs)
+					if curValid && missingSet[curS] {
+						curEntry = c.l1CurCache[curS]
+						hasCurEntry = true
+					}
+					tsBefore = nowMissing
+				}
+				c.l1Mu.Unlock()
 				if len(extraLocked) > 0 {
 					seen := make(map[string]bool, len(lockedList)+len(extraLocked))
 					for _, id := range lockedList {
@@ -695,15 +736,21 @@ func (c *Coordinator) L1LockSnapshot(candidateCIDs []string, currentCID string, 
 	}
 
 	if nonBlocking {
+		c.l1Mu.Lock()
+		c.l1ScanSeq++
+		curSeq := c.l1ScanSeq
+		c.l1Mu.Unlock()
 		if !c.isPresenceLocked(c.lockPathForCID(curS)) {
-			// O(1) proof that current CID is unlocked. Guarded by l1Gen against concurrent InvalidateL1Cache.
+			// O(1) proof that current CID is unlocked. Guarded by l1Gen and per-CID seq.
 			c.l1Mu.Lock()
 			if c.l1Gen == genBefore {
-				nowCur := time.Now()
-				c.l1CurCache[curS] = l1CurEntry{ts: nowCur, locked: false}
-				c.pruneL1CurCacheLocked(nowCur, 256)
-				if c.l1TS.Equal(tsBefore) && !tsBefore.IsZero() {
-					c.l1CIDs = reconcileCurInList(c.l1CIDs, curS, false)
+				if prev, ok := c.l1CurCache[curS]; !ok || prev.seq <= curSeq {
+					nowCur := time.Now()
+					c.l1CurCache[curS] = l1CurEntry{ts: nowCur, locked: false, seq: curSeq}
+					c.pruneL1CurCacheLocked(nowCur, 256)
+					if c.l1TS.Equal(tsBefore) && !tsBefore.IsZero() {
+						c.l1CIDs = reconcileCurInList(c.l1CIDs, curS, false)
+					}
 				}
 			}
 			c.l1Mu.Unlock()
@@ -725,15 +772,21 @@ func (c *Coordinator) L1LockSnapshot(candidateCIDs []string, currentCID string, 
 		return lockedList, inList
 	}
 
+	c.l1Mu.Lock()
+	c.l1ScanSeq++
+	curSeq := c.l1ScanSeq
+	c.l1Mu.Unlock()
 	curLocked := c.isExternallyLocked(curS, nil)
 	lockedList = reconcileCurInList(lockedList, curS, curLocked)
 	c.l1Mu.Lock()
 	if c.l1Gen == genBefore {
-		nowCur := time.Now()
-		c.l1CurCache[curS] = l1CurEntry{ts: nowCur, locked: curLocked}
-		c.pruneL1CurCacheLocked(nowCur, 256)
-		if c.l1TS.Equal(tsBefore) && !tsBefore.IsZero() {
-			c.l1CIDs = reconcileCurInList(c.l1CIDs, curS, curLocked)
+		if prev, ok := c.l1CurCache[curS]; !ok || prev.seq <= curSeq {
+			nowCur := time.Now()
+			c.l1CurCache[curS] = l1CurEntry{ts: nowCur, locked: curLocked, seq: curSeq}
+			c.pruneL1CurCacheLocked(nowCur, 256)
+			if c.l1TS.Equal(tsBefore) && !tsBefore.IsZero() {
+				c.l1CIDs = reconcileCurInList(c.l1CIDs, curS, curLocked)
+			}
 		}
 	}
 	c.l1Mu.Unlock()

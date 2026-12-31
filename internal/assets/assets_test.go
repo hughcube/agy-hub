@@ -705,4 +705,10 @@ func TestPanelActionButtonsHaveNoDefaultSelectedState(t *testing.T) {
 			t.Fatalf("expected compiled privacy_guard.js to contain %q", needle)
 		}
 	}
+	rawTemplate := string(embeddedPrivacyGuardJS)
+	for _, srcNeedle := range []string{"onRoutePresenceRefresh", "onUserGestureWakeLock", "fromGesture && err && err.name === 'NotAllowedError'"} {
+		if !strings.Contains(rawTemplate, srcNeedle) {
+			t.Fatalf("expected embeddedPrivacyGuardJS to contain %q", srcNeedle)
+		}
+	}
 }

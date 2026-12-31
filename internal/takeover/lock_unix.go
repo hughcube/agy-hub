@@ -124,9 +124,13 @@ func findLinuxLockOwners(realPath, procLocksPath string, candidatePIDs []int) (b
 				continue
 			}
 			if strings.EqualFold(parts[5], targetKey) {
-				if pid, err := strconv.Atoi(parts[4]); err == nil && pid > 0 {
-					seen[pid] = true
+				pid, err := strconv.Atoi(parts[4])
+				if err != nil || pid <= 0 {
+					// Linux OFD locks (F_OFD_SETLK) report pid == -1 in /proc/locks; fail closed
+					// so an unattributable concurrent holder is never silently ignored.
+					return false, nil
 				}
+				seen[pid] = true
 			}
 		}
 	}
@@ -203,8 +207,9 @@ func terminatePIDVerified(pid int, expectedCTime string, preKillHook func() (boo
 			return false, reason, extra
 		}
 	}
-	if !procutil.PIDMatchesCreateTime(pid, expectedCTime) {
-		return false, "process_identity_mismatch", map[string]any{"detail": "PID changed before SIGTERM"}
+	identPreTerm := procutil.GetProcessIdentity(pid)
+	if identPreTerm == nil || identPreTerm.CreateTime != expectedCTime || (identPreTerm.ExeName != "agy" && identPreTerm.ExeName != "agy.exe") {
+		return false, "process_identity_mismatch", map[string]any{"detail": "PID identity changed before SIGTERM"}
 	}
 	if err := unix.Kill(pid, unix.SIGTERM); err != nil {
 		if errors.Is(err, unix.ESRCH) {
