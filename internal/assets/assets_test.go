@@ -692,8 +692,14 @@ func TestPanelActionButtonsHaveNoDefaultSelectedState(t *testing.T) {
 	}
 	for _, needle := range []string{
 		`class="p-reload"`,
-		"#__agy_panel .acts button:active,#__agy_panel .acts button.is-active",
-		"is-active",
+		"#__agy_panel .acts button.is-loading,#__agy_panel .cli-sync-acts button.is-loading",
+		"刷新中…",
+		"返回中…",
+		"检测中…",
+		"强刷中…",
+		"重载中…",
+		"发送中…",
+		"has-updates",
 	} {
 		if !strings.Contains(src, needle) {
 			t.Fatalf("expected compiled privacy_guard.js to contain %q", needle)
