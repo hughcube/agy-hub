@@ -727,26 +727,28 @@
           if (!ctx || ctx.state === 'closed') continue;
           aliveCtxs.push(item);
           var userSuspended = appSuspendedAudioCtxs && appSuspendedAudioCtxs.has(ctx);
-          if (ctx.state === 'running' && !userSuspended && typeof ctx.suspend === 'function') {
+          if ((ctx.state === 'running' || ctx.state === 'interrupted') && !userSuspended && typeof ctx.suspend === 'function') {
             if (bgSuspendedAudioCtxs) bgSuspendedAudioCtxs.add(ctx);
-            guardSuspendingCtx = true;
-            try {
-              var p = ctx.suspend();
-              if (p && typeof p.then === 'function') {
-                if (pendingGuardSuspend) pendingGuardSuspend.set(ctx, p);
-                (function (c, pr) {
-                  pr.then(
-                    function () {
-                      if (pendingGuardSuspend && pendingGuardSuspend.get(c) === pr) pendingGuardSuspend.delete(c);
-                    },
-                    function () {
-                      if (pendingGuardSuspend && pendingGuardSuspend.get(c) === pr) pendingGuardSuspend.delete(c);
-                    }
-                  );
-                })(ctx, p);
+            if (ctx.state === 'running') {
+              guardSuspendingCtx = true;
+              try {
+                var p = ctx.suspend();
+                if (p && typeof p.then === 'function') {
+                  if (pendingGuardSuspend) pendingGuardSuspend.set(ctx, p);
+                  (function (c, pr) {
+                    pr.then(
+                      function () {
+                        if (pendingGuardSuspend && pendingGuardSuspend.get(c) === pr) pendingGuardSuspend.delete(c);
+                      },
+                      function () {
+                        if (pendingGuardSuspend && pendingGuardSuspend.get(c) === pr) pendingGuardSuspend.delete(c);
+                      }
+                    );
+                  })(ctx, p);
+                }
+              } catch (e) {} finally {
+                guardSuspendingCtx = false;
               }
-            } catch (e) {} finally {
-              guardSuspendingCtx = false;
             }
           }
         }
@@ -760,7 +762,7 @@
       try {
         if (isDocHidden() || !ctx || ctx.state === 'closed') return;
         if (appSuspendedAudioCtxs && appSuspendedAudioCtxs.has(ctx)) return;
-        if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+        if ((ctx.state === 'suspended' || ctx.state === 'interrupted') && typeof ctx.resume === 'function') {
           var p = ctx.resume();
           if (p && typeof p.catch === 'function') p.catch(function () {});
         }
@@ -3068,9 +3070,11 @@
                   if (forPanel || (panelEl && panelEl.style.display === 'flex')) updatePanelMeta(dismissedMsg);
                   return dismissedMsg;
                 }
-                if (!allowBypass && sessionStalePendingReload && bannerKind === 'draft_rotated' && bannerEl && bannerEl.style.display === 'flex') {
+                if (!allowBypass && sessionStalePendingReload && bannerKind === 'draft_rotated' && bannerEl && bannerEl.style.display === 'flex' && hasDraft()) {
                   stopRecoveryPoll(false, false);
-                  return 'Status: Session rotated — tap Reload';
+                  var staleDraftMsg = 'Status: Session rotated (draft detected — copy draft and reload)';
+                  if (forPanel || (panelEl && panelEl.style.display === 'flex')) updatePanelMeta(staleDraftMsg);
+                  return staleDraftMsg;
                 }
                 var willReload = guardedReload(
                   tokenMissingOnBoot

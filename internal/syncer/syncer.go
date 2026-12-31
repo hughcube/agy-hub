@@ -27,6 +27,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/hughcube/agy-hub/internal/config"
+	"github.com/hughcube/agy-hub/internal/fsguard"
 )
 
 const (
@@ -292,7 +293,10 @@ func sqliteURIWithTimeout(path string, immutable bool, busyTimeoutMs int) string
 // ReadConvDBStepCountEx reads steps row count read-only from conversations/<cid>.db.
 // Only falls back to immutable=1 when error is NOT locked/busy.
 func ReadConvDBStepCountEx(dbPath string) (steps *int, usedImmutable bool) {
-	if st, err := os.Stat(dbPath); err != nil || st.IsDir() {
+	if fsguard.IsUnsafeLink(dbPath, false) {
+		return nil, false
+	}
+	if st, err := os.Lstat(dbPath); err != nil || !st.Mode().IsRegular() {
 		return nil, false
 	}
 	query := func(immutable bool) (*int, error) {
@@ -992,6 +996,7 @@ func (s *Supervisor) computeStaleWithConvDBs(summaries map[string]any, dbSteps m
 						ext := base.externalDelta
 						curDisk := base.steps
 						baseDisk := base.steps
+						canAnchor := true
 						if cs != base.sig {
 							if csSteps := s.getCachedConvSteps(cidS, cs); csSteps != nil {
 								curDisk = *csSteps
@@ -1008,9 +1013,15 @@ func (s *Supervisor) computeStaleWithConvDBs(summaries map[string]any, dbSteps m
 									}
 									baseDisk = aligned
 								}
+							} else {
+								// Transient SQLite busy/locked read failure: do not anchor the unread signature cs
+								// as zero external delta, so the next cycle re-reads it cleanly.
+								canAnchor = false
 							}
 						}
-						s.setSessionBaselineAnchored(cidS, cs, baseDisk, hubStep, ext)
+						if canAnchor {
+							s.setSessionBaselineAnchored(cidS, cs, baseDisk, hubStep, ext)
+						}
 						if curDisk > effHubStep {
 							effHubStep = curDisk
 						}
@@ -1161,7 +1172,12 @@ func (s *Supervisor) queryCandidates(parentCtx context.Context) ([]candidateRow,
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
-	if st, err := os.Stat(s.dbPath); err != nil || st.IsDir() {
+	if fsguard.IsUnsafeLink(s.dbPath, false) {
+		s.lastQueryImmutable = false
+		s.lastDBSteps = map[string]dbStepInfo{}
+		return nil, false, nil
+	}
+	if st, err := os.Lstat(s.dbPath); err != nil || !st.Mode().IsRegular() {
 		s.lastQueryImmutable = false
 		s.lastDBSteps = map[string]dbStepInfo{}
 		return nil, false, nil

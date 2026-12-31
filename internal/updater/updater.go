@@ -1089,9 +1089,7 @@ func downloadAssetBytes(ctx context.Context, asset ghAsset, curVer, apiBase, tes
 		if err2 == nil {
 			return b2, nil
 		}
-		if errors.Is(err2, context.Canceled) || errors.Is(err2, context.DeadlineExceeded) {
-			return nil, err2
-		}
+		return nil, err2
 	}
 	return nil, err
 }
@@ -1109,9 +1107,7 @@ func downloadAssetToFileAndHash(ctx context.Context, asset ghAsset, curVer, apiB
 				if err2 == nil {
 					return sha2, nil
 				}
-				if errors.Is(err2, context.Canceled) || errors.Is(err2, context.DeadlineExceeded) {
-					return "", err2
-				}
+				return "", err2
 			}
 		}
 	}

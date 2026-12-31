@@ -762,8 +762,15 @@ func StopDaemon(paths *config.ResolvedPaths, timeout time.Duration, onProgress P
 					waitLimit = 5 * time.Second
 				}
 				deadline := time.Now().Add(waitLimit)
+				startLockPath := filepath.Join(paths.RunDir, ".start.lock")
 				for time.Now().Before(deadline) {
-					if !IsLockHeld(paths.LockFile) {
+					handoffActive := IsLockHeld(startLockPath)
+					if !handoffActive {
+						if st, err := os.Lstat(paths.RestartFlag); err == nil && !isUnsafeLink(paths.RestartFlag) && st.Mode().IsRegular() {
+							handoffActive = true
+						}
+					}
+					if !IsLockHeld(paths.LockFile) && !handoffActive {
 						removeIfNotSymlink(paths.StopFlag)
 						emit("stop_done", map[string]any{"pid": 0, "force_killed": false})
 						return &StopResult{
