@@ -890,6 +890,7 @@
   var staleRowTmr = null;
   var syncInFlight = false;
   var syncRefreshBusy = false;
+  var syncBusySource = '';
   var takeoverBusy = false;
   var takeoverPhase = '';
   var syncPollTmr = null;
@@ -1159,6 +1160,8 @@
 
   var SVG_SYNC =
     '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>';
+  var SVG_LOADER =
+    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>';
   var SVG_LOCK =
     '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>';
   var SVG_RELOAD =
@@ -1203,31 +1206,36 @@
       '#__agy_panel .p-x svg{width:15px;height:15px;stroke:currentColor;fill:none;stroke-width:2.1;stroke-linecap:round;stroke-linejoin:round}',
       '#__agy_panel .p-x:hover{color:var(--foreground,#fff);background:rgba(255,255,255,.06)}',
       '#__agy_panel .acts{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:12px 0}',
-      '#__agy_panel .acts button{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:1px solid var(--border,rgba(255,255,255,.08));background:var(--secondary,rgba(255,255,255,.075));color:var(--foreground,#fff);border-radius:9px;padding:8px 10px;font-size:12.5px;font-weight:500;cursor:pointer;-webkit-tap-highlight-color:transparent;transition:background .15s,border-color .15s,color .15s,transform .1s,filter .15s}',
-      '#__agy_panel .acts button svg{width:13px;height:13px;flex:none;stroke:currentColor;fill:none;stroke-width:2.1;stroke-linecap:round;stroke-linejoin:round}',
-      '#__agy_panel .acts button.is-spin svg{animation:__agy_spin .7s linear infinite}',
-      '#__agy_panel .acts button:hover{background:rgba(255,255,255,.12)}',
-      '#__agy_panel .acts button:active,#__agy_panel .acts button.is-active{background:var(--primary,#2f71e3);border-color:transparent;color:var(--primary-foreground,#fff)}',
-      '#__agy_panel .acts button:active{transform:scale(.98)}',
+      '#__agy_panel .acts button,#__agy_panel .cli-sync-acts button{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:1px solid var(--border,rgba(255,255,255,.1));background:var(--secondary,rgba(255,255,255,.075));color:var(--foreground,#fff);border-radius:9px;padding:8px 10px;font-size:12.5px;font-weight:500;cursor:pointer;-webkit-tap-highlight-color:transparent;transition:background .15s,border-color .15s,color .15s,transform .12s ease,opacity .15s}',
+      '#__agy_panel .cli-sync-acts button{gap:5px;font-size:12px}',
+      '#__agy_panel .acts button svg,#__agy_panel .cli-sync-acts button svg{width:13px;height:13px;flex:none;stroke:currentColor;fill:none;stroke-width:2.1;stroke-linecap:round;stroke-linejoin:round}',
+      '#__agy_panel .acts button.is-spin svg,#__agy_panel .acts button.is-loading svg,#__agy_panel .cli-sync-acts button.is-spin svg,#__agy_panel .cli-sync-acts button.is-loading svg{animation:__agy_spin .7s linear infinite}',
+      '#__agy_panel .acts button:hover:not(:disabled),#__agy_panel .cli-sync-acts button:hover:not(:disabled){background:rgba(255,255,255,.13)}',
+      '#__agy_panel .acts button:active:not(:disabled),#__agy_panel .cli-sync-acts button:active:not(:disabled){transform:scale(.97);background:var(--primary,#2f71e3);border-color:transparent;color:var(--primary-foreground,#fff)}',
+      '#__agy_panel .acts button.is-loading,#__agy_panel .cli-sync-acts button.is-loading{background:var(--primary,#2f71e3);border-color:transparent;color:var(--primary-foreground,#fff);opacity:.92;cursor:wait;pointer-events:none}',
+      '#__agy_panel .acts button:disabled:not(.is-loading),#__agy_panel .cli-sync-acts button:disabled:not(.is-loading){opacity:.48;cursor:default}',
       '#__agy_panel .cli-sync-sec{margin:10px 0;padding-top:10px;border-top:1px solid var(--border,rgba(255,255,255,.08))}',
       '#__agy_panel .cli-sync-hd{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;font-size:12px;font-weight:600;color:var(--secondary-foreground,#bcbdc6)}',
       '#__agy_panel .cli-sync-hint{font-size:11px;font-weight:400;color:var(--muted-foreground,#87888f);text-align:right}',
       '#__agy_panel .cli-sync-acts{display:flex;flex-wrap:wrap;gap:8px}',
-      '#__agy_panel .cli-sync-acts button{display:inline-flex;align-items:center;justify-content:center;gap:5px;border:1px solid var(--border,rgba(255,255,255,.1));background:var(--secondary,rgba(255,255,255,.075));color:var(--foreground,#fff);border-radius:9px;padding:8px 10px;font-size:12px;font-weight:500;cursor:pointer;transition:background .15s}',
-      '#__agy_panel .cli-sync-acts button svg{width:13px;height:13px;flex:none;stroke:currentColor;fill:none;stroke-width:2.1;stroke-linecap:round;stroke-linejoin:round}',
-      '#__agy_panel .cli-sync-acts button.is-spin svg{animation:__agy_spin .7s linear infinite}',
-      '#__agy_panel .cli-sync-acts button.p-sync{flex:1 1 110px;background:rgba(96,165,250,.14);border-color:rgba(96,165,250,.34);color:#60a5fa}',
-      '#__agy_panel .cli-sync-acts button.p-sync:hover{background:rgba(96,165,250,.22);color:#93c5fd}',
+      '#__agy_panel .cli-sync-acts button.p-sync{flex:1 1 110px}',
+      '#__agy_panel .cli-sync-acts button.p-sync.has-updates{background:rgba(96,165,250,.14);border-color:rgba(96,165,250,.34);color:#60a5fa}',
+      '#__agy_panel .cli-sync-acts button.p-sync.has-updates:hover:not(:disabled){background:rgba(96,165,250,.22);color:#93c5fd}',
       '#__agy_panel .cli-sync-acts button.p-takeover{flex:none;background:rgba(217,164,65,.14);border-color:rgba(217,164,65,.36);color:#d9a441;display:none}',
-      '#__agy_panel .cli-sync-acts button.p-takeover:hover{background:rgba(217,164,65,.22);color:#eab95c}',
+      '#__agy_panel .cli-sync-acts button.p-takeover:hover:not(:disabled){background:rgba(217,164,65,.22);color:#eab95c}',
+      '#__agy_panel .cli-sync-acts button.p-takeover:active:not(:disabled),#__agy_panel .cli-sync-acts button.p-takeover.is-loading{background:#c27803;border-color:transparent;color:#fff}',
       '#__agy_panel .cli-sync-acts button.p-sync-force{flex:none;color:var(--secondary-foreground,#bcbdc6)}',
       '#__agy_panel .push-sec{margin:10px 0;padding-top:10px;border-top:1px solid var(--border,rgba(255,255,255,.08))}',
       '#__agy_panel .push-sec .p-push-toggle{flex:1 1 120px;background:rgba(52,211,153,.14);border-color:rgba(52,211,153,.34);color:#34d399}',
-      '#__agy_panel .push-sec .p-push-toggle:hover{background:rgba(52,211,153,.22);color:#6ee7b7}',
+      '#__agy_panel .push-sec .p-push-toggle:hover:not(:disabled){background:rgba(52,211,153,.22);color:#6ee7b7}',
+      '#__agy_panel .push-sec .p-push-toggle:active:not(:disabled),#__agy_panel .push-sec .p-push-toggle.is-loading{background:#059669;border-color:transparent;color:#fff}',
       '#__agy_panel .push-sec .p-push-toggle.is-on{background:rgba(248,113,113,.14);border-color:rgba(248,113,113,.34);color:#f87171}',
-      '#__agy_panel .push-sec .p-push-toggle.is-on:hover{background:rgba(248,113,113,.22);color:#fca5a5}',
+      '#__agy_panel .push-sec .p-push-toggle.is-on:hover:not(:disabled){background:rgba(248,113,113,.22);color:#fca5a5}',
+      '#__agy_panel .push-sec .p-push-toggle.is-on:active:not(:disabled),#__agy_panel .push-sec .p-push-toggle.is-on.is-loading{background:#dc2626;border-color:transparent;color:#fff}',
       '#__agy_panel .push-sec .p-push-test{flex:none;color:var(--secondary-foreground,#bcbdc6)}',
-      '#__agy_panel .push-sec button:disabled{opacity:.55;cursor:default}',
+      '#__agy_panel .p-toggle-fab{-webkit-tap-highlight-color:transparent;transition:background .15s,border-color .15s,color .15s,transform .12s ease}',
+      '#__agy_panel .p-toggle-fab:hover{background:rgba(255,255,255,.08);color:var(--foreground,#fff)}',
+      '#__agy_panel .p-toggle-fab:active{transform:scale(.96);background:var(--primary,#2f71e3);border-color:transparent;color:var(--primary-foreground,#fff)}',
       '#__agy_proj .agy-proj-sync{display:inline-flex;align-items:center;gap:4px;border:0;background:transparent;color:#60a5fa;font:500 11px/1 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-variant-numeric:tabular-nums;height:18px;padding:0 5px;margin:0 -3px 0 0;border-radius:5px;cursor:pointer;flex:none;white-space:nowrap;-webkit-tap-highlight-color:transparent;transition:color .15s,background .15s}',
       '#__agy_proj .agy-proj-sync svg{width:11px;height:11px;flex:none;stroke:currentColor;fill:none;stroke-width:2.1;stroke-linecap:round;stroke-linejoin:round}',
       '#__agy_proj .agy-proj-sync.is-spin svg{animation:__agy_spin .7s linear infinite}',
@@ -1342,41 +1350,71 @@
         triggerCliSync({ fromPanel: true, reloadAnyway: true });
       };
     }
-    function clearActButtonStates() {
+    var actSpecs = [
+      { sel: '.p-reload', icon: SVG_SYNC, label: '刷新页面' },
+      { sel: '.p-home', icon: SVG_HOME, label: '返回首页' },
+      { sel: '.p-check', icon: SVG_ACTIVITY, label: '连接检测' },
+      { sel: '.p-hard', icon: SVG_RELOAD, label: '强制刷新' },
+    ];
+    function resetActButtons() {
       if (!panelEl) return;
-      var actBtns = panelEl.querySelectorAll('.acts button');
-      for (var i = 0; i < actBtns.length; i++) {
-        actBtns[i].classList.remove('is-active', 'is-spin');
+      for (var i = 0; i < actSpecs.length; i++) {
+        var b = panelEl.querySelector(actSpecs[i].sel);
+        if (!b) continue;
+        b.disabled = false;
+        b.classList.remove('is-loading', 'is-spin');
+        setBtnIconLabel(b, actSpecs[i].icon, actSpecs[i].label, false);
       }
     }
-    function activateActButton(btn, spin) {
-      clearActButtonStates();
-      if (!btn) return;
-      btn.classList.add('is-active');
-      if (spin) btn.classList.add('is-spin');
+    function setActButtonLoading(btn, loadingText, lockAllActs) {
+      if (!panelEl || !btn) return;
+      if (lockAllActs) {
+        var actBtns = panelEl.querySelectorAll('.acts button');
+        for (var i = 0; i < actBtns.length; i++) {
+          actBtns[i].disabled = true;
+        }
+      } else {
+        btn.disabled = true;
+      }
+      btn.classList.add('is-loading');
+      setBtnIconLabel(btn, SVG_LOADER, loadingText, true);
     }
+    panelEl.__agyResetActs = resetActButtons;
+    resetActButtons();
     panelEl.querySelector('.p-reload').onclick = function () {
-      activateActButton(this, true);
-      location.reload();
+      if (this.disabled) return;
+      setActButtonLoading(this, '刷新中…', true);
+      setTimeout(function () {
+        location.reload();
+      }, 60);
     };
     panelEl.querySelector('.p-home').onclick = function () {
-      activateActButton(this, false);
-      location.href = '/';
+      if (this.disabled) return;
+      setActButtonLoading(this, '返回中…', true);
+      setTimeout(function () {
+        location.href = '/';
+      }, 60);
     };
     panelEl.querySelector('.p-hard').onclick = function () {
-      activateActButton(this, true);
+      if (this.disabled) return;
+      setActButtonLoading(this, '强刷中…', true);
       var u = new URL(location.href);
       u.searchParams.set('_r', String(Date.now()));
-      location.replace(u.toString());
+      setTimeout(function () {
+        location.replace(u.toString());
+      }, 60);
     };
     panelEl.querySelector('.p-check').onclick = function () {
       var btn = this;
-      activateActButton(btn, false);
+      if (btn.disabled) return;
+      setActButtonLoading(btn, '检测中…', false);
       var startedAt = Date.now();
       var done = function () {
-        var wait = Math.max(0, 220 - (Date.now() - startedAt));
+        var wait = Math.max(0, 350 - (Date.now() - startedAt));
         setTimeout(function () {
-          btn.classList.remove('is-active');
+          btn.disabled = false;
+          btn.classList.remove('is-loading', 'is-spin');
+          setBtnIconLabel(btn, SVG_ACTIVITY, '连接检测', false);
         }, wait);
       };
       var p = runHealthCheck(true);
@@ -1857,17 +1895,26 @@
     var curSteps = currentConversationStaleSteps(curCid);
     var curLocked = currentConversationLocked(curCid);
     updateProjSyncBtn();
+    var syncLoading = !!(syncRefreshBusy && syncBusySource !== 'force');
+    var forceLoading = !!(syncRefreshBusy && syncBusySource === 'force');
+    if (!syncRefreshBusy) syncBusySource = '';
     if (syncBtnEl) {
-      if (syncRefreshBusy) {
+      if (syncLoading) {
         syncBtnEl.disabled = true;
-        setBtnIconLabel(syncBtnEl, SVG_SYNC, '同步中…', true);
+        syncBtnEl.classList.add('is-loading');
+        syncBtnEl.classList.remove('has-updates');
+        setBtnIconLabel(syncBtnEl, SVG_LOADER, '同步中…', true);
       } else {
-        syncBtnEl.disabled = !!takeoverBusy;
+        syncBtnEl.disabled = !!(syncRefreshBusy || takeoverBusy);
+        syncBtnEl.classList.remove('is-loading');
         if (curSteps > 0) {
+          syncBtnEl.classList.add('has-updates');
           setBtnIconLabel(syncBtnEl, SVG_SYNC, '同步 (+' + curSteps + ')', false);
         } else if (syncTotalStale > 0) {
+          syncBtnEl.classList.add('has-updates');
           setBtnIconLabel(syncBtnEl, SVG_SYNC, '同步 (' + syncTotalStale + ')', false);
         } else {
+          syncBtnEl.classList.remove('has-updates');
           setBtnIconLabel(syncBtnEl, SVG_SYNC, '同步', false);
         }
       }
@@ -1876,14 +1923,22 @@
       syncTakeoverBtnEl.style.display = curLocked ? 'inline-flex' : 'none';
       syncTakeoverBtnEl.disabled = !!(takeoverBusy || syncRefreshBusy);
       if (takeoverBusy) {
-        setBtnIconLabel(syncTakeoverBtnEl, SVG_SYNC, takeoverPhase === 'execute' ? '接管中…' : '检查中…', true);
+        syncTakeoverBtnEl.classList.add('is-loading');
+        setBtnIconLabel(syncTakeoverBtnEl, SVG_LOADER, takeoverPhase === 'execute' ? '接管中…' : '检查中…', true);
       } else {
+        syncTakeoverBtnEl.classList.remove('is-loading');
         setBtnIconLabel(syncTakeoverBtnEl, SVG_LOCK, '接管', false);
       }
     }
     if (syncForceBtnEl) {
       syncForceBtnEl.disabled = !!(syncRefreshBusy || takeoverBusy);
-      setBtnIconLabel(syncForceBtnEl, SVG_RELOAD, '重载 Hub', false);
+      if (forceLoading) {
+        syncForceBtnEl.classList.add('is-loading');
+        setBtnIconLabel(syncForceBtnEl, SVG_LOADER, '重载中…', true);
+      } else {
+        syncForceBtnEl.classList.remove('is-loading');
+        setBtnIconLabel(syncForceBtnEl, SVG_RELOAD, '重载 Hub', false);
+      }
     }
     if (syncStatusHintEl) {
       if (curLocked) {
@@ -2051,9 +2106,8 @@
     ensureUI();
     if (!panelEl) return;
     panelOpenedAt = Date.now();
-    var actBtns = panelEl.querySelectorAll('.acts button');
-    for (var ai = 0; ai < actBtns.length; ai++) {
-      actBtns[ai].classList.remove('is-active', 'is-spin');
+    if (typeof panelEl.__agyResetActs === 'function') {
+      panelEl.__agyResetActs();
     }
     panelEl.style.display = 'flex';
     updateSyncIndicators();
@@ -2754,6 +2808,7 @@
     }
 
     syncRefreshBusy = true;
+    syncBusySource = o.reloadAnyway ? 'force' : 'sync';
     updateSyncIndicators();
     var reqPayload = { force: !!o.force };
     if (o.reloadAnyway) reqPayload.reload_anyway = true;
@@ -4479,6 +4534,7 @@
     var pushToggleBtn = null;
     var pushTestBtn = null;
     var pushBusy = false;
+    var pushBusyAction = '';
     var pushSubscribed = false;
     var pushEnabledServer = false;
     var pushSuppressWhenVisible = false;
@@ -4599,53 +4655,77 @@
 
       if (!isSecure) {
         pushHintEl.textContent = overrideMsg || '需要 HTTPS 环境才支持推送';
-        pushToggleBtn.textContent = '开启通知';
-        pushToggleBtn.classList.remove('is-on');
+        pushToggleBtn.classList.remove('is-on', 'is-loading');
+        pushTestBtn.classList.remove('is-loading');
+        setBtnIconLabel(pushToggleBtn, '', '开启通知', false);
+        setBtnIconLabel(pushTestBtn, '', '测试推送', false);
         pushToggleBtn.disabled = true;
         pushTestBtn.disabled = true;
         return;
       }
       if (isIOSDevice() && !isStandalonePWA()) {
         pushHintEl.textContent = overrideMsg || 'iPhone 请先在 Safari 点分享→添加到主屏幕';
-        pushToggleBtn.textContent = '开启通知';
-        pushToggleBtn.classList.remove('is-on');
+        pushToggleBtn.classList.remove('is-on', 'is-loading');
+        pushTestBtn.classList.remove('is-loading');
+        setBtnIconLabel(pushToggleBtn, '', '开启通知', false);
+        setBtnIconLabel(pushTestBtn, '', '测试推送', false);
         pushToggleBtn.disabled = true;
         pushTestBtn.disabled = true;
         return;
       }
       if (!hasSW || !hasPush) {
         pushHintEl.textContent = overrideMsg || '当前浏览器不支持 Web Push';
-        pushToggleBtn.textContent = '开启通知';
-        pushToggleBtn.classList.remove('is-on');
+        pushToggleBtn.classList.remove('is-on', 'is-loading');
+        pushTestBtn.classList.remove('is-loading');
+        setBtnIconLabel(pushToggleBtn, '', '开启通知', false);
+        setBtnIconLabel(pushTestBtn, '', '测试推送', false);
         pushToggleBtn.disabled = true;
         pushTestBtn.disabled = true;
         return;
       }
       if (!pushEnabledServer) {
         pushHintEl.textContent = overrideMsg || '服务端未启用推送';
-        pushToggleBtn.textContent = '开启通知';
-        pushToggleBtn.classList.remove('is-on');
+        pushToggleBtn.classList.remove('is-on', 'is-loading');
+        pushTestBtn.classList.remove('is-loading');
+        setBtnIconLabel(pushToggleBtn, '', '开启通知', false);
+        setBtnIconLabel(pushTestBtn, '', '测试推送', false);
         pushToggleBtn.disabled = true;
         pushTestBtn.disabled = true;
         return;
       }
       if (Notification.permission === 'denied') {
         pushHintEl.textContent = overrideMsg || '通知权限已被拒绝，请在系统设置中开启';
-        pushToggleBtn.textContent = '开启通知';
-        pushToggleBtn.classList.remove('is-on');
+        pushToggleBtn.classList.remove('is-on', 'is-loading');
+        pushTestBtn.classList.remove('is-loading');
+        setBtnIconLabel(pushToggleBtn, '', '开启通知', false);
+        setBtnIconLabel(pushTestBtn, '', '测试推送', false);
         pushToggleBtn.disabled = true;
         pushTestBtn.disabled = true;
         return;
       }
 
+      var toggleLoading = !!(pushBusy && (pushBusyAction === 'enable' || pushBusyAction === 'disable'));
+      var testLoading = !!(pushBusy && pushBusyAction === 'test');
       pushToggleBtn.disabled = pushBusy;
       pushTestBtn.disabled = pushBusy || !pushSubscribed;
+      if (toggleLoading) {
+        pushToggleBtn.classList.add('is-loading');
+        setBtnIconLabel(pushToggleBtn, SVG_LOADER, pushBusyAction === 'disable' ? '关闭中…' : '开启中…', true);
+      } else {
+        pushToggleBtn.classList.remove('is-loading');
+        setBtnIconLabel(pushToggleBtn, '', pushSubscribed ? '关闭通知' : '开启通知', false);
+      }
+      if (testLoading) {
+        pushTestBtn.classList.add('is-loading');
+        setBtnIconLabel(pushTestBtn, SVG_LOADER, '发送中…', true);
+      } else {
+        pushTestBtn.classList.remove('is-loading');
+        setBtnIconLabel(pushTestBtn, '', '测试推送', false);
+      }
       if (pushSubscribed) {
-        pushToggleBtn.textContent = pushBusy ? '处理中…' : '关闭通知';
         pushToggleBtn.classList.add('is-on');
         pushHintEl.textContent = overrideMsg || ('已开启 · ' + Math.max(1, pushSubCount) + ' 台设备');
       } else {
-        pushToggleBtn.textContent = pushBusy ? '开启中…' : '开启通知';
         pushToggleBtn.classList.remove('is-on');
         pushHintEl.textContent = overrideMsg || '锁屏后接收任务完成/审批提醒';
       }
@@ -4735,6 +4815,7 @@
     function enablePush() {
       if (pushBusy) return;
       pushBusy = true;
+      pushBusyAction = 'enable';
       renderPushUI('请求通知权限…');
       // Call Notification.requestPermission() synchronously inside the click handler so iOS Safari preserves user gesture.
       var permPromise;
@@ -4745,6 +4826,7 @@
             : Promise.resolve(Notification.requestPermission());
       } catch (syncErr) {
         pushBusy = false;
+        pushBusyAction = '';
         renderPushUI((syncErr && syncErr.message) || '请求通知权限失败');
         return;
       }
@@ -4803,10 +4885,12 @@
           pushSubscribed = true;
           if (typeof res.data.subscription_count === 'number') pushSubCount = res.data.subscription_count;
           pushBusy = false;
+          pushBusyAction = '';
           renderPushUI('已开启 · 可点右侧测试');
         })
         .catch(function (err) {
           pushBusy = false;
+          pushBusyAction = '';
           renderPushUI((err && err.message) || '开启失败');
         });
     }
@@ -4814,6 +4898,7 @@
     function disablePush() {
       if (pushBusy) return;
       pushBusy = true;
+      pushBusyAction = 'disable';
       renderPushUI('正在关闭…');
       navigator.serviceWorker
         .getRegistration('/')
@@ -4837,10 +4922,12 @@
             pushSubCount = res.data.subscription_count;
           }
           pushBusy = false;
+          pushBusyAction = '';
           renderPushUI('已关闭本设备推送');
         })
         .catch(function () {
           pushBusy = false;
+          pushBusyAction = '';
           renderPushUI('关闭失败，请重试');
         });
     }
@@ -4848,10 +4935,12 @@
     function sendTestPush() {
       if (pushBusy || !pushSubscribed) return;
       pushBusy = true;
+      pushBusyAction = 'test';
       renderPushUI('正在发送测试通知…');
       postJSON('/__agy_push/test', {})
         .then(function (res) {
           pushBusy = false;
+          pushBusyAction = '';
           if (res && res.data && res.data.ok) {
             renderPushUI('已发送(' + (res.data.sent || 1) + ')，请查看系统通知');
           } else {
@@ -4861,6 +4950,7 @@
         })
         .catch(function () {
           pushBusy = false;
+          pushBusyAction = '';
           renderPushUI('网络异常，测试推送失败');
         });
     }
