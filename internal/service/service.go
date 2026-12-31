@@ -38,6 +38,10 @@ type DaemonState struct {
 	DaemonPID        int          `json:"daemon_pid"`
 	StartedAt        float64      `json:"started_at"`
 	LaunchMode       string       `json:"launch_mode"`
+	HubHost          string       `json:"hub_host,omitempty"`
+	HubPort          int          `json:"hub_port,omitempty"`
+	ProxyHost        string       `json:"proxy_host,omitempty"`
+	ProxyPort        int          `json:"proxy_port,omitempty"`
 	HubMode          string       `json:"hub_mode"`
 	PermissionMode   string       `json:"permission_mode"`
 	Sandbox          bool         `json:"sandbox"`

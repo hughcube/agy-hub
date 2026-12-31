@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/netip"
@@ -603,4 +604,46 @@ func TestSendOneBlocksCustomEndpointOverOutboundProxy(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "outbound proxy") {
 		t.Fatalf("expected custom endpoint over outbound proxy to be rejected, got err=%v", err)
 	}
+}
+
+func TestRecordPresenceBoundsAndStopDrainsBroadcasts(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Default().Push
+	mgr := NewManager(cfg, "https://agy.example.com", filepath.Join(tmp, "vapid.json"), filepath.Join(tmp, "subs.json"))
+
+	// Reject unsafe CIDs and enforce hard cap (256) on presenceCID.
+	mgr.RecordPresence("../escape", true)
+	for i := 0; i < 300; i++ {
+		mgr.RecordPresence(fmt.Sprintf("cid-%04d", i), true)
+	}
+	mgr.mu.Lock()
+	gotLen := len(mgr.presenceCID)
+	_, hasUnsafe := mgr.presenceCID["../escape"]
+	mgr.mu.Unlock()
+	if hasUnsafe {
+		t.Fatal("expected unsafe CID to be ignored by RecordPresence")
+	}
+	if gotLen > 256 {
+		t.Fatalf("expected presenceCID bounded <= 256, got %d", gotLen)
+	}
+
+	// Verify Stop waits for in-flight async broadcasts.
+	mgr.wg.Add(1)
+	drained := false
+	go func() {
+		defer mgr.wg.Done()
+		time.Sleep(40 * time.Millisecond)
+		drained = true
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	mgr.Stop(ctx)
+	if !drained {
+		t.Fatal("expected Manager.Stop to wait for in-flight broadcasts")
+	}
+
+	// Verify stopped manager refuses new async broadcasts without panicking on WaitGroup.
+	mgr.ObserveSummaries(map[string]any{
+		"cid-after-stop": map[string]any{"status": "IDLE"},
+	})
 }

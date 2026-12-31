@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"syscall"
@@ -151,6 +152,8 @@ func FindOSLockOwners(lockPath string, _ []int) (bool, []int) {
 		uintptr(unsafe.Pointer(&files[0])),
 		0, 0, 0, 0,
 	)
+	runtime.KeepAlive(p16)
+	runtime.KeepAlive(files)
 	if r2 != 0 {
 		return false, nil
 	}
@@ -158,18 +161,26 @@ func FindOSLockOwners(lockPath string, _ []int) (bool, []int) {
 	var needed, count, reason uint32
 	for attempt := 0; attempt < 3; attempt++ {
 		var buf []rmProcessInfo
-		var ptr uintptr
+		var rc uintptr
 		if count > 0 {
 			buf = make([]rmProcessInfo, count)
-			ptr = uintptr(unsafe.Pointer(&buf[0]))
+			rc, _, _ = procRmGetList.Call(
+				uintptr(session),
+				uintptr(unsafe.Pointer(&needed)),
+				uintptr(unsafe.Pointer(&count)),
+				uintptr(unsafe.Pointer(&buf[0])),
+				uintptr(unsafe.Pointer(&reason)),
+			)
+			runtime.KeepAlive(buf)
+		} else {
+			rc, _, _ = procRmGetList.Call(
+				uintptr(session),
+				uintptr(unsafe.Pointer(&needed)),
+				uintptr(unsafe.Pointer(&count)),
+				0,
+				uintptr(unsafe.Pointer(&reason)),
+			)
 		}
-		rc, _, _ := procRmGetList.Call(
-			uintptr(session),
-			uintptr(unsafe.Pointer(&needed)),
-			uintptr(unsafe.Pointer(&count)),
-			ptr,
-			uintptr(unsafe.Pointer(&reason)),
-		)
 		if rc == errMoreData {
 			count = needed + 4
 			continue

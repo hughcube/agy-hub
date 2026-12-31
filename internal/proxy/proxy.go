@@ -159,12 +159,14 @@ type Server struct {
 	prefetchWG    sync.WaitGroup
 	reqGzipSem    chan struct{}
 	mainJSSem     chan struct{}
+	respGzipSem   chan struct{}
 }
 
 const (
-	maxActiveWSConns   = 128 // max concurrent bidirectional WebSocket sessions
-	maxInflightReqGzip = 8
-	maxInflightMainJS  = 4
+	maxActiveWSConns    = 128 // max concurrent bidirectional WebSocket sessions
+	maxInflightReqGzip  = 8
+	maxInflightMainJS   = 4
+	maxInflightRespGzip = 8
 )
 
 func NewServer(cfg *config.Config, paths *config.ResolvedPaths, auth *AuthStore, hooks Hooks) *Server {
@@ -230,8 +232,9 @@ func NewServer(cfg *config.Config, paths *config.ResolvedPaths, auth *AuthStore,
 		stopCtx:    stopCtx,
 		stopCancel: stopCancel,
 		activeWS:   make(map[net.Conn]struct{}),
-		reqGzipSem: make(chan struct{}, maxInflightReqGzip),
-		mainJSSem:  make(chan struct{}, maxInflightMainJS),
+		reqGzipSem:  make(chan struct{}, maxInflightReqGzip),
+		mainJSSem:   make(chan struct{}, maxInflightMainJS),
+		respGzipSem: make(chan struct{}, maxInflightRespGzip),
 	}
 	s.jsCache.SetMaxEntryBytes(48 * 1024 * 1024)
 	s.staticCache.SetMaxEntryBytes(8 * 1024 * 1024)
@@ -2430,35 +2433,16 @@ func (s *Server) proxyToHub(w http.ResponseWriter, r *http.Request, reqHost, req
 
 	// Fixed-length compressible response within [512B, 8MB]
 	if canGzip && upResp.ContentLength >= GzipMinBytes && upResp.ContentLength <= GzipMaxPassthroughBytes {
-		raw, err := io.ReadAll(io.LimitReader(upResp.Body, GzipMaxPassthroughBytes+1))
-		if err != nil {
-			clear(w.Header())
-			writePlain(w, http.StatusBadGateway, "Upstream Read Failed")
-			return
-		}
-		bodyOut, compressed := MaybeGzipResponseBody(raw, ct, true)
-		if compressed {
-			weakenETagForGzip(w.Header())
-			w.Header().Del("Accept-Ranges")
-			w.Header().Set("Content-Encoding", "gzip")
-			appendVaryHeader(w.Header(), "Accept-Encoding")
-		}
-		w.Header().Set("Content-Length", strconv.Itoa(len(bodyOut)))
-		w.WriteHeader(upResp.StatusCode)
-		_, _ = w.Write(bodyOut)
-		return
-	}
-
-	// Chunked / unknown-length non-streaming response: bounded probe (8MB / 2s) with lossless spill-to-stream fallback!
-	if canGzip && upResp.ContentLength < 0 && IsNonStreamingChunkedCandidate(ct, r.URL.Path) {
-		probed, complete, rest, err := ProbeBodyBoundedOrSpill(upResp.Body, ChunkedProbeMaxBytes, ChunkedProbeMaxDuration)
-		if err != nil {
-			clear(w.Header())
-			writePlain(w, http.StatusBadGateway, "Upstream Chunked Read Failed")
-			return
-		}
-		if complete {
-			bodyOut, compressed := MaybeGzipResponseBody(probed, ct, true)
+		select {
+		case s.respGzipSem <- struct{}{}:
+			defer func() { <-s.respGzipSem }()
+			raw, err := io.ReadAll(io.LimitReader(upResp.Body, GzipMaxPassthroughBytes+1))
+			if err != nil {
+				clear(w.Header())
+				writePlain(w, http.StatusBadGateway, "Upstream Read Failed")
+				return
+			}
+			bodyOut, compressed := MaybeGzipResponseBody(raw, ct, true)
 			if compressed {
 				weakenETagForGzip(w.Header())
 				w.Header().Del("Accept-Ranges")
@@ -2469,26 +2453,57 @@ func (s *Server) proxyToHub(w http.ResponseWriter, r *http.Request, reqHost, req
 			w.WriteHeader(upResp.StatusCode)
 			_, _ = w.Write(bodyOut)
 			return
+		default:
+			// Concurrency budget saturated; fall through to zero-buffer passthrough.
 		}
-		// Spill losslessly to streaming response!
-		w.Header().Del("Content-Length")
-		w.WriteHeader(upResp.StatusCode)
-		fl, hasFl := w.(http.Flusher)
-		if len(probed) > 0 {
-			rc := http.NewResponseController(w)
-			_ = rc.SetWriteDeadline(time.Now().Add(30 * time.Second))
-			if _, werr := w.Write(probed); werr != nil {
+	}
+
+	// Chunked / unknown-length non-streaming response: bounded probe (8MB / 2s) with lossless spill-to-stream fallback!
+	if canGzip && upResp.ContentLength < 0 && IsNonStreamingChunkedCandidate(ct, r.URL.Path) {
+		select {
+		case s.respGzipSem <- struct{}{}:
+			defer func() { <-s.respGzipSem }()
+			probed, complete, rest, err := ProbeBodyBoundedOrSpill(upResp.Body, ChunkedProbeMaxBytes, ChunkedProbeMaxDuration)
+			if err != nil {
+				clear(w.Header())
+				writePlain(w, http.StatusBadGateway, "Upstream Chunked Read Failed")
 				return
 			}
-			if hasFl {
-				fl.Flush()
+			if complete {
+				bodyOut, compressed := MaybeGzipResponseBody(probed, ct, true)
+				if compressed {
+					weakenETagForGzip(w.Header())
+					w.Header().Del("Accept-Ranges")
+					w.Header().Set("Content-Encoding", "gzip")
+					appendVaryHeader(w.Header(), "Accept-Encoding")
+				}
+				w.Header().Set("Content-Length", strconv.Itoa(len(bodyOut)))
+				w.WriteHeader(upResp.StatusCode)
+				_, _ = w.Write(bodyOut)
+				return
 			}
-			_ = rc.SetWriteDeadline(time.Time{})
+			// Spill losslessly to streaming response!
+			w.Header().Del("Content-Length")
+			w.WriteHeader(upResp.StatusCode)
+			fl, hasFl := w.(http.Flusher)
+			if len(probed) > 0 {
+				rc := http.NewResponseController(w)
+				_ = rc.SetWriteDeadline(time.Now().Add(30 * time.Second))
+				if _, werr := w.Write(probed); werr != nil {
+					return
+				}
+				if hasFl {
+					fl.Flush()
+				}
+				_ = rc.SetWriteDeadline(time.Time{})
+			}
+			if rest != nil {
+				streamCopyWithFlush(w, rest, hasFl, fl)
+			}
+			return
+		default:
+			// Concurrency budget saturated; fall through to zero-buffer streaming passthrough.
 		}
-		if rest != nil {
-			streamCopyWithFlush(w, rest, hasFl, fl)
-		}
-		return
 	}
 
 	// Pure zero-buffer streaming passthrough (SSE, Connect streams, large/binary responses, HEAD, 204, 304)

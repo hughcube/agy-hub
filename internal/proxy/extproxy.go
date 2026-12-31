@@ -324,7 +324,7 @@ func normalizeAndCheckExtMime(host, ct, reqPath string) (string, bool) {
 		m = "image/svg+xml"
 	}
 	if m == "application/octet-stream" {
-		if guessed := guessMimeFromPath(reqPath); strings.HasPrefix(guessed, "font/") {
+		if guessed := guessMimeFromPath(reqPath); strings.HasPrefix(guessed, "font/") || fontMimeExact[guessed] {
 			m = guessed
 		}
 	}

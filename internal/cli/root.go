@@ -593,8 +593,38 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 			configExists := cfgStatErr == nil
 			keyReady := keys.CheckPrivateKeySafe(paths.SSHKeyPath) == nil
 			autoEnabled, autoTarget := service.GetAutostartStatus(paths)
-			hubPortUp := service.IsPortOpen(cfg.HubHost, cfg.HubPort)
-			proxyPortUp := cfg.ProxyEnabled() && service.IsPortOpen(cfg.ProxyHost, cfg.ProxyPort)
+
+			liveState := running && st != nil && !stateStale
+			effMode := cfg.LaunchMode
+			effHubHost, effHubPort := cfg.HubHost, cfg.HubPort
+			effProxyHost, effProxyPort := cfg.ProxyHost, cfg.ProxyPort
+			effTunnelEnabled := cfg.TunnelEnabled()
+			effProxyEnabled := cfg.ProxyEnabled()
+			if liveState {
+				if st.LaunchMode != "" {
+					effMode = st.LaunchMode
+					effProxyEnabled = effMode != "direct"
+					effTunnelEnabled = effMode == "tunnel" && cfg.SSH.Enabled
+				}
+				if st.HubHost != "" {
+					effHubHost = st.HubHost
+				}
+				if st.HubPort > 0 {
+					effHubPort = st.HubPort
+				}
+				if st.ProxyHost != "" {
+					effProxyHost = st.ProxyHost
+				}
+				if st.ProxyPort > 0 {
+					effProxyPort = st.ProxyPort
+				}
+				if st.SSHEnabled {
+					effTunnelEnabled = true
+				}
+			}
+
+			hubPortUp := service.IsPortOpen(effHubHost, effHubPort)
+			proxyPortUp := effProxyEnabled && service.IsPortOpen(effProxyHost, effProxyPort)
 			recentLogs, recentErrLogs := service.ReadDiagnosticLogs(paths)
 
 			if recentLogs == nil {
@@ -609,7 +639,7 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 				"lock_held":         lockHeld,
 				"platform":          runtime.GOOS + "/" + runtime.GOARCH,
 				"profile":           paths.ProfileID,
-				"launch_mode":       cfg.LaunchMode,
+				"launch_mode":       effMode,
 				"hub_port_open":     hubPortUp,
 				"proxy_port_open":   proxyPortUp,
 				"autostart_enabled": autoEnabled,
@@ -654,9 +684,9 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 			}
 			sort.Strings(envKeys)
 			fmt.Printf("Mode:      %s (profile=%s, platform=%s/%s, hub_mode=%s, perm=%s, sandbox=%v, env_keys=%v)\n",
-				cfg.LaunchMode, paths.ProfileID, runtime.GOOS, runtime.GOARCH, hubMode, cfg.Hub.PermissionMode, sandbox, envKeys)
-			fmt.Printf("Hub:       http://%s/ (port_open=%v", config.FormatHostPort(cfg.HubHost, cfg.HubPort), hubPortUp)
-			if st != nil && running {
+				effMode, paths.ProfileID, runtime.GOOS, runtime.GOARCH, hubMode, cfg.Hub.PermissionMode, sandbox, envKeys)
+			fmt.Printf("Hub:       http://%s/ (port_open=%v", config.FormatHostPort(effHubHost, effHubPort), hubPortUp)
+			if liveState {
 				fmt.Printf(", pid=%d, state=%s, restarts=%d, bootstrap_ready=%v, session_ready=%v",
 					st.AgyPID, st.AgyState, st.AgyRestarts, st.BootstrapReady, st.SessionReady)
 				if st.AgyServerVersion != "" {
@@ -664,7 +694,7 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 				}
 			}
 			fmt.Println(")")
-			if st != nil && running {
+			if liveState {
 				probeMeta := ""
 				if st.Probe.Mode != "" {
 					probeMeta += fmt.Sprintf(", mode=%s", st.Probe.Mode)
@@ -688,19 +718,19 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 				fmt.Printf("Orphan Warn: stale state detected with live child process: agy_pid=%d(alive=%v)\n",
 					st.AgyPID, agyPIDAlive)
 			}
-			if cfg.ProxyEnabled() {
-				fmt.Printf("Proxy:     http://%s/ (port_open=%v)\n", config.FormatHostPort(cfg.ProxyHost, cfg.ProxyPort), proxyPortUp)
+			if effProxyEnabled {
+				fmt.Printf("Proxy:     http://%s/ (port_open=%v)\n", config.FormatHostPort(effProxyHost, effProxyPort), proxyPortUp)
 			}
-			if cfg.TunnelEnabled() && cfg.PublicURL != "" {
+			if effTunnelEnabled && cfg.PublicURL != "" {
 				fmt.Printf("Public:    %s\n", config.RedactSecrets(cfg.PublicURL))
 			}
-			if cfg.TunnelEnabled() {
+			if effTunnelEnabled {
 				keyOrigin := "default"
 				if paths.SSHKeyExplicit {
 					keyOrigin = "explicit"
 				}
 				safeCfg := cfg.RedactedClone()
-				if st != nil && running {
+				if liveState {
 					errSuffix := ""
 					if st.SSHLastError != "" {
 						errSuffix = fmt.Sprintf(", last_error=%q", config.RedactSecrets(st.SSHLastError))
@@ -714,7 +744,7 @@ func NewRootCmd(bi BuildInfo) *cobra.Command {
 				fmt.Printf("SSH Key:   %s (%s, ready=%v)\n", paths.SSHKeyPath, keyOrigin, keyReady)
 			}
 			syncEnabled := cfg.Sync.Enabled && cfg.Sync.IntervalSecs > 0
-			if st != nil && running {
+			if liveState {
 				fmt.Printf("Sync:      enabled=%v, interval=%.1fs, lookback=%dd, default_cli=%v, loaded=%d, stale=%d, err=%q\n",
 					syncEnabled, cfg.Sync.IntervalSecs, cfg.Sync.LookbackDays, cfg.Sync.IncludeDefaultCLI, st.SyncLoaded, st.SyncStaleCount, config.RedactSecrets(st.SyncLastError))
 			} else {

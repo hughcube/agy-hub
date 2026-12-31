@@ -24,11 +24,14 @@ server {
     ssl_certificate_key /etc/nginx/ssl/agy.example.com.key;
 
     # Optional: protect public endpoint with mTLS / Basic Auth / Authelia / OAuth2 Proxy!
+    # When enabling auth_basic, add `proxy_set_header Authorization "";` in proxy locations
+    # so Basic Auth credentials are not forwarded upstream.
     # auth_basic "Antigravity Hub";
     # auth_basic_user_file /etc/nginx/htpasswd/agy;
 
     # Note: if your Nginx global config sets Permissions-Policy, allow same-origin microphone
     # access (e.g. `microphone=(self)`). Setting `microphone=()` hides/blocks voice dictation.
+    # add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
     # add_header Permissions-Policy "geolocation=(), microphone=(self), camera=()" always;
 
     client_max_body_size 32m;
@@ -53,7 +56,9 @@ server {
         proxy_cache_revalidate on;
         proxy_cache_background_update on;
         proxy_cache_use_stale error timeout updating http_500 http_502 http_503 http_504;
-        add_header X-Cache-Status $upstream_cache_status always;
+        # Note: avoid defining add_header inside a child location unless you repeat all server-level
+        # security headers here, because Nginx drops inherited add_header directives in child blocks.
+        # add_header X-Cache-Status $upstream_cache_status always;
     }
 
     # Health check endpoints (never cache)

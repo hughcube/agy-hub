@@ -7,7 +7,14 @@
 # Append the output of `agy-hub pubkey` to /home/tunnel/.ssh/authorized_keys with:
 #   restrict,port-forwarding,permitlisten="127.0.0.1:50205" ssh-ed25519 AAAA...
 
+# Keep global TCP keepalive enabled outside Match blocks (TCPKeepAlive is not allowed inside Match).
+TCPKeepAlive yes
+
 Match User tunnel
+    AuthenticationMethods publickey
+    PubkeyAuthentication yes
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
     AllowTcpForwarding remote
     AllowStreamLocalForwarding no
     GatewayPorts no
@@ -21,4 +28,3 @@ Match User tunnel
     ForceCommand /usr/sbin/nologin
     ClientAliveInterval 4
     ClientAliveCountMax 3
-    TCPKeepAlive yes

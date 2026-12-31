@@ -375,7 +375,7 @@ func TestMinimalStarterConfigAndSparseTunnelInference(t *testing.T) {
 	sshSec["host"] = "tunnel.example.com"
 	sshSec["user"] = "tunnel"
 	sshSec["remote_port"] = 50205
-	sshSec["host_key"] = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyData1234567890"
+	sshSec["host_key"] = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBERERERERERERERERERERERERERERERERERERERERER"
 	editedRaw, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		t.Fatal(err)
@@ -402,7 +402,7 @@ func TestMinimalStarterConfigAndSparseTunnelInference(t *testing.T) {
 			"user": "tunnel",
 			"remote_port": 50205,
 			"key_path": "my-tunnel.key",
-			"host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyData1234567890"
+			"host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBERERERERERERERERERERERERERERERERERERERERER"
 		}
 	}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -821,7 +821,7 @@ func TestConfigPercentPathCLITunnelOverrideAndBuildEnv(t *testing.T) {
 			"enabled": false,
 			"host": "gw.example.com",
 			"user": "tunnel",
-			"host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockHostKeyForUnitTestOnly1234567890"
+			"host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBERERERERERERERERERERERERERERERERERERERERER"
 		}
 	}`
 	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
@@ -942,5 +942,47 @@ func TestRedactSecretsPrefixedEnvAndMixedEncoding(t *testing.T) {
 	args := RedactCLIArgs([]string{"--github-token", "ghp_secretval", "--other", "ok"})
 	if args[1] != "[REDACTED]" || args[3] != "ok" {
 		t.Fatalf("unexpected RedactCLIArgs result: %v", args)
+	}
+}
+
+func TestCustomHomeGetsIsolatedProfileAndServiceNames(t *testing.T) {
+	cfg := Default()
+	customHome := t.TempDir()
+	p := ResolvePaths(cfg, customHome, filepath.Join(customHome, "config.json"), Overrides{})
+	if p.ProfileID == "default" {
+		t.Fatalf("custom --home must not reuse default profileID")
+	}
+	if p.ServiceName == "AgyHub" || p.MacOSLabel == "io.agy-hub.daemon" || p.LinuxServiceName == "agy-hub.service" {
+		t.Fatalf("custom --home must have isolated OS service names, got %q / %q / %q", p.ServiceName, p.MacOSLabel, p.LinuxServiceName)
+	}
+	if p.RunDir != filepath.Join(customHome, "run") {
+		t.Fatalf("custom --home should keep portable RunDir, got %q", p.RunDir)
+	}
+	if p.VAPIDKeyFile != filepath.Join(customHome, "vapid.json") {
+		t.Fatalf("custom --home should keep portable VAPIDKeyFile in cfgDir, got %q", p.VAPIDKeyFile)
+	}
+}
+
+func TestSSHHostKeyCryptographicValidationAndPushSubjectRedaction(t *testing.T) {
+	cfg := Default()
+	cfg.LaunchMode = "tunnel"
+	cfg.PublicURL = "https://agy.example.com/"
+	cfg.SSH.Enabled = true
+	cfg.SSH.Host = "tunnel.example.com"
+	cfg.SSH.User = "tunnel"
+	cfg.SSH.HostKey = "ssh-ed25519 AAAAAAAAAAAAAAAA"
+	err := cfg.Validate(nil)
+	if err == nil || !strings.Contains(err.Error(), "invalid ssh.host_key") {
+		t.Fatalf("expected truncated/malformed ssh.host_key to be rejected, got err=%v", err)
+	}
+	cfg.SSH.HostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBERERERERERERERERERERERERERERERERERERERERER \x1b[31mred"
+	if err := cfg.Validate(nil); err == nil || !strings.Contains(err.Error(), "control characters") {
+		t.Fatalf("expected ESC control char in ssh.host_key comment to be rejected, got err=%v", err)
+	}
+
+	cfg.Push.Subject = "https://user:supersecret@example.com/?token=tok_1234567890"
+	red := cfg.RedactedClone()
+	if strings.Contains(red.Push.Subject, "supersecret") || strings.Contains(red.Push.Subject, "tok_1234567890") {
+		t.Fatalf("expected RedactedClone to scrub Push.Subject, got %q", red.Push.Subject)
 	}
 }

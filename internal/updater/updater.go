@@ -507,8 +507,12 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 							sumsAsset = apiSums
 							sumsBytes = b2
 							err = nil
+						} else {
+							err = err2
 						}
 					}
+				} else {
+					err = apiErr
 				}
 			}
 		}
@@ -550,7 +554,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	targetMode := os.FileMode(0o755)
 	if st, err := os.Stat(targetExe); err == nil {
 		if m := st.Mode().Perm() &^ 0o022; m != 0 {
-			targetMode = m
+			targetMode = m | 0o100
 		}
 	}
 
@@ -988,6 +992,9 @@ func fetchReleaseViaAPI(ctx context.Context, rawURL, curVer, apiBase, testAPIBas
 	}
 	if strings.TrimSpace(rel.TagName) == "" {
 		return nil, errors.New("release metadata missing tag_name")
+	}
+	if err := validateTag(rel.TagName); err != nil {
+		return nil, fmt.Errorf("release metadata invalid tag_name: %w", err)
 	}
 	return &rel, nil
 }

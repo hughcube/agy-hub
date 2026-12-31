@@ -19,6 +19,8 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/crypto/ssh"
+
 	"github.com/hughcube/agy-hub/internal/fsguard"
 )
 
@@ -1248,16 +1250,15 @@ func ResolvePaths(cfg *Config, homeDir, cfgFile string, _ Overrides) *ResolvedPa
 	cfgDir := filepath.Dir(absCfg)
 	defaultCfg := filepath.Join(absHome, "config.json")
 
-	isDefault := samePath(absCfg, defaultCfg)
-	profileID := "default"
-
 	// Separate mutable runtime state/logs/caches (~/.cache/agy/hub) from the pure config
 	// directory (~/.config/agy/hub) when using the standard default home. When the user
 	// explicitly pins a custom --home / AGY_HUB_HOME (portable mode or isolated tests),
-	// keep everything self-contained under that home directory.
+	// keep everything self-contained under that home directory while still giving it a
+	// distinct profileID so OS autostart service names never collide with the default profile.
 	stateBase := absHome
 	defaultRootAbs, _ := filepath.Abs(defaultConfigRoot())
-	if defaultRootAbs != "" && samePath(absHome, defaultRootAbs) {
+	isDefaultHome := defaultRootAbs != "" && samePath(absHome, defaultRootAbs)
+	if isDefaultHome {
 		if absState, err := filepath.Abs(DefaultStateDir()); err == nil && absState != "" {
 			stateBase = absState
 		} else {
@@ -1265,14 +1266,19 @@ func ResolvePaths(cfg *Config, homeDir, cfgFile string, _ Overrides) *ResolvedPa
 		}
 	}
 
-	profileRoot := stateBase
-	if !isDefault {
+	isDefaultCfgInHome := samePath(absCfg, defaultCfg)
+	profileID := "default"
+	if !isDefaultHome || !isDefaultCfgInHome {
 		norm := absCfg
 		if runtime.GOOS == "windows" {
 			norm = strings.ToLower(norm)
 		}
 		sum := sha256.Sum256([]byte(norm))
 		profileID = hex.EncodeToString(sum[:4])
+	}
+
+	profileRoot := stateBase
+	if !isDefaultCfgInHome {
 		profileRoot = filepath.Join(stateBase, "profiles", profileID)
 	}
 
@@ -1349,7 +1355,7 @@ func ResolvePaths(cfg *Config, homeDir, cfgFile string, _ Overrides) *ResolvedPa
 	}
 
 	vapidKey := filepath.Join(cfgDir, "vapid.json")
-	if profileID != "default" {
+	if !isDefaultCfgInHome {
 		vapidKey = filepath.Join(runDir, "vapid.json")
 	}
 
@@ -1758,12 +1764,14 @@ func (c *Config) validateSSH(paths *ResolvedPaths) []error {
 		}
 	}
 	if s.HostKey != "" {
-		if strings.ContainsAny(s.HostKey, "\r\n\x00\x7f") {
+		if strings.ContainsAny(s.HostKey, "\r\n\x00\x7f\x1b") {
 			errs = append(errs, errors.New("ssh.host_key must be a single line without control characters"))
 		} else {
 			parts := strings.Fields(s.HostKey)
 			if len(parts) < 2 || !sshKeyTypeRe.MatchString(parts[0]) || !sshKeyB64Re.MatchString(parts[1]) {
 				errs = append(errs, fmt.Errorf("invalid ssh.host_key format: %q", s.HostKey))
+			} else if _, _, _, _, err := ssh.ParseAuthorizedKey([]byte(s.HostKey)); err != nil {
+				errs = append(errs, fmt.Errorf("invalid ssh.host_key public key: %w", err))
 			}
 		}
 	}
@@ -1959,6 +1967,9 @@ func (c *Config) RedactedClone() *Config {
 	}
 	if cp.Hub.Settings != "" {
 		cp.Hub.Settings = RedactSecrets(cp.Hub.Settings)
+	}
+	if cp.Push.Subject != "" {
+		cp.Push.Subject = RedactSecrets(cp.Push.Subject)
 	}
 	return &cp
 }
