@@ -1403,7 +1403,9 @@ func (c *Coordinator) inspectInner(ctx context.Context, cid string, epochBefore 
 		osCands = append(osCands, hubPID)
 	}
 	for i := range daemons {
-		byPID[daemons[i].PID] = &daemons[i]
+		if prev, exists := byPID[daemons[i].PID]; !exists || daemons[i].MtimeNS > prev.MtimeNS {
+			byPID[daemons[i].PID] = &daemons[i]
+		}
 		osCands = append(osCands, daemons[i].PID)
 	}
 

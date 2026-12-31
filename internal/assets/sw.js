@@ -77,14 +77,29 @@ self.addEventListener('notificationclick', function (event) {
 
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(function (clientsList) {
+      // Prioritize any same-origin tab already displaying the target route before navigating another tab.
+      var ordered = clientsList.slice().sort(function (a, b) {
+        var score = function (cl) {
+          try {
+            var u = new URL(cl.url);
+            if (u.origin !== self.location.origin) return 2;
+            var exact =
+              u.pathname + u.search + u.hash === targetObj.pathname + targetObj.search + targetObj.hash;
+            return exact ? 0 : 1;
+          } catch (e) {
+            return 2;
+          }
+        };
+        return score(a) - score(b);
+      });
       function tryClient(idx) {
-        if (idx >= clientsList.length) {
+        if (idx >= ordered.length) {
           if (self.clients.openWindow) {
             return self.clients.openWindow(targetUrl);
           }
           return undefined;
         }
-        var c = clientsList[idx];
+        var c = ordered[idx];
         var curObj;
         try {
           curObj = new URL(c.url);
