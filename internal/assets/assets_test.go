@@ -712,3 +712,234 @@ func TestPanelActionButtonsHaveNoDefaultSelectedState(t *testing.T) {
 		}
 	}
 }
+
+func TestServiceWorkerNotificationClickNavigation(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; skipping sw.js runtime regression test")
+	}
+	raw, _ := ServiceWorkerJS()
+	harness := `
+const vm = require('vm');
+const assert = require('assert');
+
+const swCode = process.env.AGY_SW_CODE;
+
+function createSWEnv(opts = {}) {
+  const listeners = {};
+  const shown = [];
+  const openWindowCalls = [];
+  const broadcastSent = [];
+  let bcInstance = null;
+
+  class FakeBroadcastChannel {
+    constructor(name) {
+      this.name = name;
+      this.onmessage = null;
+      bcInstance = this;
+    }
+    postMessage(msg) {
+      broadcastSent.push(msg);
+      if (opts.onBroadcast) opts.onBroadcast(msg, this);
+    }
+  }
+
+  const sandbox = {
+    URL,
+    Promise,
+    Object,
+    Date,
+    setTimeout,
+    clearTimeout,
+    BroadcastChannel: opts.disableBC ? undefined : FakeBroadcastChannel,
+    self: null,
+  };
+  sandbox.self = {
+    location: { origin: 'https://hub.example.com' },
+    skipWaiting: () => {},
+    registration: {
+      showNotification: (title, options) => {
+        shown.push({ title, options });
+        return Promise.resolve();
+      },
+    },
+    clients: {
+      claim: () => Promise.resolve(),
+      matchAll: () => Promise.resolve(opts.clients || []),
+      openWindow: (u) => {
+        openWindowCalls.push(u);
+        return Promise.resolve({ url: u });
+      },
+    },
+    addEventListener: (k, fn) => {
+      (listeners[k] = listeners[k] || []).push(fn);
+    },
+  };
+
+  vm.runInNewContext(swCode, sandbox);
+  return {
+    listeners,
+    shown,
+    openWindowCalls,
+    broadcastSent,
+    getBC: () => bcInstance,
+    firePush: async (jsonObj) => {
+      const waits = [];
+      for (const fn of (listeners.push || [])) {
+        fn({
+          data: { json: () => jsonObj, text: () => JSON.stringify(jsonObj) },
+          waitUntil: (p) => waits.push(Promise.resolve(p)),
+        });
+      }
+      await Promise.all(waits);
+    },
+    fireClick: async (data) => {
+      const waits = [];
+      let closed = false;
+      for (const fn of (listeners.notificationclick || [])) {
+        fn({
+          notification: { data, close: () => { closed = true; } },
+          waitUntil: (p) => waits.push(Promise.resolve(p)),
+        });
+      }
+      await Promise.all(waits);
+      assert.strictEqual(closed, true, 'notification must be closed on click');
+    },
+    sendSWMessage: (data) => {
+      for (const fn of (listeners.message || [])) {
+        fn({ data });
+      }
+    },
+  };
+}
+
+(async () => {
+  // 1) push event stores url and cid; supports cid fallback when url is omitted
+  {
+    const env = createSWEnv();
+    await env.firePush({ title: 'Done', body: 'ok', cid: 'sess-42' });
+    assert.strictEqual(env.shown.length, 1);
+    assert.strictEqual(env.shown[0].options.data.url, '/c/sess-42');
+    assert.strictEqual(env.shown[0].options.data.cid, 'sess-42');
+  }
+
+  // 2) Existing tab on different route: MUST focus() BEFORE postMessage, ack resolves cleanly without navigate/openWindow
+  {
+    const events = [];
+    let envRef = null;
+    const client = {
+      url: 'https://hub.example.com/',
+      focused: false,
+      visibilityState: 'hidden',
+      focus: () => {
+        events.push('focus');
+        return Promise.resolve(client);
+      },
+      postMessage: (msg) => {
+        events.push('postMessage:' + msg.url);
+        // Simulate page replying with ACK via SW message listener
+        setTimeout(() => envRef.sendSWMessage({ type: '__agy_open_url_ack', reqId: msg.reqId }), 10);
+      },
+      navigate: (u) => {
+        events.push('navigate:' + u);
+        return Promise.resolve({ url: u });
+      },
+    };
+    envRef = createSWEnv({ clients: [client] });
+    await envRef.fireClick({ url: '/c/abc-123', cid: 'abc-123' });
+    assert.strictEqual(events[0], 'focus', 'focus() must be invoked before postMessage');
+    assert.strictEqual(events[1], 'postMessage:/c/abc-123');
+    assert.strictEqual(events.some((e) => e.startsWith('navigate:')), false, 'acked client must not trigger redundant navigate()');
+    assert.strictEqual(envRef.openWindowCalls.length, 0);
+  }
+
+  // 3) Delayed iOS PWA thaw: first postMessage missed, second retry acked via BroadcastChannel
+  {
+    let attempts = 0;
+    let envRef = null;
+    const client = {
+      url: 'https://hub.example.com/c/old-session',
+      focus: () => Promise.resolve(client),
+      postMessage: () => { attempts++; },
+      navigate: () => Promise.reject(new Error('unsupported')),
+    };
+    envRef = createSWEnv({
+      clients: [client],
+      onBroadcast: (msg, bc) => {
+        if (msg.type === '__agy_open_url' && attempts >= 2 && bc.onmessage) {
+          bc.onmessage({ data: { type: '__agy_open_url_ack', reqId: msg.reqId } });
+        }
+      },
+    });
+    await envRef.fireClick({ url: '/c/new-session' });
+    assert.ok(attempts >= 2, 'expected retry postMessage to cover iOS PWA thaw');
+    assert.strictEqual(envRef.openWindowCalls.length, 0);
+  }
+
+  // 4) Unresponsive client (no ACK): falls back to client.navigate(targetUrl) and verifies returned URL
+  {
+    const navCalls = [];
+    const client = {
+      url: 'https://hub.example.com/',
+      focus: () => Promise.resolve(client),
+      postMessage: () => {},
+      navigate: (u) => {
+        navCalls.push(u);
+        return Promise.resolve({ url: u });
+      },
+    };
+    const env = createSWEnv({ clients: [client], disableBC: true });
+    await env.fireClick({ url: '/c/fallback-nav' });
+    assert.deepStrictEqual(navCalls, ['https://hub.example.com/c/fallback-nav']);
+    assert.strictEqual(env.openWindowCalls.length, 0);
+  }
+
+  // 5) No ACK AND navigate() fails or silently stays on old URL: falls back to clients.openWindow(targetUrl)
+  {
+    const client = {
+      url: 'https://hub.example.com/',
+      focus: () => Promise.resolve(client),
+      postMessage: () => {},
+      navigate: () => Promise.resolve({ url: 'https://hub.example.com/' }),
+    };
+    const env = createSWEnv({ clients: [client], disableBC: true });
+    await env.fireClick({ url: '/c/fallback-open' });
+    assert.deepStrictEqual(env.openWindowCalls, ['https://hub.example.com/c/fallback-open']);
+  }
+
+  // 6) Cold start (no open clients): opens targetUrl directly via clients.openWindow
+  {
+    const env = createSWEnv({ clients: [] });
+    await env.fireClick({ cid: 'cold-start-99' });
+    assert.deepStrictEqual(env.openWindowCalls, ['https://hub.example.com/c/cold-start-99']);
+  }
+
+  // 7) Already on target route: only focuses, no navigation message or openWindow
+  {
+    let focused = 0;
+    let messaged = 0;
+    const client = {
+      url: 'https://hub.example.com/c/same-1',
+      focus: () => { focused++; return Promise.resolve(client); },
+      postMessage: () => { messaged++; },
+    };
+    const env = createSWEnv({ clients: [client] });
+    await env.fireClick({ url: '/c/same-1' });
+    assert.strictEqual(focused, 1);
+    assert.strictEqual(messaged, 0);
+    assert.strictEqual(env.openWindowCalls.length, 0);
+  }
+
+  process.exit(0);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Env = append(os.Environ(), "AGY_SW_CODE="+string(raw))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("sw.js Node VM runtime regression failed: %v\noutput:\n%s", err, string(out))
+	}
+}
