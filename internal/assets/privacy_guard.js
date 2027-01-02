@@ -2057,7 +2057,17 @@
     var c = cls || 'warn';
     bannerKind = (opts && opts.kind) || '';
     bannerEl.className = c;
-    bannerEl.querySelector('.msg').textContent = msg;
+    var msgEl = bannerEl.querySelector('.msg');
+    if (msgEl) {
+      msgEl.textContent = msg;
+      if (opts && typeof opts.onMsgClick === 'function') {
+        msgEl.style.cursor = 'pointer';
+        msgEl.onclick = opts.onMsgClick;
+      } else {
+        msgEl.style.cursor = '';
+        msgEl.onclick = null;
+      }
+    }
     var br = bannerEl.querySelector('.btn-r');
     if (br) {
       br.textContent = (opts && opts.btnText) || 'Reload';
@@ -2070,8 +2080,8 @@
       br.style.display = opts && opts.showReload === false ? 'none' : '';
     }
     bannerEl.style.display = 'flex';
-    // Sync/info banners must never override the top-right network health indicator (.fdot)
-    if (c !== 'info' && bannerKind !== 'sync') {
+    // Sync/info/push banners must never override the top-right network health indicator (.fdot)
+    if (c !== 'info' && bannerKind !== 'sync' && bannerKind !== 'push') {
       setFabState(c === 'ok' ? 'ok' : c === 'err' ? 'err' : 'warn');
     }
     if (opts && opts.autoHideMs > 0) {
@@ -5058,16 +5068,100 @@
         }
       }
 
+      function extractCascadeIds(rawUrl) {
+        try {
+          var u = new URL(rawUrl, location.origin);
+          if (u.origin !== location.origin) return [];
+          var m = /^\/(?:c|chat)\/([^/]+)/.exec(u.pathname);
+          if (m && m[1]) {
+            var dec = m[1];
+            try {
+              dec = decodeURIComponent(m[1]);
+            } catch (e) {}
+            var parts = dec.split('+');
+            var ids = [];
+            for (var i = 0; i < parts.length; i++) {
+              if (parts[i] && /^[A-Za-z0-9._-]+$/.test(parts[i])) ids.push(parts[i]);
+            }
+            if (ids.length > 0) return ids;
+          }
+          var q = String(u.searchParams.get('conversationId') || '').trim();
+          if (q && /^[A-Za-z0-9._-]+$/.test(q)) return [q];
+          return [];
+        } catch (e) {
+          return [];
+        }
+      }
+
+      function isCurrentlyInSession(targetPath, explicitCid) {
+        var targetCid =
+          (typeof explicitCid === 'string' && /^[A-Za-z0-9._-]+$/.test(explicitCid) && explicitCid) ||
+          (extractCascadeIds(targetPath)[0] || '');
+        if (!targetCid) return false;
+        var curIds = extractCascadeIds(location.href);
+        for (var i = 0; i < curIds.length; i++) {
+          if (curIds[i] === targetCid) return true;
+        }
+        return false;
+      }
+
+      function showSameSessionToast(noteTitle, kind) {
+        var suffix = typeof noteTitle === 'string' && noteTitle.trim() ? ' · ' + noteTitle.trim() : '';
+        var msg = '已在当前会话' + suffix;
+        var cls = kind === 'complete' ? 'ok' : kind === 'waiting' ? 'warn' : kind === 'error' ? 'err' : 'info';
+        var autoMs = kind === 'waiting' || kind === 'error' ? 5000 : 3200;
+        if (typeof showBanner === 'function') {
+          showBanner(msg, cls, {
+            showReload: false,
+            kind: 'push',
+            autoHideMs: autoMs,
+          });
+        }
+      }
+
+      function showInAppPushNotice(d, safePath) {
+        var kind = typeof d.kind === 'string' ? d.kind : '';
+        var title = typeof d.title === 'string' ? d.title.trim() : '';
+        var body = typeof d.body === 'string' ? d.body.trim() : '';
+        var inSame = !!(d.sameSession || isCurrentlyInSession(safePath, d.cid));
+        if (inSame) {
+          showSameSessionToast(title || body, kind);
+          return;
+        }
+        var cls = kind === 'complete' ? 'ok' : kind === 'waiting' ? 'warn' : kind === 'error' ? 'err' : 'info';
+        var msg = title && body ? title + ' · ' + body : title || body || '其他会话有新状态';
+        var canJump = !!(safePath && safePath !== '/');
+        var jump = function () {
+          hideBanner();
+          try {
+            var curFull = location.pathname + location.search + location.hash;
+            if (curFull !== safePath) location.assign(safePath);
+          } catch (e) {}
+        };
+        if (typeof showBanner === 'function') {
+          showBanner(msg, cls, {
+            showReload: canJump,
+            btnText: '查看',
+            onAction: canJump ? jump : null,
+            onMsgClick: canJump ? jump : null,
+            kind: 'push',
+            autoHideMs: kind === 'waiting' || kind === 'error' ? 8000 : 5000,
+          });
+        }
+      }
+
       function handleOpenUrlMessage(d, fromBroadcast, sourcePort) {
-        if (!d || d.type !== '__agy_open_url' || typeof d.url !== 'string') return;
+        if (!d || (d.type !== '__agy_open_url' && d.type !== '__agy_same_session' && d.type !== '__agy_inapp_notice')) {
+          return;
+        }
         if (fromBroadcast && d.onlyVisible) {
           var isVis =
             (typeof document !== 'undefined' && document.visibilityState === 'visible') ||
             (typeof document !== 'undefined' && typeof document.hasFocus === 'function' && document.hasFocus());
           if (!isVis) return;
         }
-        var safePath = sanitizeSameOriginPath(d.url);
-        if (!safePath) return;
+        var safePath = typeof d.url === 'string' ? sanitizeSameOriginPath(d.url) : '';
+        if (!safePath && d.type === '__agy_open_url') return;
         var reqId = typeof d.reqId === 'string' ? d.reqId : '';
         if (reqId && reqId === lastHandledNavReqId) {
           sendNavAck(reqId, sourcePort);
@@ -5075,6 +5169,15 @@
         }
         if (reqId) lastHandledNavReqId = reqId;
         sendNavAck(reqId, sourcePort);
+
+        if (d.type === '__agy_inapp_notice') {
+          showInAppPushNotice(d, safePath);
+          return;
+        }
+        if (d.type === '__agy_same_session' || isCurrentlyInSession(safePath, d.cid)) {
+          showSameSessionToast(d.title, d.kind);
+          return;
+        }
         try {
           var curFull = location.pathname + location.search + location.hash;
           if (curFull !== safePath) location.assign(safePath);
