@@ -754,13 +754,24 @@ function createSWEnv(opts = {}) {
     BroadcastChannel: opts.disableBC ? undefined : FakeBroadcastChannel,
     self: null,
   };
+  const closedNotifs = [];
   sandbox.self = {
     location: { origin: 'https://hub.example.com' },
+    navigator: { userAgent: opts.userAgent || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/135.0.0.0' },
     skipWaiting: () => {},
     registration: {
       showNotification: (title, options) => {
         shown.push({ title, options });
         return Promise.resolve();
+      },
+      getNotifications: (filter) => {
+        const list = shown
+          .filter((n) => !filter || !filter.tag || n.options.tag === filter.tag)
+          .map((n) => ({
+            tag: n.options.tag,
+            close: () => closedNotifs.push(n.options.tag),
+          }));
+        return Promise.resolve(list);
       },
     },
     clients: {
@@ -780,6 +791,7 @@ function createSWEnv(opts = {}) {
   return {
     listeners,
     shown,
+    closedNotifs,
     openWindowCalls,
     broadcastSent,
     getBC: () => bcInstance,
@@ -914,20 +926,143 @@ function createSWEnv(opts = {}) {
     assert.deepStrictEqual(env.openWindowCalls, ['https://hub.example.com/c/cold-start-99']);
   }
 
-  // 7) Already on target route: only focuses, no navigation message or openWindow
+  // 7) Already on target session (even with query/hash params): focuses and sends __agy_same_session toast message without reloading/navigating
+  {
+    let focused = 0;
+    const msgs = [];
+    let navigated = 0;
+    let envRef = null;
+    const client = {
+      url: 'https://hub.example.com/c/same-1?project=demo&tab=files#top',
+      focus: () => { focused++; return Promise.resolve(client); },
+      postMessage: (m) => {
+        msgs.push(m);
+        setTimeout(() => envRef.sendSWMessage({ type: '__agy_open_url_ack', reqId: m.reqId }), 10);
+      },
+      navigate: () => { navigated++; return Promise.resolve(client); },
+    };
+    envRef = createSWEnv({ clients: [client] });
+    await envRef.fireClick({ url: '/c/same-1', cid: 'same-1', title: '任务已完成' });
+    assert.strictEqual(focused, 1);
+    assert.strictEqual(navigated, 0, 'already-in-session click must never trigger navigate()');
+    assert.strictEqual(envRef.openWindowCalls.length, 0);
+    assert.strictEqual(msgs.length, 1);
+    assert.strictEqual(msgs[0].type, '__agy_same_session');
+    assert.strictEqual(msgs[0].cid, 'same-1');
+    assert.strictEqual(msgs[0].title, '任务已完成');
+  }
+
+  // 8) Test push (url="/") on an existing tab: only focuses, no reload or same-session toast
   {
     let focused = 0;
     let messaged = 0;
     const client = {
-      url: 'https://hub.example.com/c/same-1',
+      url: 'https://hub.example.com/c/any-session',
       focus: () => { focused++; return Promise.resolve(client); },
       postMessage: () => { messaged++; },
     };
     const env = createSWEnv({ clients: [client] });
-    await env.fireClick({ url: '/c/same-1' });
+    await env.fireClick({ url: '/' });
     assert.strictEqual(focused, 1);
     assert.strictEqual(messaged, 0);
     assert.strictEqual(env.openWindowCalls.length, 0);
+  }
+
+  // 9) Foreground Chrome/Android on SAME session: sends __agy_inapp_notice (sameSession=true), skips OS showNotification on ACK
+  {
+    const msgs = [];
+    let envRef = null;
+    const client = {
+      url: 'https://hub.example.com/c/sess-1?tab=chat',
+      focused: true,
+      visibilityState: 'visible',
+      postMessage: (m) => {
+        msgs.push(m);
+        setTimeout(() => envRef.sendSWMessage({ type: '__agy_open_url_ack', reqId: m.reqId }), 10);
+      },
+    };
+    envRef = createSWEnv({ clients: [client] });
+    await envRef.firePush({ title: '任务已完成', body: '修复完成', url: '/c/sess-1', cid: 'sess-1', kind: 'complete', tag: 'agy-sess-1' });
+    assert.strictEqual(msgs.length, 1);
+    assert.strictEqual(msgs[0].type, '__agy_inapp_notice');
+    assert.strictEqual(msgs[0].sameSession, true);
+    assert.strictEqual(msgs[0].kind, 'complete');
+    assert.strictEqual(envRef.shown.length, 0, 'non-Apple foreground ACK must suppress OS notification');
+  }
+
+  // 10) Foreground Chrome/Android on OTHER session: sends __agy_inapp_notice (sameSession=false, jumpable url), skips OS notification on ACK
+  {
+    const msgs = [];
+    let envRef = null;
+    const client = {
+      url: 'https://hub.example.com/c/other-sess',
+      focused: true,
+      visibilityState: 'visible',
+      postMessage: (m) => {
+        msgs.push(m);
+        setTimeout(() => envRef.sendSWMessage({ type: '__agy_open_url_ack', reqId: m.reqId }), 10);
+      },
+    };
+    envRef = createSWEnv({ clients: [client] });
+    await envRef.firePush({ title: '等待你的确认', body: '部署生产 · 需要审批', url: '/c/target-sess', cid: 'target-sess', kind: 'waiting', tag: 'agy-target-sess' });
+    assert.strictEqual(msgs.length, 1);
+    assert.strictEqual(msgs[0].type, '__agy_inapp_notice');
+    assert.strictEqual(msgs[0].sameSession, false);
+    assert.strictEqual(msgs[0].url, '/c/target-sess');
+    assert.strictEqual(envRef.shown.length, 0, 'non-Apple foreground ACK must suppress OS notification');
+  }
+
+  // 11) Foreground tab fails to ACK (frozen/unresponsive): MUST fall back to OS showNotification so no alert is ever missed
+  {
+    const client = {
+      url: 'https://hub.example.com/c/sess-1',
+      focused: true,
+      visibilityState: 'visible',
+      postMessage: () => {},
+    };
+    const env = createSWEnv({ clients: [client], disableBC: true });
+    await env.firePush({ title: '任务已中断', body: '执行异常', url: '/c/sess-1', cid: 'sess-1', kind: 'error', tag: 'agy-sess-1' });
+    assert.strictEqual(env.shown.length, 1, 'unacked foreground push must fall back to OS notification');
+    assert.strictEqual(env.shown[0].options.renotify, true);
+  }
+
+  // 12) Foreground iOS Safari WebKit: delivers __agy_inapp_notice AND shows silent OS notification + auto-closes to avoid APNs revocation
+  {
+    const msgs = [];
+    let envRef = null;
+    const client = {
+      url: 'https://hub.example.com/c/ios-sess',
+      focused: true,
+      visibilityState: 'visible',
+      postMessage: (m) => {
+        msgs.push(m);
+        setTimeout(() => envRef.sendSWMessage({ type: '__agy_open_url_ack', reqId: m.reqId }), 10);
+      },
+    };
+    envRef = createSWEnv({
+      clients: [client],
+      userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1',
+    });
+    await envRef.firePush({ title: '任务已完成', body: 'ok', url: '/c/ios-sess', cid: 'ios-sess', kind: 'complete', tag: 'agy-ios-sess' });
+    assert.strictEqual(msgs.length, 1);
+    assert.strictEqual(msgs[0].type, '__agy_inapp_notice');
+    assert.strictEqual(envRef.shown.length, 1, 'iOS Safari must still call showNotification to comply with userVisibleOnly');
+    assert.strictEqual(envRef.shown[0].options.silent, true);
+    assert.strictEqual(envRef.shown[0].options.renotify, false);
+    assert.ok(envRef.closedNotifs.includes('agy-ios-sess'), 'iOS silent fallback notification should auto-close after ACK');
+  }
+
+  // 13) Test push (kind="test") always shows OS notification even while app is foreground visible
+  {
+    const client = {
+      url: 'https://hub.example.com/',
+      focused: true,
+      visibilityState: 'visible',
+      postMessage: () => {},
+    };
+    const env = createSWEnv({ clients: [client] });
+    await env.firePush({ title: 'Antigravity Hub 通知已就绪', body: '测试', url: '/', kind: 'test', tag: 'agy-test' });
+    assert.strictEqual(env.shown.length, 1);
   }
 
   process.exit(0);
